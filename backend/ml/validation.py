@@ -147,6 +147,7 @@ def validate_and_load_image(
             warnings.simplefilter("error", Image.DecompressionBombWarning)
             with Image.open(io.BytesIO(raw_bytes)) as img:
                 img.load()
+                encoded_w, encoded_h = img.size
                 exif = img.getexif()
                 orientation = exif.get(274, 1) if exif else 1
                 transposed = ImageOps.exif_transpose(img)
@@ -158,6 +159,8 @@ def validate_and_load_image(
                     return ValidationResult(
                         valid=False,
                         detected_format=detected_format,
+                        encoded_width=encoded_w,
+                        encoded_height=encoded_h,
                         original_width=norm_w,
                         original_height=norm_h,
                         file_size_bytes=size_bytes,
@@ -168,6 +171,8 @@ def validate_and_load_image(
                     ValidationResult(
                         valid=True,
                         detected_format=detected_format,
+                        encoded_width=encoded_w,
+                        encoded_height=encoded_h,
                         original_width=norm_w,
                         original_height=norm_h,
                         color_mode=img.mode,

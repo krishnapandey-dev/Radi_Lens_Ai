@@ -95,7 +95,7 @@ def test_concurrent_shared_gradcam_serialized_safely(
     synthetic_image: Image.Image,
 ) -> None:
     entry = shared_registry.get_model("resnet18")
-    tensor, _ = prepare_classifier_inputs(synthetic_image, entry.registration.preprocessing)
+    tensor, _, _ = prepare_classifier_inputs(synthetic_image, entry.registration.preprocessing)
 
     def _run_cam(_i: int):
         return explain_gradcam(

@@ -1,0 +1,130 @@
+"""Exact forward and inverse geometric mapping between original radiographs and classifier inputs."""
+
+from __future__ import annotations
+
+import math
+
+import cv2
+import numpy as np
+
+from backend.schemas import PreprocessingSpec, SpatialTransform
+
+
+def compute_spatial_transform(
+    normalized_width: int,
+    normalized_height: int,
+    spec: PreprocessingSpec,
+    encoded_width: int | None = None,
+    encoded_height: int | None = None,
+    exif_transposed: bool = False,
+) -> SpatialTransform:
+    """Compute forward geometric parameters from orientation-normalized image to classifier input."""
+    target_h, target_w = spec.input_size
+    enc_w = encoded_width if encoded_width is not None else normalized_width
+    enc_h = encoded_height if encoded_height is not None else normalized_height
+
+    if spec.resize_strategy == "direct_bilinear":
+        resized_w, resized_h = target_w, target_h
+        scale_x = resized_w / float(normalized_width)
+        scale_y = resized_h / float(normalized_height)
+        crop_box = (0, 0, target_w, target_h)
+        obs_x0, obs_y0 = 0.0, 0.0
+        obs_x1, obs_y1 = float(normalized_width), float(normalized_height)
+        obs_frac = 1.0
+    elif spec.resize_strategy == "resize_256_center_crop_224":
+        # Match torchvision.transforms.Resize(256) + CenterCrop((target_h, target_w))
+        short_edge = 256
+        if normalized_width <= normalized_height:
+            resized_w = short_edge
+            resized_h = int(round(short_edge * (normalized_height / float(normalized_width))))
+        else:
+            resized_h = short_edge
+            resized_w = int(round(short_edge * (normalized_width / float(normalized_height))))
+
+        scale_x = resized_w / float(normalized_width)
+        scale_y = resized_h / float(normalized_height)
+
+        crop_top = int(round((resized_h - target_h) / 2.0))
+        crop_left = int(round((resized_w - target_w) / 2.0))
+        crop_right = crop_left + target_w
+        crop_bottom = crop_top + target_h
+        crop_box = (crop_left, crop_top, crop_right, crop_bottom)
+
+        # Map crop box back into normalized original coordinates
+        obs_x0 = max(0.0, crop_left / scale_x)
+        obs_y0 = max(0.0, crop_top / scale_y)
+        obs_x1 = min(float(normalized_width), crop_right / scale_x)
+        obs_y1 = min(float(normalized_height), crop_bottom / scale_y)
+        obs_area = max(0.0, obs_x1 - obs_x0) * max(0.0, obs_y1 - obs_y0)
+        obs_frac = obs_area / float(normalized_width * normalized_height)
+    else:
+        raise ValueError(f"Unsupported resize_strategy: {spec.resize_strategy}")
+
+    return SpatialTransform(
+        encoded_width=enc_w,
+        encoded_height=enc_h,
+        exif_transposed=exif_transposed,
+        normalized_width=normalized_width,
+        normalized_height=normalized_height,
+        resize_strategy=spec.resize_strategy,
+        resized_width=resized_w,
+        resized_height=resized_h,
+        scale_x=round(scale_x, 6),
+        scale_y=round(scale_y, 6),
+        crop_box=crop_box,
+        padding_box=(0, 0, 0, 0),
+        classifier_width=target_w,
+        classifier_height=target_h,
+        observed_region_in_normalized=(
+            round(obs_x0, 4),
+            round(obs_y0, 4),
+            round(obs_x1, 4),
+            round(obs_y1, 4),
+        ),
+        observed_area_fraction=round(obs_frac, 6),
+    )
+
+
+def inverse_map_to_original(
+    classifier_map: np.ndarray,
+    transform: SpatialTransform,
+    interpolation: str = "continuous",
+) -> tuple[np.ndarray, np.ndarray]:
+    """Project a classifier-space (H_c, W_c) map back into orientation-normalized original coordinates.
+
+    Returns:
+        (aligned_map, observed_mask)
+        - aligned_map: float32 (normalized_height, normalized_width) with np.nan outside observed region.
+        - observed_mask: bool (normalized_height, normalized_width), True only inside classifier field.
+    """
+    arr = np.asarray(classifier_map, dtype=np.float32)
+    expected_shape = (transform.classifier_height, transform.classifier_width)
+    if arr.shape != expected_shape:
+        raise ValueError(
+            f"Expected classifier-space map of shape {expected_shape}, got {arr.shape}."
+        )
+    if not np.isfinite(arr).all():
+        raise ValueError("Classifier-space attribution map contains non-finite values.")
+
+    norm_h = transform.normalized_height
+    norm_w = transform.normalized_width
+    x0_f, y0_f, x1_f, y1_f = transform.observed_region_in_normalized
+
+    x0 = max(0, int(math.floor(x0_f + 0.5)))
+    y0 = max(0, int(math.floor(y0_f + 0.5)))
+    x1 = min(norm_w, int(math.floor(x1_f + 0.5)))
+    y1 = min(norm_h, int(math.floor(y1_f + 0.5)))
+
+    obs_w = max(1, x1 - x0)
+    obs_h = max(1, y1 - y0)
+
+    cv_interp = cv2.INTER_NEAREST if interpolation == "binary" else cv2.INTER_LINEAR
+    mapped_patch = cv2.resize(arr, (obs_w, obs_h), interpolation=cv_interp).astype(np.float32)
+
+    aligned = np.full((norm_h, norm_w), np.nan, dtype=np.float32)
+    aligned[y0:y1, x0:x1] = mapped_patch
+
+    observed_mask = np.zeros((norm_h, norm_w), dtype=bool)
+    observed_mask[y0:y1, x0:x1] = True
+
+    return aligned, observed_mask

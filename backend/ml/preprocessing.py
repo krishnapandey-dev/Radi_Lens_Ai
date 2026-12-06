@@ -1,4 +1,4 @@
-"""Configurable classifier preprocessing with spatial alignment preservation."""
+"""Configurable classifier preprocessing with spatial transform tracking."""
 
 from __future__ import annotations
 
@@ -7,7 +7,8 @@ import torch
 from PIL import Image
 from torchvision import transforms
 
-from backend.schemas import PreprocessingSpec
+from backend.ml.geometry import compute_spatial_transform
+from backend.schemas import PreprocessingSpec, SpatialTransform
 
 
 def _build_resize_transform(spec: PreprocessingSpec) -> transforms.Compose:
@@ -27,13 +28,26 @@ def _build_resize_transform(spec: PreprocessingSpec) -> transforms.Compose:
 def prepare_classifier_inputs(
     image: Image.Image,
     spec: PreprocessingSpec,
-) -> tuple[torch.Tensor, np.ndarray]:
-    """Return ((1, 3, H, W) normalized tensor, (H, W, 3) float32 RGB image in [0, 1]).
+    encoded_width: int | None = None,
+    encoded_height: int | None = None,
+    exif_transposed: bool = False,
+) -> tuple[torch.Tensor, np.ndarray, SpatialTransform]:
+    """Return ((1, 3, H, W) tensor, (H, W, 3) float32 RGB [0, 1], SpatialTransform).
 
-    The float32 RGB array preserves exact pixel alignment with the classifier input tensor
-    for Grad-CAM, Grad-CAM++, LIME, and SHAP overlays.
+    Maintains exact forward and inverse coordinate geometry between the orientation-normalized
+    original image and the 224x224 classifier input.
     """
     rgb = image.convert("RGB")
+    norm_w, norm_h = rgb.size
+    spatial_transform = compute_spatial_transform(
+        normalized_width=norm_w,
+        normalized_height=norm_h,
+        spec=spec,
+        encoded_width=encoded_width,
+        encoded_height=encoded_height,
+        exif_transposed=exif_transposed,
+    )
+
     resized = _build_resize_transform(spec)(rgb)
     rgb_float = np.asarray(resized, dtype=np.float32) / 255.0
     rgb_float = np.clip(rgb_float, 0.0, 1.0)
@@ -44,7 +58,7 @@ def prepare_classifier_inputs(
         mean=list(spec.normalize_mean),
         std=list(spec.normalize_std),
     )
-    return tensor.unsqueeze(0), rgb_float
+    return tensor.unsqueeze(0), rgb_float, spatial_transform
 
 
 def preprocess_rgb_batch(

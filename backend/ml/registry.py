@@ -168,16 +168,17 @@ class ModelRegistry:
         target_device = resolve_device(device_override or self.config.device_preference)
         ckpt_path = self.get_checkpoint_path(model_id)
         expected = reg.expected_sha256 if self._verify_checksum else None
+        arch = self._build_architecture(reg)
         meta, state_dict = inspect_checkpoint(
             model_id=model_id,
             path=ckpt_path,
             default_threshold=reg.default_threshold,
             expected_sha256=expected,
+            instantiated_model=arch,
         )
         with self._lock:
             self._metadata_cache[model_id] = meta
 
-        arch = self._build_architecture(reg)
         model, actual_device = load_strict_model(arch, state_dict, target_device)
         target_layers = get_xai_target_layers(model_id, model)
         entry = LoadedModelEntry(
@@ -219,11 +220,13 @@ class ModelRegistry:
         reg = self.get_registration(model_id)
         ckpt_path = self.get_checkpoint_path(model_id)
         expected = reg.expected_sha256 if self._verify_checksum else None
+        arch = self._build_architecture(reg)
         meta, _ = inspect_checkpoint(
             model_id=model_id,
             path=ckpt_path,
             default_threshold=reg.default_threshold,
             expected_sha256=expected,
+            instantiated_model=arch,
         )
         with self._lock:
             self._metadata_cache[model_id] = meta

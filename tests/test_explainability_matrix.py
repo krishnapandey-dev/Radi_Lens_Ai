@@ -37,16 +37,16 @@ def test_16_model_xai_combinations_and_overlay_alignment(
     technique: XAITechnique,
 ) -> None:
     entry = shared_registry.get_model(model_id)
-    tensor, rgb_224 = prepare_classifier_inputs(synthetic_image, entry.registration.preprocessing)
+    tensor, rgb_224, tf = prepare_classifier_inputs(synthetic_image, entry.registration.preprocessing)
 
     if technique == XAITechnique.GRADCAM:
-        res = explain_gradcam(entry, tensor, synthetic_image, target_class_index=1, save_artifacts=True, artifact_prefix="t16", config=shared_config)
+        res = explain_gradcam(entry, tensor, synthetic_image, target_class_index=1, spatial_transform=tf, save_artifacts=True, artifact_prefix="t16", config=shared_config)
     elif technique == XAITechnique.GRADCAM_PLUS:
-        res = explain_gradcam_plus(entry, tensor, synthetic_image, target_class_index=1, save_artifacts=True, artifact_prefix="t16", config=shared_config)
+        res = explain_gradcam_plus(entry, tensor, synthetic_image, target_class_index=1, spatial_transform=tf, save_artifacts=True, artifact_prefix="t16", config=shared_config)
     elif technique == XAITechnique.LIME:
-        res = explain_lime(entry, rgb_224, synthetic_image, target_class_index=1, num_samples=25, save_artifacts=True, artifact_prefix="t16", config=shared_config)
+        res = explain_lime(entry, rgb_224, synthetic_image, target_class_index=1, num_samples=25, spatial_transform=tf, save_artifacts=True, artifact_prefix="t16", config=shared_config)
     else:
-        res = explain_shap(entry, rgb_224, synthetic_image, target_class_index=1, max_evals=16, batch_size=8, save_artifacts=True, artifact_prefix="t16", config=shared_config)
+        res = explain_shap(entry, rgb_224, synthetic_image, target_class_index=1, max_evals=16, batch_size=8, spatial_transform=tf, save_artifacts=True, artifact_prefix="t16", config=shared_config)
 
     assert res.status == "success", f"{model_id} + {technique.value} failed: {res.error}"
     assert res.heatmap_shape == (224, 224)
@@ -68,7 +68,7 @@ def test_lime_and_shap_determinism_with_fixed_seed(
     synthetic_image: Image.Image,
 ) -> None:
     entry = shared_registry.get_model("resnet18")
-    _, rgb_224 = prepare_classifier_inputs(synthetic_image, entry.registration.preprocessing)
+    _, rgb_224, tf = prepare_classifier_inputs(synthetic_image, entry.registration.preprocessing)
 
     l1 = explain_lime(entry, rgb_224, synthetic_image, target_class_index=1, num_samples=25, seed=42, save_artifacts=False, config=shared_config)
     l2 = explain_lime(entry, rgb_224, synthetic_image, target_class_index=1, num_samples=25, seed=42, save_artifacts=False, config=shared_config)

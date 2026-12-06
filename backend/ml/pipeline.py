@@ -1,4 +1,4 @@
-"""Unified multi-stage inference orchestration pipeline with hardened gating and memory bounds."""
+"""Unified multi-stage inference orchestration pipeline with exact spatial alignment and gating."""
 
 from __future__ import annotations
 
@@ -26,7 +26,11 @@ from backend.ml.security import (
     validate_request_budget,
 )
 from backend.ml.segmentation import LungSegmenter, SegmentationBundle
-from backend.ml.severity import ExperimentalAffectedAreaAssessor, SeverityMethodology
+from backend.ml.severity import (
+    ExperimentalAffectedAreaAssessor,
+    SeverityMethodology,
+    compute_attribution_coverage_proxy,
+)
 from backend.ml.suitability import ChestXRaySuitabilityAssessor
 from backend.ml.validation import validate_and_load_image
 from backend.schemas import (
@@ -34,9 +38,12 @@ from backend.schemas import (
     AnalysisRequest,
     AnalysisResponse,
     ExplanationResult,
+    ModelId,
     ModelPrediction,
+    PreprocessingSpec,
     SegmentationResult,
     SeverityResult,
+    SpatialTransform,
     SuitabilityOutcome,
     ValidationResult,
     XAITechnique,
@@ -68,6 +75,8 @@ class RadiLensPipeline:
         rgb_224: np.ndarray,
         original_image,
         target_class_index: int,
+        spatial_transform: SpatialTransform,
+        preprocessing_spec: PreprocessingSpec,
         request: AnalysisRequest,
         budget: dict[str, int],
         request_id: str,
@@ -78,6 +87,8 @@ class RadiLensPipeline:
                 input_tensor=input_tensor,
                 original_image=original_image,
                 target_class_index=target_class_index,
+                spatial_transform=spatial_transform,
+                preprocessing_spec=preprocessing_spec,
                 save_artifacts=request.save_artifacts,
                 artifact_prefix=request_id,
                 config=self.config,
@@ -88,6 +99,8 @@ class RadiLensPipeline:
                 input_tensor=input_tensor,
                 original_image=original_image,
                 target_class_index=target_class_index,
+                spatial_transform=spatial_transform,
+                preprocessing_spec=preprocessing_spec,
                 save_artifacts=request.save_artifacts,
                 artifact_prefix=request_id,
                 config=self.config,
@@ -100,6 +113,8 @@ class RadiLensPipeline:
                 target_class_index=target_class_index,
                 num_samples=budget["lime_num_samples"],
                 batch_size=budget["lime_batch_size"],
+                spatial_transform=spatial_transform,
+                preprocessing_spec=preprocessing_spec,
                 save_artifacts=request.save_artifacts,
                 artifact_prefix=request_id,
                 config=self.config,
@@ -112,6 +127,8 @@ class RadiLensPipeline:
                 target_class_index=target_class_index,
                 max_evals=budget["shap_max_evals"],
                 batch_size=budget["shap_batch_size"],
+                spatial_transform=spatial_transform,
+                preprocessing_spec=preprocessing_spec,
                 save_artifacts=request.save_artifacts,
                 artifact_prefix=request_id,
                 config=self.config,
@@ -125,7 +142,7 @@ class RadiLensPipeline:
         candidate_region_mask: np.ndarray | None = None,
         candidate_mask_source: str | None = None,
     ) -> AnalysisResponse:
-        """Execute the hardened inference pipeline with strict gating and failure isolation."""
+        """Execute the hardened, spatially aligned inference pipeline."""
         t0 = time.perf_counter()
         req_id = uuid.uuid4().hex[:12]
         device = resolve_device(self.config.device_preference)
@@ -159,7 +176,12 @@ class RadiLensPipeline:
                 status="failed",
                 device_used=device.type,
                 validation=ValidationResult(valid=False, error="Skipped due to invalid request."),
-                operations_summary={"requested": ["request_validation"], "executed": [], "skipped": ["all"], "failed": ["request_validation"]},
+                operations_summary={
+                    "requested": ["request_validation"],
+                    "executed": [],
+                    "skipped": ["all"],
+                    "failed": ["request_validation"],
+                },
                 total_latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 errors=[err_msg],
             )
@@ -244,7 +266,7 @@ class RadiLensPipeline:
             )
             ops["skipped"].append("segmentation")
 
-        # Determine classification input according to strict segmentation gating
+        # Classification input & segmentation gating
         classifier_pil = original_img
         used_lung_focused = False
         actual_input_used = "original_image"
@@ -267,7 +289,6 @@ class RadiLensPipeline:
                     "explicitly fell back to original image per server policy."
                 )
             else:
-                # Fail explicitly rather than silently substituting the original image
                 blocked_msg = (
                     f"Lung-focused classification requires valid segmentation, but segmentation "
                     f"status is '{seg_result.status}'."
@@ -298,19 +319,30 @@ class RadiLensPipeline:
         predictions: dict[str, ModelPrediction] = {}
         explanations: list[ExplanationResult] = []
         techniques = list(req.explanations)
+        first_proxy_candidate: tuple[ExplanationResult, np.ndarray, SpatialTransform] | None = None
 
         for model_id in requested_models:
             try:
                 with self.registry.acquire_model(model_id) as entry:
-                    tensor, rgb_224 = prepare_classifier_inputs(
+                    spec = entry.registration.preprocessing
+                    if req.preprocessing_override:
+                        override = req.preprocessing_override.get(ModelId(model_id))
+                        if override is not None:
+                            spec = override
+
+                    tensor, rgb_224, spatial_transform = prepare_classifier_inputs(
                         classifier_pil,
-                        entry.registration.preprocessing,
+                        spec,
+                        encoded_width=validation.encoded_width,
+                        encoded_height=validation.encoded_height,
+                        exif_transposed=validation.exif_transposed,
                     )
                     pred = predict_single(
                         entry=entry,
                         input_tensor=tensor,
                         used_lung_focused_input=used_lung_focused,
                         actual_input_used=actual_input_used,
+                        preprocessing_spec=spec,
                     )
                     predictions[model_id] = pred
 
@@ -333,6 +365,8 @@ class RadiLensPipeline:
                                     rgb_224=rgb_224,
                                     original_image=original_img,
                                     target_class_index=target_idx,
+                                    spatial_transform=spatial_transform,
+                                    preprocessing_spec=spec,
                                     request=req,
                                     budget=budget,
                                     request_id=req_id,
@@ -354,6 +388,20 @@ class RadiLensPipeline:
                                         f"xai[{model_id}:{tech.value}] artifact save skipped: "
                                         f"{exp.configuration['artifact_save_error']}"
                                     )
+                                if (
+                                    req.compute_attribution_proxy
+                                    and first_proxy_candidate is None
+                                    and exp.raw_artifact_path is not None
+                                ):
+                                    try:
+                                        with np.load(exp.raw_artifact_path) as data:
+                                            first_proxy_candidate = (
+                                                exp,
+                                                data["raw_map_classifier_space"],
+                                                spatial_transform,
+                                            )
+                                    except Exception:
+                                        pass
                             else:
                                 ops["failed"].append(f"xai:{model_id}:{tech.value}")
                                 errors.append(f"xai[{model_id}:{tech.value}]: {exp.error}")
@@ -363,7 +411,6 @@ class RadiLensPipeline:
                         for tech in techniques:
                             ops["skipped"].append(f"xai:{model_id}:{tech.value}")
 
-                    # Explicitly drop local tensor references before leaving acquire_model scope
                     del tensor, rgb_224
             except Exception as exc:
                 err_msg = sanitize_error_message(exc, f"model_execution_{model_id}")
@@ -396,12 +443,35 @@ class RadiLensPipeline:
                 if (seg_bundle is not None and seg_result.status == "success")
                 else None
             )
-            severity = self.severity_assessor.evaluate(
-                combined_lung_mask=combined_mask,
-                candidate_region_mask=candidate_region_mask,
-                candidate_mask_source=candidate_mask_source,
-                segmentation_status=seg_result.status,
-            )
+            proxy_res = None
+            if req.compute_attribution_proxy and combined_mask is not None and first_proxy_candidate is not None:
+                c_exp, c_raw, c_tf = first_proxy_candidate
+                proxy_res = compute_attribution_coverage_proxy(
+                    combined_lung_mask=combined_mask,
+                    raw_attribution_map=c_raw,
+                    transform=c_tf,
+                    model_id=c_exp.model_id,
+                    technique=c_exp.technique,
+                    target_class=c_exp.explained_target_class,
+                    threshold=req.attribution_proxy_threshold,
+                )
+
+            if isinstance(self.severity_assessor, ExperimentalAffectedAreaAssessor):
+                severity = self.severity_assessor.evaluate(
+                    combined_lung_mask=combined_mask,
+                    candidate_region_mask=candidate_region_mask,
+                    candidate_mask_source=candidate_mask_source,
+                    segmentation_status=seg_result.status,
+                    attribution_proxy=proxy_res,
+                )
+            else:
+                severity = self.severity_assessor.evaluate(
+                    combined_lung_mask=combined_mask,
+                    candidate_region_mask=candidate_region_mask,
+                    candidate_mask_source=candidate_mask_source,
+                    segmentation_status=seg_result.status,
+                )
+
             if severity.status == "failed":
                 ops["failed"].append("severity")
                 if severity.error:

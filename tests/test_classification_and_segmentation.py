@@ -22,7 +22,7 @@ def test_classification_probabilities_and_comparison(
     preds: dict[str, ModelPrediction] = {}
     for model_id in shared_registry.supported_models:
         entry = shared_registry.get_model(model_id)
-        tensor, _ = prepare_classifier_inputs(synthetic_image, entry.registration.preprocessing)
+        tensor, _, _ = prepare_classifier_inputs(synthetic_image, entry.registration.preprocessing)
         pred = predict_single(entry, tensor)
         assert pred.status == "success"
         assert pred.normal_probability is not None and pred.pneumonia_probability is not None
