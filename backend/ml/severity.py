@@ -87,6 +87,31 @@ def compute_attribution_coverage_proxy(
     )
 
 
+def _validate_binary_2d_mask(mask: np.ndarray, role: str) -> tuple[bool, np.ndarray | None, str | None]:
+    """Validate that a mask is 2D, finite, and strictly binary (bool or {0, 1})."""
+    arr = np.asarray(mask)
+    if arr.ndim != 2:
+        return False, None, f"{role} must be a 2D array, got shape {arr.shape}."
+
+    if arr.dtype == np.bool_:
+        return True, arr, None
+
+    if not (np.issubdtype(arr.dtype, np.integer) or np.issubdtype(arr.dtype, np.floating)):
+        return False, None, f"{role} has unsupported dtype '{arr.dtype}'; expected boolean or binary numeric."
+
+    if np.issubdtype(arr.dtype, np.floating) and not np.isfinite(arr).all():
+        return False, None, f"{role} contains non-finite values."
+
+    is_binary = bool(np.all((arr == 0) | (arr == 1)))
+    if not is_binary:
+        return (
+            False,
+            None,
+            f"{role} must contain strictly binary values (bool or {{0, 1}}); probabilistic or multi-level masks are rejected.",
+        )
+    return True, arr > 0, None
+
+
 class ExperimentalAffectedAreaAssessor:
     """Experimental geometric assessor calculating candidate-mask coverage inside lung masks."""
 
@@ -100,14 +125,21 @@ class ExperimentalAffectedAreaAssessor:
         candidate_mask_source: str | None = None,
         segmentation_status: str = "success",
         attribution_proxy: AttributionCoverageProxyResult | None = None,
+        lung_coordinate_frame: str = "original_normalized_image",
+        candidate_coordinate_frame: str | None = None,
     ) -> SeverityResult:
-        """Compute affected lung percentage only when segmentation succeeded and a candidate mask is supplied."""
+        """Compute affected lung percentage only when segmentation succeeded and a binary candidate mask is supplied."""
+        clean_source = candidate_mask_source.strip() if isinstance(candidate_mask_source, str) else None
+        if clean_source == "":
+            clean_source = None
+
         if segmentation_status != "success" or combined_lung_mask is None:
             return SeverityResult(
                 status="unavailable",
                 experimental=True,
                 methodology=self.name,
                 methodology_verified=False,
+                candidate_mask_source=clean_source,
                 severity_category="UNAVAILABLE_EXPERIMENTAL",
                 attribution_proxy=attribution_proxy,
                 limitations=DEFAULT_LIMITATIONS
@@ -116,20 +148,20 @@ class ExperimentalAffectedAreaAssessor:
                 ],
             )
 
-        lung = np.asarray(combined_lung_mask)
-        if lung.ndim != 2 or not np.isfinite(lung).all():
+        lung_ok, lung_bool, lung_err = _validate_binary_2d_mask(combined_lung_mask, "Combined lung mask")
+        if not lung_ok or lung_bool is None:
             return SeverityResult(
                 status="failed",
                 experimental=True,
                 methodology=self.name,
                 methodology_verified=False,
+                candidate_mask_source=clean_source,
                 severity_category="UNAVAILABLE_EXPERIMENTAL",
                 attribution_proxy=attribution_proxy,
                 limitations=DEFAULT_LIMITATIONS,
-                error="Combined lung mask must be a finite 2D array.",
+                error=lung_err or "Combined lung mask is invalid.",
             )
 
-        lung_bool = lung > 0
         lung_pixels = int(np.sum(lung_bool))
         if lung_pixels == 0:
             return SeverityResult(
@@ -137,6 +169,7 @@ class ExperimentalAffectedAreaAssessor:
                 experimental=True,
                 methodology=self.name,
                 methodology_verified=False,
+                candidate_mask_source=clean_source,
                 severity_category="UNAVAILABLE_EXPERIMENTAL",
                 attribution_proxy=attribution_proxy,
                 limitations=DEFAULT_LIMITATIONS
@@ -155,24 +188,68 @@ class ExperimentalAffectedAreaAssessor:
                 + ["No caller-supplied candidate affected-region mask was provided."],
             )
 
-        cand = np.asarray(candidate_region_mask)
-        if cand.shape != lung_bool.shape or not np.isfinite(cand).all():
+        if clean_source is None:
             return SeverityResult(
                 status="failed",
                 experimental=True,
                 methodology=self.name,
                 methodology_verified=False,
-                candidate_mask_source=candidate_mask_source,
+                severity_category="UNAVAILABLE_EXPERIMENTAL",
+                attribution_proxy=attribution_proxy,
+                limitations=DEFAULT_LIMITATIONS,
+                error="Candidate-region provenance (candidate_mask_source) must be non-empty when candidate_region_mask is supplied.",
+            )
+
+        if candidate_coordinate_frame is not None:
+            cand_frame = candidate_coordinate_frame.strip()
+            lung_frame = lung_coordinate_frame.strip()
+            if not cand_frame or cand_frame != lung_frame:
+                return SeverityResult(
+                    status="failed",
+                    experimental=True,
+                    methodology=self.name,
+                    methodology_verified=False,
+                    candidate_mask_source=clean_source,
+                    severity_category="UNAVAILABLE_EXPERIMENTAL",
+                    attribution_proxy=attribution_proxy,
+                    limitations=DEFAULT_LIMITATIONS,
+                    error=(
+                        f"Coordinate frame mismatch: candidate_coordinate_frame='{candidate_coordinate_frame}' "
+                        f"does not match lung_coordinate_frame='{lung_coordinate_frame}'."
+                    ),
+                )
+
+        cand_ok, cand_bool, cand_err = _validate_binary_2d_mask(candidate_region_mask, "Candidate region mask")
+        if not cand_ok or cand_bool is None:
+            return SeverityResult(
+                status="failed",
+                experimental=True,
+                methodology=self.name,
+                methodology_verified=False,
+                candidate_mask_source=clean_source,
+                severity_category="UNAVAILABLE_EXPERIMENTAL",
+                attribution_proxy=attribution_proxy,
+                limitations=DEFAULT_LIMITATIONS,
+                error=cand_err or "Candidate region mask is invalid.",
+            )
+
+        if cand_bool.shape != lung_bool.shape:
+            return SeverityResult(
+                status="failed",
+                experimental=True,
+                methodology=self.name,
+                methodology_verified=False,
+                candidate_mask_source=clean_source,
                 severity_category="UNAVAILABLE_EXPERIMENTAL",
                 attribution_proxy=attribution_proxy,
                 limitations=DEFAULT_LIMITATIONS,
                 error=(
-                    f"Candidate mask shape {cand.shape} does not match lung mask shape "
-                    f"{lung_bool.shape}, or contains non-finite values."
+                    f"Candidate mask shape {cand_bool.shape} does not match lung mask shape "
+                    f"{lung_bool.shape}."
                 ),
             )
 
-        overlap_pixels = int(np.sum(lung_bool & (cand > 0)))
+        overlap_pixels = int(np.sum(lung_bool & cand_bool))
         affected_pct = round((overlap_pixels / lung_pixels) * 100.0, 2)
 
         return SeverityResult(
@@ -183,10 +260,11 @@ class ExperimentalAffectedAreaAssessor:
             affected_lung_percentage=affected_pct,
             rale_inspired_score_out_of_16=None,
             severity_category="UNAVAILABLE_EXPERIMENTAL",
-            candidate_mask_source=candidate_mask_source or "caller_supplied_mask",
+            candidate_mask_source=clean_source,
             attribution_proxy=attribution_proxy,
             limitations=DEFAULT_LIMITATIONS
             + [
-                "RALE-inspired score out of 16 and severity category remain unset until clinical quadrant scoring rules are verified."
+                f"Coordinate frame check verified shape {lung_bool.shape} under declared frame '{lung_coordinate_frame}'; matching dimensions alone do not independently verify anatomical co-registration.",
+                "RALE-inspired score out of 16 and severity category remain unset until clinical quadrant scoring rules are verified.",
             ],
         )

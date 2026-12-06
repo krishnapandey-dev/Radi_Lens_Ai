@@ -22,6 +22,7 @@ def explain_gradcam(
     save_artifacts: bool = True,
     artifact_prefix: str = "xai",
     config: EngineConfig | None = None,
+    raw_map_sink: list[np.ndarray] | None = None,
 ) -> ExplanationResult:
     """Generate a spatially aligned Grad-CAM attribution heatmap."""
     return run_cam_explanation(
@@ -36,4 +37,5 @@ def explain_gradcam(
         save_artifacts=save_artifacts,
         artifact_prefix=artifact_prefix,
         config=config,
+        raw_map_sink=raw_map_sink,
     )

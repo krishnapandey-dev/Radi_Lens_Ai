@@ -114,6 +114,9 @@ class EngineConfig:
     max_estimated_xai_workload_units: int = field(
         default_factory=lambda: int(os.getenv("RADILENS_MAX_XAI_WORKLOAD_UNITS", "1200"))
     )
+    max_xai_visualization_edge: int = field(
+        default_factory=lambda: int(os.getenv("RADILENS_MAX_XAI_VIZ_EDGE", "1024"))
+    )
 
     # Segmentation probability threshold and provisional quality gating thresholds
     segmentation_threshold: float = field(
@@ -196,6 +199,8 @@ class EngineConfig:
             raise ValueError("max_explanation_combinations must be between 0 and 16.")
         if self.max_estimated_xai_workload_units < 0:
             raise ValueError("max_estimated_xai_workload_units cannot be negative.")
+        if self.max_xai_visualization_edge <= 0:
+            raise ValueError("max_xai_visualization_edge must be positive.")
         if not (0.0 < self.segmentation_threshold < 1.0):
             raise ValueError("segmentation_threshold must be strictly between 0 and 1.")
         if not (0.0 <= self.min_combined_lung_coverage < self.max_combined_lung_coverage <= 1.0):

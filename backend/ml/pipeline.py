@@ -81,6 +81,7 @@ class RadiLensPipeline:
         request: AnalysisRequest,
         budget: dict[str, int],
         request_id: str,
+        raw_map_sink: list[np.ndarray] | None = None,
     ) -> ExplanationResult:
         if technique == XAITechnique.GRADCAM:
             return explain_gradcam(
@@ -93,6 +94,7 @@ class RadiLensPipeline:
                 save_artifacts=request.save_artifacts,
                 artifact_prefix=request_id,
                 config=self.config,
+                raw_map_sink=raw_map_sink,
             )
         if technique == XAITechnique.GRADCAM_PLUS:
             return explain_gradcam_plus(
@@ -105,6 +107,7 @@ class RadiLensPipeline:
                 save_artifacts=request.save_artifacts,
                 artifact_prefix=request_id,
                 config=self.config,
+                raw_map_sink=raw_map_sink,
             )
         if technique == XAITechnique.LIME:
             return explain_lime(
@@ -119,6 +122,7 @@ class RadiLensPipeline:
                 save_artifacts=request.save_artifacts,
                 artifact_prefix=request_id,
                 config=self.config,
+                raw_map_sink=raw_map_sink,
             )
         if technique == XAITechnique.SHAP:
             return explain_shap(
@@ -133,6 +137,7 @@ class RadiLensPipeline:
                 save_artifacts=request.save_artifacts,
                 artifact_prefix=request_id,
                 config=self.config,
+                raw_map_sink=raw_map_sink,
             )
         raise ValueError(f"Unsupported XAI technique: {technique}")
 
@@ -221,6 +226,8 @@ class RadiLensPipeline:
                         )
 
                     for tech in techniques:
+                        need_raw_proxy = capture_proxy_candidate and proxy_candidate is None
+                        raw_sink: list[np.ndarray] | None = [] if need_raw_proxy else None
                         try:
                             exp = self._run_explanation(
                                 technique=tech,
@@ -234,6 +241,7 @@ class RadiLensPipeline:
                                 request=req,
                                 budget=budget,
                                 request_id=req_id,
+                                raw_map_sink=raw_sink,
                             )
                         except Exception as xai_exc:
                             exp = ExplanationResult(
@@ -252,23 +260,18 @@ class RadiLensPipeline:
                                     f"xai[{model_id}:{tech.value}] artifact save skipped: "
                                     f"{exp.configuration['artifact_save_error']}"
                                 )
-                            if (
-                                capture_proxy_candidate
-                                and proxy_candidate is None
-                                and exp.raw_artifact_path is not None
-                            ):
-                                try:
-                                    with np.load(exp.raw_artifact_path) as data:
-                                        proxy_candidate = (
-                                            exp,
-                                            np.array(data["raw_map_classifier_space"], copy=True),
-                                            spatial_transform,
-                                        )
-                                except Exception:
-                                    pass
+                            if need_raw_proxy and raw_sink:
+                                proxy_candidate = (
+                                    exp,
+                                    raw_sink[0],
+                                    spatial_transform,
+                                )
                         else:
                             failed_ops.append(f"xai:{model_id}:{tech.value}")
                             model_errors.append(f"xai[{model_id}:{tech.value}]: {exp.error}")
+                        if raw_sink is not None:
+                            raw_sink.clear()
+                            raw_sink = None
                 else:
                     failed_ops.append(f"classification:{model_id}")
                     model_errors.append(f"classification[{model_id}]: {pred.error}")
@@ -311,6 +314,7 @@ class RadiLensPipeline:
         request: AnalysisRequest | dict | None = None,
         candidate_region_mask: np.ndarray | None = None,
         candidate_mask_source: str | None = None,
+        candidate_coordinate_frame: str | None = None,
     ) -> AnalysisResponse:
         """Execute the hardened, spatially aligned inference pipeline."""
         t0 = time.perf_counter()
@@ -370,6 +374,7 @@ class RadiLensPipeline:
             + (["segmentation"] if req.run_segmentation else [])
             + [f"classification:{m}" for m in requested_models]
             + [f"xai:{m}:{t.value}" for m in requested_models for t in req.explanations]
+            + (["attribution_proxy"] if (req.mode in (AnalysisMode.DETAILED, AnalysisMode.COMPARATIVE) and req.compute_attribution_proxy) else [])
             + (["severity"] if req.mode in (AnalysisMode.DETAILED, AnalysisMode.COMPARATIVE) else [])
         )
 
@@ -578,25 +583,42 @@ class RadiLensPipeline:
                 else None
             )
             proxy_res = None
-            if req.compute_attribution_proxy and combined_mask is not None and first_proxy_candidate is not None:
-                c_exp, c_raw, c_tf = first_proxy_candidate
-                try:
-                    proxy_res = compute_attribution_coverage_proxy(
-                        combined_lung_mask=combined_mask,
-                        raw_attribution_map=c_raw,
-                        transform=c_tf,
-                        model_id=c_exp.model_id,
-                        technique=c_exp.technique,
-                        target_class=c_exp.explained_target_class,
-                        threshold=req.attribution_proxy_threshold,
-                    )
-                except Exception as proxy_exc:
-                    proxy_err = sanitize_error_message(proxy_exc, "attribution_proxy")
-                    ops["failed"].append("attribution_proxy")
-                    errors.append(f"attribution_proxy: {proxy_err}")
+            if req.compute_attribution_proxy:
+                if combined_mask is None:
+                    ops["skipped"].append("attribution_proxy")
                     warnings.append(
-                        "Experimental attribution coverage proxy failed and was omitted from severity output."
+                        f"Experimental attribution coverage proxy unavailable: valid lung segmentation mask required (segmentation_status='{seg_result.status}')."
                     )
+                elif first_proxy_candidate is None:
+                    ops["skipped"].append("attribution_proxy")
+                    warnings.append(
+                        "Experimental attribution coverage proxy unavailable: no successful XAI explanation was generated."
+                    )
+                else:
+                    c_exp, c_raw, c_tf = first_proxy_candidate
+                    try:
+                        proxy_res = compute_attribution_coverage_proxy(
+                            combined_lung_mask=combined_mask,
+                            raw_attribution_map=c_raw,
+                            transform=c_tf,
+                            model_id=c_exp.model_id,
+                            technique=c_exp.technique,
+                            target_class=c_exp.explained_target_class,
+                            threshold=req.attribution_proxy_threshold,
+                        )
+                        ops["executed"].append("attribution_proxy")
+                    except Exception as proxy_exc:
+                        proxy_err = sanitize_error_message(proxy_exc, "attribution_proxy")
+                        ops["failed"].append("attribution_proxy")
+                        errors.append(f"attribution_proxy: {proxy_err}")
+                        warnings.append(
+                            "Experimental attribution coverage proxy failed and was omitted from severity output."
+                        )
+                    finally:
+                        c_raw = None
+                        first_proxy_candidate = None
+            else:
+                first_proxy_candidate = None
 
             try:
                 if isinstance(self.severity_assessor, ExperimentalAffectedAreaAssessor):
@@ -606,6 +628,8 @@ class RadiLensPipeline:
                         candidate_mask_source=candidate_mask_source,
                         segmentation_status=seg_result.status,
                         attribution_proxy=proxy_res,
+                        lung_coordinate_frame="original_normalized_image",
+                        candidate_coordinate_frame=candidate_coordinate_frame,
                     )
                 else:
                     severity = self.severity_assessor.evaluate(

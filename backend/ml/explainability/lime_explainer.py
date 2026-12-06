@@ -31,6 +31,7 @@ def explain_lime(
     artifact_prefix: str = "xai",
     preprocessing_spec: PreprocessingSpec | None = None,
     config: EngineConfig | None = None,
+    raw_map_sink: list[np.ndarray] | None = None,
 ) -> ExplanationResult:
     """Generate signed, deterministic LIME superpixel attributions bounded by EngineConfig."""
     cfg = config or get_default_config()
@@ -178,6 +179,7 @@ def explain_lime(
             save_artifacts=save_artifacts,
             artifact_prefix=artifact_prefix,
             config=cfg,
+            raw_map_sink=raw_map_sink,
         )
     except Exception as exc:
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
