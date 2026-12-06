@@ -135,9 +135,31 @@ class EngineConfig:
         default_factory=lambda: os.getenv("RADILENS_SEG_FALLBACK_POLICY", "fail").strip().lower()  # type: ignore[arg-type]
     )
 
-    # Server-controlled suitability policy (never overrideable by untrusted requests)
+    # Server-controlled suitability policy & pretrained verifier (never overrideable by untrusted requests)
     allow_uncertain_inputs: bool = field(
         default_factory=lambda: _env_bool("RADILENS_ALLOW_UNCERTAIN_INPUTS", False)
+    )
+    enable_pretrained_content_verifier: bool = field(
+        default_factory=lambda: _env_bool("RADILENS_ENABLE_CONTENT_VERIFIER", True)
+    )
+    verifier_allow_weight_download: bool = field(
+        default_factory=lambda: _env_bool("RADILENS_VERIFIER_ALLOW_DOWNLOAD", True)
+    )
+    verifier_weights_path: Path | None = field(
+        default_factory=lambda: (
+            Path(os.environ["RADILENS_VERIFIER_WEIGHTS_PATH"])
+            if os.getenv("RADILENS_VERIFIER_WEIGHTS_PATH")
+            else None
+        )
+    )
+    verifier_lateral_rejection_threshold: float = field(
+        default_factory=lambda: float(os.getenv("RADILENS_VERIFIER_LATERAL_REJECT_THRESHOLD", "0.90"))
+    )
+    verifier_frontal_acceptance_threshold: float = field(
+        default_factory=lambda: float(os.getenv("RADILENS_VERIFIER_FRONTAL_ACCEPT_THRESHOLD", "0.95"))
+    )
+    verifier_allow_auto_accept: bool = field(
+        default_factory=lambda: _env_bool("RADILENS_VERIFIER_ALLOW_AUTO_ACCEPT", False)
     )
 
     def __post_init__(self) -> None:
@@ -183,6 +205,10 @@ class EngineConfig:
             raise ValueError(
                 f"Invalid segmentation_fallback_policy: {self.segmentation_fallback_policy}"
             )
+        if not (0.5 < self.verifier_lateral_rejection_threshold <= 1.0):
+            raise ValueError("verifier_lateral_rejection_threshold must be in (0.5, 1.0].")
+        if not (0.5 < self.verifier_frontal_acceptance_threshold <= 1.0):
+            raise ValueError("verifier_frontal_acceptance_threshold must be in (0.5, 1.0].")
 
 
 def get_default_config() -> EngineConfig:
