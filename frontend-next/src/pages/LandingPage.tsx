@@ -14,7 +14,7 @@ import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { AttributionOverlayGraphic, ChestRadiographGraphic } from '../components/imaging/XaiViewport';
 import { LogoMark } from '../components/ui/LogoMark';
-import { CLASSIFIERS } from '../data/mockData';
+import { CLASSIFIERS } from '../mocks/mockData';
 
 export function LandingPage() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);

@@ -1,6 +1,21 @@
 import { createContext, useContext, useState, type ReactNode } from 'react';
-import { DEMO_ANALYSES } from '../data/mockData';
-import type { AnalysisRequest, AnalysisResponse, ModelId, XAITechnique } from '../types/radiology';
+import {
+  DEFAULT_ACCOUNT_SETTINGS,
+  DEMO_ANALYSES,
+  MOCK_NOTIFICATIONS,
+  MOCK_PATIENTS,
+  MOCK_REPORTS,
+} from '../mocks/mockData';
+import type {
+  AccountSettingsState,
+  AnalysisRequest,
+  AnalysisResponse,
+  MockPatientRecord,
+  ModelId,
+  NotificationItem,
+  ReportRecord,
+  XAITechnique,
+} from '../types/radiology';
 
 export type PatientLinkageMode = 'standalone' | 'existing' | 'new';
 
@@ -32,6 +47,21 @@ interface StudioContextValue {
   setConfig: React.Dispatch<React.SetStateAction<AnalysisRequest>>;
   analyses: Record<string, AnalysisResponse>;
   saveAnalysisRun: (res: AnalysisResponse) => void;
+  patients: MockPatientRecord[];
+  addPatient: (patient: Omit<MockPatientRecord, 'priorAnalyses' | 'lastUpdated' | 'createdAt' | 'status'> & { status?: MockPatientRecord['status'] }) => void;
+  updatePatient: (id: string, patch: Partial<Omit<MockPatientRecord, 'id'>>) => void;
+  toggleArchivePatient: (id: string) => void;
+  deletePatient: (id: string) => void;
+  reports: ReportRecord[];
+  generateReportForAnalysis: (analysisId: string) => ReportRecord;
+  retryReport: (reportId: string) => void;
+  deleteReport: (reportId: string) => void;
+  notifications: NotificationItem[];
+  unreadCount: number;
+  markNotificationRead: (id: string) => void;
+  markAllNotificationsRead: () => void;
+  accountSettings: AccountSettingsState;
+  updateAccountSettings: (patch: Partial<AccountSettingsState>) => void;
   setModePreset: (mode: AnalysisRequest['mode']) => void;
   toggleModel: (modelId: ModelId) => void;
   toggleExplanation: (tech: XAITechnique) => void;
@@ -73,9 +103,173 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const [newPatientAgeBand, setNewPatientAgeBand] = useState('40–49');
   const [config, setConfig] = useState<AnalysisRequest>(DEFAULT_CONFIG);
   const [analyses, setAnalyses] = useState<Record<string, AnalysisResponse>>(DEMO_ANALYSES);
+  const [patients, setPatients] = useState<MockPatientRecord[]>(MOCK_PATIENTS);
+  const [reports, setReports] = useState<ReportRecord[]>(MOCK_REPORTS);
+  const [notifications, setNotifications] = useState<NotificationItem[]>(MOCK_NOTIFICATIONS);
+  const [accountSettings, setAccountSettings] = useState<AccountSettingsState>(DEFAULT_ACCOUNT_SETTINGS);
+
+  const unreadCount = notifications.filter((n) => !n.read).length;
 
   const saveAnalysisRun = (res: AnalysisResponse) => {
     setAnalyses((prev) => ({ [res.request_id]: res, ...prev }));
+    const today = new Date().toISOString().slice(0, 10);
+    if (res.patient_id) {
+      setPatients((prev) => {
+        const exists = prev.some((p) => p.id === res.patient_id);
+        if (exists) {
+          return prev.map((p) =>
+            p.id === res.patient_id
+              ? { ...p, priorAnalyses: p.priorAnalyses + 1, lastUpdated: today }
+              : p,
+          );
+        }
+        return [
+          {
+            id: res.patient_id as string,
+            ageBand: newPatientAgeBand || 'Unspecified',
+            sex: 'Unspecified',
+            cohort: 'Studio-Linked',
+            status: 'Active',
+            createdAt: today,
+            priorAnalyses: 1,
+            lastUpdated: today,
+            notes: 'Created from AI Diagnostic Studio workflow (demo session).',
+          },
+          ...prev,
+        ];
+      });
+    }
+    const kind: NotificationItem['kind'] =
+      res.status === 'failed'
+        ? 'rejected'
+        : res.status === 'partial_success'
+          ? 'partial'
+          : 'completed';
+    setNotifications((prev) => [
+      {
+        id: `notif-${Date.now()}`,
+        kind,
+        title:
+          res.status === 'failed'
+            ? `Analysis Blocked — ${res.request_id}`
+            : res.status === 'partial_success'
+              ? `Analysis Partially Completed — ${res.request_id}`
+              : `Analysis Completed — ${res.request_id}`,
+        message: `${res.mode.toUpperCase()} demo workflow finished (${Object.keys(res.predictions).length} model output(s)).`,
+        timestamp: `${new Date().toISOString().replace('T', ' ').slice(0, 16)} UTC`,
+        read: false,
+        linkTo: `/results/${res.request_id}`,
+        linkLabel: 'View Results',
+      },
+      ...prev,
+    ]);
+  };
+
+  const addPatient: StudioContextValue['addPatient'] = (patient) => {
+    const today = new Date().toISOString().slice(0, 10);
+    setPatients((prev) => [
+      {
+        id: patient.id,
+        ageBand: patient.ageBand,
+        sex: patient.sex,
+        cohort: patient.cohort,
+        status: patient.status ?? 'Active',
+        createdAt: today,
+        priorAnalyses: 0,
+        lastUpdated: today,
+        notes: patient.notes,
+      },
+      ...prev,
+    ]);
+  };
+
+  const updatePatient: StudioContextValue['updatePatient'] = (id, patch) => {
+    const today = new Date().toISOString().slice(0, 10);
+    setPatients((prev) =>
+      prev.map((p) => (p.id === id ? { ...p, ...patch, lastUpdated: today } : p)),
+    );
+  };
+
+  const toggleArchivePatient = (id: string) => {
+    setPatients((prev) =>
+      prev.map((p) =>
+        p.id === id ? { ...p, status: p.status === 'Active' ? 'Archived' : 'Active' } : p,
+      ),
+    );
+  };
+
+  const deletePatient = (id: string) => {
+    setPatients((prev) => prev.filter((p) => p.id !== id));
+    if (selectedPatientId === id) {
+      setSelectedPatientId('');
+    }
+  };
+
+  const generateReportForAnalysis = (analysisId: string): ReportRecord => {
+    const target = analyses[analysisId];
+    const nextNum = 905 + reports.length;
+    const newReport: ReportRecord = {
+      id: `RPT-${nextNum}`,
+      analysisId,
+      patientId: target?.patient_id ?? null,
+      generatedAt: `${new Date().toISOString().replace('T', ' ').slice(0, 16)} UTC`,
+      status: 'Ready',
+    };
+    setReports((prev) => [newReport, ...prev]);
+    setNotifications((prev) => [
+      {
+        id: `notif-rpt-${Date.now()}`,
+        kind: 'report',
+        title: `Report Ready — ${newReport.id}`,
+        message: `Structured demonstration PDF preview ready for ${analysisId}.`,
+        timestamp: newReport.generatedAt,
+        read: false,
+        linkTo: `/reports/${newReport.id}/preview`,
+        linkLabel: 'Preview PDF',
+      },
+      ...prev,
+    ]);
+    return newReport;
+  };
+
+  const retryReport = (reportId: string) => {
+    const ts = `${new Date().toISOString().replace('T', ' ').slice(0, 16)} UTC`;
+    setReports((prev) =>
+      prev.map((r) => (r.id === reportId ? { ...r, status: 'Ready', generatedAt: ts } : r)),
+    );
+  };
+
+  const deleteReport = (reportId: string) => {
+    setReports((prev) => prev.filter((r) => r.id !== reportId));
+  };
+
+  const markNotificationRead = (id: string) => {
+    setNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, read: true } : n)));
+  };
+
+  const markAllNotificationsRead = () => {
+    setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+  };
+
+  const updateAccountSettings = (patch: Partial<AccountSettingsState>) => {
+    setAccountSettings((prev) => {
+      const next = { ...prev, ...patch };
+      if (patch.defaultMode || patch.preferredModel || patch.defaultXai) {
+        setConfig((cfg) => ({
+          ...cfg,
+          mode: next.defaultMode,
+          primary_model_id: next.preferredModel,
+          model_ids:
+            next.defaultMode === 'comparative'
+              ? cfg.model_ids && cfg.model_ids.length >= 2
+                ? cfg.model_ids
+                : ['resnet18', 'densenet121', 'vgg16', 'davit_tiny']
+              : [next.preferredModel],
+          explanations: [next.defaultXai],
+        }));
+      }
+      return next;
+    });
   };
 
   const setModePreset = (mode: AnalysisRequest['mode']) => {
@@ -159,6 +353,21 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         setConfig,
         analyses,
         saveAnalysisRun,
+        patients,
+        addPatient,
+        updatePatient,
+        toggleArchivePatient,
+        deletePatient,
+        reports,
+        generateReportForAnalysis,
+        retryReport,
+        deleteReport,
+        notifications,
+        unreadCount,
+        markNotificationRead,
+        markAllNotificationsRead,
+        accountSettings,
+        updateAccountSettings,
         setModePreset,
         toggleModel,
         toggleExplanation,

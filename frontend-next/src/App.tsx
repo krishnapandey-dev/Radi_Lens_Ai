@@ -4,16 +4,27 @@ import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { StudioProvider } from './context/StudioContext';
 import { LandingPage } from './pages/LandingPage';
 import { OverviewDashboardPage } from './pages/OverviewDashboardPage';
-import { PendingPhase22Page } from './pages/PendingPhase22Page';
+import { SystemErrorStatesPage } from './pages/SystemErrorStatesPage';
+import { AnalyticsDashboardPage } from './pages/analytics/AnalyticsDashboardPage';
 import { CreateAccountPage } from './pages/auth/CreateAccountPage';
 import { PasswordRecoveryPage } from './pages/auth/PasswordRecoveryPage';
 import { ResearchOnboardingPage } from './pages/auth/ResearchOnboardingPage';
 import { SignInPage } from './pages/auth/SignInPage';
 import { VerifyEmailPage } from './pages/auth/VerifyEmailPage';
+import { HelpMethodologyPage } from './pages/help/HelpMethodologyPage';
+import { AnalysisHistoryPage } from './pages/history/AnalysisHistoryPage';
+import { ModelLibraryPage } from './pages/models/ModelLibraryPage';
+import { NotificationsPage } from './pages/notifications/NotificationsPage';
+import { PatientFormPage } from './pages/patients/PatientFormPage';
+import { PatientProfilePage } from './pages/patients/PatientProfilePage';
+import { PatientRegistryPage } from './pages/patients/PatientRegistryPage';
+import { PdfReportPreviewPage } from './pages/reports/PdfReportPreviewPage';
+import { ReportCenterPage } from './pages/reports/ReportCenterPage';
 import { ExperimentalSeverityPage } from './pages/results/ExperimentalSeverityPage';
 import { LungSegmentationPage } from './pages/results/LungSegmentationPage';
 import { ModelComparisonPage } from './pages/results/ModelComparisonPage';
 import { ResultsExplainabilityPage } from './pages/results/ResultsExplainabilityPage';
+import { AccountSettingsPage } from './pages/settings/AccountSettingsPage';
 import { StudioConfigurePage } from './pages/studio/StudioConfigurePage';
 import { StudioReviewPage } from './pages/studio/StudioReviewPage';
 import { StudioUploadPage } from './pages/studio/StudioUploadPage';
@@ -49,127 +60,20 @@ export function App() {
             <Route path="/results/:analysisId/comparison" element={<ModelComparisonPage />} />
             <Route path="/results/:analysisId/severity" element={<ExperimentalSeverityPage />} />
 
-            {/* Pending Phase 2.2 Routes: 12 screens */}
-            <Route
-              path="/patients"
-              element={
-                <PendingPhase22Page
-                  title="Patient Registry"
-                  stitchRef="radilens_patient_registry"
-                  description="Pseudonymous patient record directory and search."
-                />
-              }
-            />
-            <Route
-              path="/patients/new"
-              element={
-                <PendingPhase22Page
-                  title="New Patient Record"
-                  stitchRef="radilens_patient_form"
-                  description="Create or edit a pseudonymous patient research record."
-                />
-              }
-            />
-            <Route
-              path="/patients/:patientId"
-              element={
-                <PendingPhase22Page
-                  title="Patient Profile"
-                  stitchRef="radilens_patient_profile"
-                  description="Longitudinal chest X-ray analyses and notes for a pseudonymous patient ID."
-                />
-              }
-            />
-            <Route
-              path="/history"
-              element={
-                <PendingPhase22Page
-                  title="Analysis History"
-                  stitchRef="radilens_analysis_history"
-                  description="Searchable history of prior chest X-ray analyses and statuses."
-                />
-              }
-            />
-            <Route
-              path="/reports"
-              element={
-                <PendingPhase22Page
-                  title="Report Center"
-                  stitchRef="radilens_report_center"
-                  description="Generated A4 PDF research summaries and export archive."
-                />
-              }
-            />
-            <Route
-              path="/reports/:reportId/preview"
-              element={
-                <PendingPhase22Page
-                  title="PDF Report Preview"
-                  stitchRef="radilens_pdf_report_preview"
-                  description="Printable A4 research report preview with provenance and limitations."
-                />
-              }
-            />
-            <Route
-              path="/analytics"
-              element={
-                <PendingPhase22Page
-                  title="Analytics Dashboard"
-                  stitchRef="radilens_analytics_dashboard"
-                  description="Aggregate model usage, prediction trends, and latency analytics."
-                />
-              }
-            />
-            <Route
-              path="/models"
-              element={
-                <PendingPhase22Page
-                  title="Model Library"
-                  stitchRef="radilens_model_library"
-                  description="Architecture specifications, checkpoints, and preprocessing provenance."
-                />
-              }
-            />
-            <Route
-              path="/notifications"
-              element={
-                <PendingPhase22Page
-                  title="Notifications"
-                  stitchRef="radilens_notifications"
-                  description="Pipeline completion alerts and system notices."
-                />
-              }
-            />
-            <Route
-              path="/settings"
-              element={
-                <PendingPhase22Page
-                  title="Account Settings"
-                  stitchRef="radilens_account_settings"
-                  description="Individual researcher profile, security, and preferences."
-                />
-              }
-            />
-            <Route
-              path="/help"
-              element={
-                <PendingPhase22Page
-                  title="Help, Methodology & Legal"
-                  stitchRef="radilens_help_methodology_legal"
-                  description="Scientific methodology documentation, privacy policy, and research-use terms."
-                />
-              }
-            />
-            <Route
-              path="/system-states"
-              element={
-                <PendingPhase22Page
-                  title="System & Error States"
-                  stitchRef="radilens_system_error_states"
-                  description="Dedicated reference views for network, timeout, and validation error states."
-                />
-              }
-            />
+            {/* Phase 2.2 SaaS Interfaces: 12 screens */}
+            <Route path="/patients" element={<PatientRegistryPage />} />
+            <Route path="/patients/new" element={<PatientFormPage />} />
+            <Route path="/patients/:patientId/edit" element={<PatientFormPage />} />
+            <Route path="/patients/:patientId" element={<PatientProfilePage />} />
+            <Route path="/history" element={<AnalysisHistoryPage />} />
+            <Route path="/reports" element={<ReportCenterPage />} />
+            <Route path="/reports/:reportId/preview" element={<PdfReportPreviewPage />} />
+            <Route path="/analytics" element={<AnalyticsDashboardPage />} />
+            <Route path="/models" element={<ModelLibraryPage />} />
+            <Route path="/notifications" element={<NotificationsPage />} />
+            <Route path="/settings" element={<AccountSettingsPage />} />
+            <Route path="/help" element={<HelpMethodologyPage />} />
+            <Route path="/system-states" element={<SystemErrorStatesPage />} />
 
             {/* Development-only layout preview route */}
             {DevPreviewPage && (
@@ -183,7 +87,7 @@ export function App() {
               />
             )}
 
-            <Route path="*" element={<Navigate to="/" replace />} />
+            <Route path="*" element={<SystemErrorStatesPage initialState="notfound" />} />
           </Routes>
         </BrowserRouter>
       </StudioProvider>
