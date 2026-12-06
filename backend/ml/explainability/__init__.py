@@ -17,7 +17,11 @@ from pytorch_grad_cam.utils.model_targets import ClassifierOutputTarget
 
 from backend.config import EngineConfig, PROJECT_ROOT, get_default_config
 from backend.ml.explainability.evaluation import evaluate_explanation_sanity
-from backend.ml.geometry import compute_spatial_transform, inverse_map_to_original
+from backend.ml.geometry import (
+    compute_bounded_dimensions,
+    compute_spatial_transform,
+    inverse_map_to_target_resolution,
+)
 from backend.ml.registry import LoadedModelEntry
 from backend.ml.security import sanitize_error_message
 from backend.schemas import (
@@ -71,13 +75,24 @@ def _dim_unobserved_region(
     return out
 
 
+def _match_image_to_map_size(image: Image.Image, target_h: int, target_w: int) -> Image.Image:
+    """Resize PIL image before NumPy float conversions only if size differs from bounded target map."""
+    if image.size == (target_w, target_h):
+        return image
+    return image.resize((target_w, target_h), Image.Resampling.BILINEAR)
+
+
 def render_non_negative_overlays(
     original_image: Image.Image,
     aligned_map: np.ndarray,
     observed_mask: np.ndarray,
 ) -> tuple[Image.Image, Image.Image]:
     """Render non-negative CAM heatmap and overlay restricted strictly to observed_mask."""
-    orig_rgb = np.asarray(original_image.convert("RGB"), dtype=np.float32) / 255.0
+    target_h, target_w = aligned_map.shape[:2]
+    sized_img = _match_image_to_map_size(original_image, target_h, target_w)
+    orig_rgb = np.asarray(sized_img.convert("RGB"), dtype=np.float32) / 255.0
+    del sized_img
+
     obs_vals = np.where(observed_mask, np.nan_to_num(aligned_map, nan=0.0), 0.0)
     obs_vals = np.clip(obs_vals, 0.0, 1.0).astype(np.float32)
 
@@ -85,10 +100,81 @@ def render_non_negative_overlays(
     heat_bgr = cv2.applyColorMap(heat_uint8, cv2.COLORMAP_JET)
     heat_rgb = cv2.cvtColor(heat_bgr, cv2.COLOR_BGR2RGB)
     heat_rgb[~observed_mask] = 32
+    heat_img = Image.fromarray(heat_rgb, mode="RGB")
+    del heat_uint8, heat_bgr, heat_rgb
 
     overlay_rgb = show_cam_on_image(orig_rgb, obs_vals, use_rgb=True)
+    del obs_vals
     overlay_rgb = _dim_unobserved_region(overlay_rgb, orig_rgb, observed_mask)
-    return Image.fromarray(heat_rgb, mode="RGB"), Image.fromarray(overlay_rgb, mode="RGB")
+    overlay_img = Image.fromarray(overlay_rgb, mode="RGB")
+    del overlay_rgb, orig_rgb
+    return heat_img, overlay_img
+
+
+def _iter_signed_diverging_overlays(
+    original_image: Image.Image,
+    aligned_signed_map: np.ndarray,
+    observed_mask: np.ndarray,
+    v_abs_max: float,
+):
+    """Yield (kind, Image) sequentially and drop temporary float32 buffers between overlays."""
+    target_h, target_w = aligned_signed_map.shape[:2]
+    sized_img = _match_image_to_map_size(original_image, target_h, target_w)
+    orig_rgb = np.asarray(sized_img.convert("RGB"), dtype=np.float32) / 255.0
+    del sized_img
+
+    signed = np.where(observed_mask, np.nan_to_num(aligned_signed_map, nan=0.0), 0.0)
+    scale = max(float(v_abs_max), 1e-8)
+    pos_norm = np.clip(signed / scale, 0.0, 1.0)
+    neg_norm = np.clip(-signed / scale, 0.0, 1.0)
+    del signed
+
+    warm_color = np.array([235.0, 64.0, 52.0], dtype=np.float32) / 255.0
+    cool_color = np.array([36.0, 118.0, 224.0], dtype=np.float32) / 255.0
+
+    # 1. Standalone diverging heatmap on neutral gray canvas
+    heat_canvas = np.full_like(orig_rgb, 0.92)
+    heat_canvas = heat_canvas * (1.0 - pos_norm[..., None]) + warm_color * pos_norm[..., None]
+    heat_canvas = heat_canvas * (1.0 - neg_norm[..., None]) + cool_color * neg_norm[..., None]
+    heat_rgb = np.clip(heat_canvas * 255.0, 0, 255).astype(np.uint8)
+    del heat_canvas
+    heat_rgb[~observed_mask] = 32
+    heat_img = Image.fromarray(heat_rgb, mode="RGB")
+    del heat_rgb
+    yield "heatmap", heat_img
+
+    def _blend(weight_pos: np.ndarray | None, weight_neg: np.ndarray | None) -> Image.Image:
+        has_pos = weight_pos is not None
+        has_neg = weight_neg is not None
+        if has_pos and has_neg:
+            mag = np.maximum(weight_pos, weight_neg)
+        elif has_pos:
+            mag = weight_pos
+        else:
+            assert weight_neg is not None
+            mag = weight_neg
+        alpha = np.clip(0.75 * mag, 0.0, 0.75)
+        tint = np.zeros_like(orig_rgb)
+        if has_pos:
+            tint += warm_color * weight_pos[..., None]  # type: ignore[index]
+        if has_neg:
+            tint += cool_color * weight_neg[..., None]  # type: ignore[index]
+        mag_3 = mag[..., None]
+        tint = np.where(mag_3 > 1e-8, tint / np.maximum(mag_3, 1e-8), 0.0)
+        blended = orig_rgb * (1.0 - alpha[..., None]) + tint * alpha[..., None]
+        del alpha, mag_3, tint
+        out_u8 = np.clip(blended * 255.0, 0, 255).astype(np.uint8)
+        del blended
+        out_u8 = _dim_unobserved_region(out_u8, orig_rgb, observed_mask)
+        img = Image.fromarray(out_u8, mode="RGB")
+        del out_u8
+        return img
+
+    yield "combined", _blend(pos_norm, neg_norm)
+    yield "positive", _blend(pos_norm, None)
+    del pos_norm
+    yield "negative", _blend(None, neg_norm)
+    del neg_norm, orig_rgb
 
 
 def render_signed_diverging_overlays(
@@ -103,48 +189,12 @@ def render_signed_diverging_overlays(
     and combined views so relative magnitudes remain directly comparable.
     Returns: (diverging_heatmap_img, combined_overlay_img, positive_overlay_img, negative_overlay_img).
     """
-    orig_rgb = np.asarray(original_image.convert("RGB"), dtype=np.float32) / 255.0
-    signed = np.where(observed_mask, np.nan_to_num(aligned_signed_map, nan=0.0), 0.0)
-    scale = max(float(v_abs_max), 1e-8)
-
-    pos_norm = np.clip(signed / scale, 0.0, 1.0)
-    neg_norm = np.clip(-signed / scale, 0.0, 1.0)
-
-    warm_color = np.array([235.0, 64.0, 52.0], dtype=np.float32) / 255.0
-    cool_color = np.array([36.0, 118.0, 224.0], dtype=np.float32) / 255.0
-
-    # Standalone diverging heatmap on neutral gray canvas
-    heat_canvas = np.full_like(orig_rgb, 0.92)
-    heat_canvas = (
-        heat_canvas * (1.0 - pos_norm[..., None]) + warm_color * pos_norm[..., None]
-    )
-    heat_canvas = (
-        heat_canvas * (1.0 - neg_norm[..., None]) + cool_color * neg_norm[..., None]
-    )
-    heat_rgb = np.clip(heat_canvas * 255.0, 0, 255).astype(np.uint8)
-    heat_rgb[~observed_mask] = 32
-
-    def _blend(weight_pos: np.ndarray, weight_neg: np.ndarray) -> Image.Image:
-        alpha = np.clip(0.75 * np.maximum(weight_pos, weight_neg), 0.0, 0.75)
-        tint = np.zeros_like(orig_rgb)
-        tint += warm_color * weight_pos[..., None]
-        tint += cool_color * weight_neg[..., None]
-        # Normalize tint color where weight > 0
-        mag = np.maximum(weight_pos, weight_neg)[..., None]
-        tint = np.where(mag > 1e-8, tint / np.maximum(mag, 1e-8), 0.0)
-        blended = orig_rgb * (1.0 - alpha[..., None]) + tint * alpha[..., None]
-        out_u8 = np.clip(blended * 255.0, 0, 255).astype(np.uint8)
-        out_u8 = _dim_unobserved_region(out_u8, orig_rgb, observed_mask)
-        return Image.fromarray(out_u8, mode="RGB")
-
-    combined_overlay = _blend(pos_norm, neg_norm)
-    positive_overlay = _blend(pos_norm, np.zeros_like(neg_norm))
-    negative_overlay = _blend(np.zeros_like(pos_norm), neg_norm)
+    rendered = dict(_iter_signed_diverging_overlays(original_image, aligned_signed_map, observed_mask, v_abs_max))
     return (
-        Image.fromarray(heat_rgb, mode="RGB"),
-        combined_overlay,
-        positive_overlay,
-        negative_overlay,
+        rendered["heatmap"],
+        rendered["combined"],
+        rendered["positive"],
+        rendered["negative"],
     )
 
 
@@ -167,23 +217,22 @@ def finalize_explanation(
     save_artifacts: bool = True,
     artifact_prefix: str = "xai",
     config: EngineConfig | None = None,
+    raw_map_sink: list[np.ndarray] | None = None,
 ) -> ExplanationResult:
-    """Validate, inverse-map into original coordinates, optionally save signed/unsigned artifacts, and package."""
+    """Validate, optionally render/save bounded visualization artifacts, and package metadata."""
     cfg = config or get_default_config()
     arr_224 = np.asarray(raw_map, dtype=np.float32)
     sanity = evaluate_explanation_sanity(arr_224)
     if not sanity["finite"]:
         raise ValueError("Attribution map contains non-finite values.")
 
+    if raw_map_sink is not None:
+        raw_map_sink.append(arr_224.copy())
+
     transform = spatial_transform or compute_spatial_transform(
         normalized_width=original_image.width,
         normalized_height=original_image.height,
         spec=preprocessing_spec or PreprocessingSpec(),
-    )
-    aligned_map, observed_mask = inverse_map_to_original(
-        arr_224,
-        transform=transform,
-        interpolation="continuous",
     )
 
     heatmap_path: str | None = None
@@ -193,9 +242,49 @@ def finalize_explanation(
     raw_artifact_path: str | None = None
     artifact_uri: str | None = None
     config_out = dict(configuration)
+    if attribution_type == "signed_contribution":
+        v_abs_max = float(np.max(np.abs(arr_224)))
+        config_out["symmetric_scale_abs_max"] = round(v_abs_max, 6)
+        config_out["visualization_semantics"] = (
+            "Diverging symmetric scale [-v_abs_max, +v_abs_max]: warm=supports explained class, "
+            "cool=opposes explained class, neutral=near zero."
+        )
+    else:
+        v_abs_max = 0.0
 
     if save_artifacts:
+        aligned_viz: np.ndarray | None = None
+        obs_mask_viz: np.ndarray | None = None
+        viz_img: Image.Image | None = None
         try:
+            viz_w, viz_h, viz_downsampled = compute_bounded_dimensions(
+                original_image.width,
+                original_image.height,
+                cfg.max_xai_visualization_edge,
+            )
+            viz_frame = (
+                "bounded_normalized_image" if viz_downsampled else "normalized_original_image"
+            )
+            config_out["visualization_coordinate_frame"] = viz_frame
+            config_out["visualization_dimensions"] = [viz_w, viz_h]
+            config_out["original_dimensions"] = [original_image.width, original_image.height]
+            config_out["downsampled_for_visualization"] = viz_downsampled
+            config_out["max_xai_visualization_edge"] = cfg.max_xai_visualization_edge
+
+            # Resize PIL image first when exceeding max edge; never allocate full-res float arrays
+            viz_img = (
+                original_image.resize((viz_w, viz_h), Image.Resampling.BILINEAR)
+                if viz_downsampled
+                else original_image
+            )
+            aligned_viz, obs_mask_viz = inverse_map_to_target_resolution(
+                arr_224,
+                transform=transform,
+                target_width=viz_w,
+                target_height=viz_h,
+                interpolation="continuous",
+            )
+
             out_dir = Path(cfg.outputs_dir) / "xai"
             out_dir.mkdir(parents=True, exist_ok=True)
             base_name = f"{artifact_prefix}_{model_id}_{technique.value}"
@@ -205,44 +294,53 @@ def finalize_explanation(
             p_raw = out_dir / f"{base_name}_raw.npz"
 
             if attribution_type == "signed_contribution":
-                v_abs_max = float(np.max(np.abs(arr_224)))
-                config_out["symmetric_scale_abs_max"] = round(v_abs_max, 6)
-                config_out["visualization_semantics"] = (
-                    "Diverging symmetric scale [-v_abs_max, +v_abs_max]: warm=supports explained class, "
-                    "cool=opposes explained class, neutral=near zero."
-                )
-                heat_img, comb_img, pos_img, neg_img = render_signed_diverging_overlays(
-                    original_image=original_image,
-                    aligned_signed_map=aligned_map,
-                    observed_mask=observed_mask,
-                    v_abs_max=v_abs_max,
-                )
                 p_pos = out_dir / f"{base_name}_positive_overlay.png"
                 p_neg = out_dir / f"{base_name}_negative_overlay.png"
-                heat_img.save(p_heat)
-                comb_img.save(p_over)
-                pos_img.save(p_pos)
-                neg_img.save(p_neg)
+                path_map = {
+                    "heatmap": p_heat,
+                    "combined": p_over,
+                    "positive": p_pos,
+                    "negative": p_neg,
+                }
+                for kind, img in _iter_signed_diverging_overlays(
+                    original_image=viz_img,
+                    aligned_signed_map=aligned_viz,
+                    observed_mask=obs_mask_viz,
+                    v_abs_max=v_abs_max,
+                ):
+                    img.save(path_map[kind])
+                    del img
                 positive_map_path = str(p_pos)
                 negative_map_path = str(p_neg)
             else:
                 heat_img, comb_img = render_non_negative_overlays(
-                    original_image=original_image,
-                    aligned_map=aligned_map,
-                    observed_mask=observed_mask,
+                    original_image=viz_img,
+                    aligned_map=aligned_viz,
+                    observed_mask=obs_mask_viz,
                 )
                 heat_img.save(p_heat)
                 comb_img.save(p_over)
+                del heat_img, comb_img
 
             npz_payload: dict[str, np.ndarray] = {
                 "raw_map_classifier_space": arr_224,
-                "aligned_map_original_space": aligned_map,
-                "observed_mask": observed_mask,
+                "aligned_map_visualization_space": aligned_viz,
+                "observed_mask_visualization_space": obs_mask_viz,
+                "observed_mask": obs_mask_viz,
+                "visualization_coordinate_frame": np.array([viz_frame]),
+                "visualization_dimensions": np.array([viz_w, viz_h], dtype=np.int32),
+                "original_dimensions": np.array(
+                    [original_image.width, original_image.height], dtype=np.int32
+                ),
+                "downsampled_for_visualization": np.array([viz_downsampled], dtype=bool),
             }
+            if not viz_downsampled:
+                npz_payload["aligned_map_original_space"] = aligned_viz
             if extra_raw_arrays:
                 for k, v in extra_raw_arrays.items():
                     npz_payload[k] = np.asarray(v)
             np.savez_compressed(p_raw, **npz_payload)
+            del npz_payload
 
             heatmap_path = str(p_heat)
             overlay_path = str(p_over)
@@ -250,6 +348,10 @@ def finalize_explanation(
             artifact_uri = _to_artifact_uri(p_over, cfg)
         except OSError as exc:
             config_out["artifact_save_error"] = sanitize_error_message(exc, "xai_artifact_save")
+        finally:
+            aligned_viz = None
+            obs_mask_viz = None
+            viz_img = None
 
     return ExplanationResult(
         model_id=model_id,
@@ -292,6 +394,7 @@ def run_cam_explanation(
     save_artifacts: bool = True,
     artifact_prefix: str = "xai",
     config: EngineConfig | None = None,
+    raw_map_sink: list[np.ndarray] | None = None,
 ) -> ExplanationResult:
     """Execute gradient-based CAM under execution lock with hook cleanup and finite checks."""
     cfg = config or get_default_config()
@@ -357,6 +460,7 @@ def run_cam_explanation(
             save_artifacts=save_artifacts,
             artifact_prefix=artifact_prefix,
             config=cfg,
+            raw_map_sink=raw_map_sink,
         )
     except Exception as exc:
         elapsed_ms = (time.perf_counter() - t0) * 1000.0

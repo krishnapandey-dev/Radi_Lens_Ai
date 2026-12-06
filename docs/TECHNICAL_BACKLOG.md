@@ -113,27 +113,36 @@ This document tracks all engineering infrastructure (`INF-*`) and scientific (`S
 
 ### SCI-004 — Artifact-Dependent Attribution Proxy
 - **Priority**: `MEDIUM`
-- **Status**: `OPEN`
-- **Affected Files**: `backend/ml/pipeline.py`, `backend/ml/severity.py`
-- **Root Cause**: `pipeline.py` reads `raw_map_classifier_space` from `exp.raw_artifact_path` on disk, so setting `save_artifacts=False` (or an artifact write `OSError`) silently skips computing `attribution_proxy` even when `compute_attribution_proxy=True`.
-- **Required Future Correction**: Pass the in-memory `raw_map` directly from the explanation stage when `compute_attribution_proxy=True` (without requiring disk round-trips or `save_artifacts=True`), then release it after proxy evaluation.
-- **Acceptance Criteria**: `compute_attribution_proxy=True` produces identical `AttributionCoverageProxyResult` regardless of `save_artifacts=True/False`.
+- **Status**: `RESOLVED` *(Backlog Batch 1.2.B)*
+- **Affected Files**: `backend/ml/pipeline.py`, `backend/ml/explainability/__init__.py`, `backend/ml/explainability/gradcam.py`, `backend/ml/explainability/gradcam_plus.py`, `backend/ml/explainability/lime_explainer.py`, `backend/ml/explainability/shap_explainer.py`, `tests/test_backlog_1_2_b_attribution_and_memory.py`
+- **Root Cause**: `RadiLensPipeline._execute_single_model()` loaded `raw_map_classifier_space` via `np.load(exp.raw_artifact_path)`, so `save_artifacts=False` or artifact-persistence `OSError` silently skipped `attribution_proxy` despite `compute_attribution_proxy=True`.
+- **Implemented Resolution**:
+  - Added optional internal `raw_map_sink` parameter across `finalize_explanation()` and all four XAI entrypoints so `RadiLensPipeline` captures the `224×224` classifier-space map directly in memory without reading or writing `.npz` artifacts, clearing all references immediately after Stage 6 proxy evaluation.
+  - Added `"attribution_proxy"` to `operations_summary` and explicit warning messages when `compute_attribution_proxy=True` cannot execute (missing lung segmentation or no successful XAI output) instead of silent omission.
+- **Verification**: `tests/test_backlog_1_2_b_attribution_and_memory.py` proves `save_artifacts=False` (asserting `np.load` uncalled) and simulated artifact-write `OSError` both yield identical `AttributionCoverageProxyResult` to `save_artifacts=True`, and unavailable proxies emit explicit `skipped` + `warnings` entries.
+- **Remaining Limitations**: As an experimental research proxy, attribution coverage evaluates only the first successful `(model, XAI)` pair using the full-resolution lung mask (`SCI-007` and `SCI-008` remain `OPEN`).
 
 ### SCI-005 — Incomplete Candidate-Mask Validation
 - **Priority**: `MEDIUM`
-- **Status**: `OPEN`
-- **Affected Files**: `backend/ml/severity.py`, `backend/ml/pipeline.py`
-- **Root Cause**: `ExperimentalAffectedAreaAssessor` checks 2D shape and finiteness of `candidate_region_mask`, but does not enforce strict binary `{0, 1}` values (accepting arbitrary positive floats/ints via `> 0`) or validate `candidate_mask_source` provenance.
-- **Required Future Correction**: Validate binary/boolean mask encoding (`np.isin(cand, [0, 1])` or explicit threshold spec) and require non-empty `candidate_mask_source` metadata when a candidate mask is supplied.
-- **Acceptance Criteria**: Non-binary or unattributed candidate masks are rejected with explicit structured errors.
+- **Status**: `RESOLVED` *(Backlog Batch 1.2.B)*
+- **Affected Files**: `backend/ml/severity.py`, `backend/ml/pipeline.py`, `tests/test_backlog_1_2_b_attribution_and_memory.py`
+- **Root Cause**: `ExperimentalAffectedAreaAssessor.evaluate()` checked 2D shape and finiteness only, accepting probabilistic/multi-level candidate values via `> 0`, synthesizing `"caller_supplied_mask"` when `candidate_mask_source` was empty/omitted, and lacking coordinate-frame validation.
+- **Implemented Resolution**:
+  - Added `_validate_binary_2d_mask()` requiring both lung and candidate masks to be 2D, finite, and strictly binary (`bool` or numeric `{0, 1}`), rejecting probabilistic floats (`0.7`), `{0, 255}`/`{0, 2}`, non-finite, or non-2D arrays with structured `SeverityResult(status="failed")`.
+  - Required non-empty `candidate_mask_source` provenance and enforced `candidate_coordinate_frame == lung_coordinate_frame` (`"original_normalized_image"` in `RadiLensPipeline.analyze()`), while explicitly documenting that matching dimensions alone do not prove physical co-registration.
+- **Verification**: `tests/test_backlog_1_2_b_attribution_and_memory.py` verifies rejection of probabilistic, multi-level `{0, 255}`, `NaN`, 3D, mismatched-shape, missing-provenance, and coordinate-frame-mismatched masks, plus exact `25.0%` overlap across `bool`, `uint8 {0, 1}`, and `float32 {0.0, 1.0}` valid masks.
+- **Remaining Limitations**: When callers pass `candidate_coordinate_frame=None`, shape equality with the lung mask is checked alongside `candidate_mask_source`, so geometric co-registration still depends on caller-supplied alignment (`rale_inspired_score_out_of_16` remains `None`).
 
 ### SCI-006 — Full-Resolution XAI Memory Overhead
 - **Priority**: `MEDIUM`
-- **Status**: `OPEN`
-- **Affected Files**: `backend/ml/explainability/__init__.py`
-- **Root Cause**: `render_signed_diverging_overlays` and `render_non_negative_overlays` allocate multiple full-resolution float32 `(H, W, 3)` arrays simultaneously when rendering combined, positive, and negative overlays on high-resolution inputs (e.g., `40 MP`).
-- **Required Future Correction**: Cap or stream overlay rendering resolution / reuse intermediate buffers, and benchmark memory on `4096×4096+` radiographs.
-- **Acceptance Criteria**: High-resolution signed XAI rendering completes within bounded transient RAM documented by benchmarks.
+- **Status**: `RESOLVED` *(Backlog Batch 1.2.B)*
+- **Affected Files**: `backend/ml/explainability/__init__.py`, `backend/ml/geometry.py`, `backend/config.py`, `.env.example`, `tests/test_backlog_1_2_b_attribution_and_memory.py`
+- **Root Cause**: `finalize_explanation()` projected classifier maps to full original resolution even when `save_artifacts=False`, and `render_signed_diverging_overlays()` allocated full-resolution float32 arrays simultaneously for heatmap, combined, positive, and negative overlays.
+- **Implemented Resolution**:
+  - Added `EngineConfig.max_xai_visualization_edge` (`RADILENS_MAX_XAI_VIZ_EDGE=1024` default), `compute_bounded_dimensions()`, and `inverse_map_to_target_resolution()` so classifier maps project directly into bounded visualization coordinates (`<=1024 px` preserving aspect ratio without upscaling) and PIL inputs resize prior to NumPy float allocation.
+  - Added `_iter_signed_diverging_overlays()` to generate and save signed overlays sequentially while freeing temporary float32 buffers immediately, skipped visualization inverse mapping completely when `save_artifacts=False`, recorded explicit visualization coordinate-frame metadata in `ExplanationResult.configuration` and `.npz`, and kept `attribution_proxy` / `affected_lung_percentage` computed on full-resolution masks independently of visualization bounds.
+- **Verification**: `tests/test_backlog_1_2_b_attribution_and_memory.py` confirms `2048×1536` signed artifact generation resizes `cv2.resize` targets only to `(1024, 768)` without allocating `(1536, 2048)` visualization arrays, `save_artifacts=False` triggers zero visualization resizes, `320×240` retains original `(320, 240)` coordinates/artifacts, and full-res `attribution_proxy` computes independently.
+- **Remaining Limitations**: No full-system `4096×4096+` process RSS benchmark was executed in Phase 1.2.B (verified via bounded array/image dimensions and skipped allocations per lightweight verification scope), and upstream `validate_and_load_image` still holds the validated original `RGB` `Image.Image` in memory during a request.
 
 ### SCI-007 — Inadequate Explanation Fidelity Testing
 - **Priority**: `MEDIUM`
