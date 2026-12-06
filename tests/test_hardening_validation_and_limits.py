@@ -156,6 +156,7 @@ def test_resource_budget_enforcement_and_rejection_before_model_load(
             "explanations": ["lime"],
             "lime_num_samples": 100,
         },
+    trusted_reviewed_input=True,
     )
     assert resp.status == "failed"
     assert load_called is False

@@ -50,6 +50,7 @@ def test_uncached_sequential_execution_does_not_retain_models(
             run_segmentation=False,
             save_artifacts=False,
         ),
+    trusted_reviewed_input=True,
     )
     assert resp.status == "success"
     assert observed_cache_sizes == [0, 0]
@@ -140,6 +141,7 @@ def test_xai_and_artifact_failures_are_isolated_and_paths_sanitized(
             run_segmentation=False,
             save_artifacts=False,
         ),
+    trusted_reviewed_input=True,
     )
     assert resp.status == "partial_success"
     assert resp.predictions["resnet18"].status == "success"
@@ -164,6 +166,7 @@ def test_xai_and_artifact_failures_are_isolated_and_paths_sanitized(
             run_segmentation=False,
             save_artifacts=True,
         ),
+    trusted_reviewed_input=True,
     )
     assert art_resp.status == "success"
     assert art_resp.explanations[0].status == "success"

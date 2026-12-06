@@ -315,8 +315,10 @@ class RadiLensPipeline:
         candidate_region_mask: np.ndarray | None = None,
         candidate_mask_source: str | None = None,
         candidate_coordinate_frame: str | None = None,
+        *,
+        trusted_reviewed_input: bool = False,
     ) -> AnalysisResponse:
-        """Execute the hardened, spatially aligned inference pipeline."""
+        """Run controlled research inference. trusted_reviewed_input is a trusted caller argument, never an upload/request field."""
         t0 = time.perf_counter()
         req_id = uuid.uuid4().hex[:12]
         device = resolve_device(self.config.device_preference)
@@ -336,7 +338,7 @@ class RadiLensPipeline:
             elif isinstance(request, dict):
                 req = AnalysisRequest.model_validate(request)
             elif isinstance(request, AnalysisRequest):
-                req = request
+                req = AnalysisRequest.model_validate(request.model_dump())
             else:
                 raise TypeError(f"Invalid request type: {type(request).__name__}")
 
@@ -427,9 +429,22 @@ class RadiLensPipeline:
                 errors=[f"suitability: {err_msg}"],
             )
         ops["executed"].append("suitability")
-        unvalidated_research = req.is_synthetic_test_input or (
-            suitability.outcome != SuitabilityOutcome.ACCEPTED
-        )
+        # The caller must have verified the exact supplied input as a frontal CXR
+        # (or explicitly supplied a controlled synthetic test fixture). Do not expose
+        # this argument as a client-controlled API or AnalysisRequest field.
+        if (suitability.outcome == SuitabilityOutcome.REJECTED
+                or suitability.radiographic_verification_status == "VERIFIER_UNAVAILABLE_FAIL_CLOSED"):
+            suitability.permitted_to_proceed = False
+        elif trusted_reviewed_input is not True:
+            suitability.permitted_to_proceed = False
+            suitability.reasons.append("Trusted per-image frontal chest radiograph confirmation is required.")
+        elif suitability.outcome == SuitabilityOutcome.UNCERTAIN:
+            suitability.permitted_to_proceed = bool(
+                suitability.permitted_to_proceed and self.config.allow_uncertain_inputs
+            )
+            if suitability.permitted_to_proceed:
+                suitability.reasons.append("Trusted caller confirmed input for controlled research only.")
+        unvalidated_research = True
 
         if not suitability.permitted_to_proceed:
             ops["failed"].append("suitability_gate")
@@ -451,7 +466,7 @@ class RadiLensPipeline:
 
         if suitability.outcome == SuitabilityOutcome.UNCERTAIN:
             warnings.append(
-                "Input suitability is UNCERTAIN; executed under server-side research configuration (unvalidated output)."
+                "Input suitability is UNCERTAIN; trusted caller confirmation permits controlled research inference (unvalidated output)."
             )
 
         # 3. Lung segmentation & quality gating

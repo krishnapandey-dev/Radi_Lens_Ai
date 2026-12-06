@@ -84,6 +84,7 @@ def test_suitability_uncertain_blocked_by_default_and_cannot_be_bypassed_by_requ
             save_artifacts=False,
             is_synthetic_test_input=True,
         ),
+    trusted_reviewed_input=True,
     )
     assert blocked.status == "failed"
     assert blocked.suitability is not None
@@ -105,6 +106,7 @@ def test_suitability_uncertain_blocked_by_default_and_cannot_be_bypassed_by_requ
             save_artifacts=False,
             is_synthetic_test_input=True,
         ),
+    trusted_reviewed_input=True,
     )
     assert allowed.status == "success"
     assert allowed.unvalidated_research_output is True
@@ -114,6 +116,7 @@ def test_suitability_uncertain_blocked_by_default_and_cannot_be_bypassed_by_requ
     rejected = research_pipeline.analyze(
         blank_bytes,
         AnalysisRequest(mode=AnalysisMode.QUICK, run_segmentation=False, save_artifacts=False),
+    trusted_reviewed_input=True,
     )
     assert rejected.status == "failed"
     assert rejected.suitability is not None
@@ -191,6 +194,7 @@ def test_lung_focused_gating_and_explicit_fallback_policies(
             use_lung_focused_input=True,
             save_artifacts=False,
         ),
+    trusted_reviewed_input=True,
     )
     assert resp_fail.status == "failed"
     assert resp_fail.segmentation is not None and resp_fail.segmentation.status == "degraded"
@@ -219,6 +223,7 @@ def test_lung_focused_gating_and_explicit_fallback_policies(
             use_lung_focused_input=True,
             save_artifacts=False,
         ),
+    trusted_reviewed_input=True,
     )
     assert resp_fb.status == "partial_success"
     assert resp_fb.segmentation_fallback_applied is True
@@ -234,6 +239,7 @@ def test_lung_focused_gating_and_explicit_fallback_policies(
             use_lung_focused_input=False,
             save_artifacts=False,
         ),
+    trusted_reviewed_input=True,
     )
     assert resp_orig.status == "partial_success"
     assert resp_orig.predictions["resnet18"].status == "success"

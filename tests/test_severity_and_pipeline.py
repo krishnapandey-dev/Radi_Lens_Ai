@@ -61,7 +61,7 @@ def test_experimental_severity_requires_candidate_mask_and_computes_exact_covera
     cand = np.zeros((10, 10), dtype=np.uint8)
     cand[2:5, 2:5] = 1
     cand[0:2, 0:2] = 1  # outside lung mask
-    res_cov = assessor.evaluate(lung_mask, candidate_region_mask=cand, candidate_mask_source="unit_test")
+    res_cov = assessor.evaluate(lung_mask, candidate_region_mask=cand, candidate_mask_source="unit_test", candidate_coordinate_frame="original_normalized_image")
     assert res_cov.status == "success"
     assert res_cov.affected_lung_percentage == pytest.approx(25.0)
     assert res_cov.rale_inspired_score_out_of_16 is None
@@ -92,6 +92,7 @@ def test_pipeline_modes_and_structured_json_serialization(
             save_artifacts=False,
             is_synthetic_test_input=True,
         ),
+    trusted_reviewed_input=True,
     )
     assert quick_resp.status == "success"
     assert quick_resp.unvalidated_research_output is True
@@ -114,6 +115,8 @@ def test_pipeline_modes_and_structured_json_serialization(
         ),
         candidate_region_mask=cand,
         candidate_mask_source="synthetic_roi",
+        candidate_coordinate_frame="original_normalized_image",
+    trusted_reviewed_input=True,
     )
     assert det_resp.status == "success"
     assert det_resp.severity is not None and det_resp.severity.status == "success"
@@ -127,6 +130,7 @@ def test_pipeline_modes_and_structured_json_serialization(
             save_artifacts=False,
             is_synthetic_test_input=True,
         ),
+    trusted_reviewed_input=True,
     )
     assert comp_resp.status == "success"
     assert set(comp_resp.predictions.keys()) == {"resnet18", "densenet121", "vgg16", "davit_tiny"}
@@ -166,6 +170,7 @@ def test_pipeline_handles_partial_and_total_model_failure(
             run_segmentation=False,
             save_artifacts=False,
         ),
+    trusted_reviewed_input=True,
     )
     assert partial.status == "partial_success"
     assert partial.predictions["resnet18"].status == "success"
@@ -179,9 +184,10 @@ def test_pipeline_handles_partial_and_total_model_failure(
             run_segmentation=False,
             save_artifacts=False,
         ),
+    trusted_reviewed_input=True,
     )
     assert total_fail.status == "failed"
 
-    bad_img = pipeline.analyze(b"corrupt", AnalysisRequest())
+    bad_img = pipeline.analyze(b"corrupt", AnalysisRequest(), trusted_reviewed_input=True)
     assert bad_img.status == "failed"
     assert bad_img.validation.valid is False

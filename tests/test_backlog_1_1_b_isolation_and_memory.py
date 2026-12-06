@@ -77,6 +77,7 @@ def test_inf004_suitability_exception_returns_structured_failure_and_blocks_clas
             run_segmentation=True,
             save_artifacts=False,
         ),
+    trusted_reviewed_input=True,
     )
 
     assert acquire_called is False
@@ -117,6 +118,7 @@ def test_inf004_severity_exception_preserves_predictions_and_xai_as_partial_succ
             save_artifacts=False,
             is_synthetic_test_input=True,
         ),
+    trusted_reviewed_input=True,
     )
 
     assert resp.status == "partial_success"
@@ -183,6 +185,8 @@ def test_inf004_attribution_proxy_exception_isolated_while_severity_and_predicti
         ),
         candidate_region_mask=cand_mask,
         candidate_mask_source="unit_test_roi",
+        candidate_coordinate_frame="original_normalized_image",
+    trusted_reviewed_input=True,
     )
 
     assert proxy_called is True
@@ -311,6 +315,7 @@ def test_inf005_rejection_and_conservative_gating_and_research_override_preserve
             save_artifacts=False,
             is_synthetic_test_input=True,
         ),
+    trusted_reviewed_input=True,
     )
     assert resp.status == "success"
     assert resp.validation.original_width == 2048

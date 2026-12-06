@@ -127,7 +127,7 @@ def test_inf001_acceptance_rejection_and_uncertain_decision_paths(
     assert res_safe.permitted_to_proceed is False
     assert res_safe.radiographic_verification_status == "VIEW_CHECK_FRONTAL_CONSISTENT_IDENTITY_UNVERIFIED"
 
-    # 3. Server-enabled auto-accept -> ACCEPTED only when frontal score >= threshold; else UNCERTAIN
+    # 3. Legacy auto-accept setting cannot certify radiograph identity.
     cfg_auto = EngineConfig(
         allow_uncertain_inputs=False,
         verifier_allow_auto_accept=True,
@@ -137,9 +137,9 @@ def test_inf001_acceptance_rejection_and_uncertain_decision_paths(
         synthetic_image,
         config=cfg_auto,
     )
-    assert res_accept.outcome == SuitabilityOutcome.ACCEPTED
-    assert res_accept.permitted_to_proceed is True
-    assert res_accept.radiographic_verification_status == "FRONTAL_VIEW_ACCEPTED_SERVER_CONFIGURED"
+    assert res_accept.outcome == SuitabilityOutcome.UNCERTAIN
+    assert res_accept.permitted_to_proceed is False
+    assert res_accept.radiographic_verification_status == "VIEW_CHECK_FRONTAL_CONSISTENT_IDENTITY_UNVERIFIED"
 
     verifier_mid = TorchXRayVisionViewVerifier(config=cfg_auto)
     verifier_mid._model = _StubViewModel(frontal_logit=1.0, lateral_logit=0.0)  # P(Frontal) ~ 0.7311 < 0.95
@@ -150,7 +150,7 @@ def test_inf001_acceptance_rejection_and_uncertain_decision_paths(
     )
     assert res_below.outcome == SuitabilityOutcome.UNCERTAIN
     assert res_below.permitted_to_proceed is False
-    assert res_below.radiographic_verification_status == "FRONTAL_SCORE_BELOW_ACCEPTANCE_THRESHOLD"
+    assert res_below.radiographic_verification_status == "VIEW_CHECK_FRONTAL_CONSISTENT_IDENTITY_UNVERIFIED"
 
 
 def test_inf001_missing_weights_and_verifier_exceptions_fail_closed(
@@ -186,7 +186,7 @@ def test_inf001_missing_weights_and_verifier_exceptions_fail_closed(
     assert res_err.radiographic_verification_status == "VERIFIER_UNAVAILABLE_FAIL_CLOSED"
     assert all("/secret/internal" not in r for r in res_err.reasons)
 
-    # Controlled server-side research override (allow_uncertain_inputs=True) still remains intact
+    # Missing verifier weights must block even trusted research calls.
     cfg_err_research = EngineConfig(
         outputs_dir=tmp_path / "outputs",
         allow_uncertain_inputs=True,
@@ -205,8 +205,10 @@ def test_inf001_missing_weights_and_verifier_exceptions_fail_closed(
             save_artifacts=False,
             is_synthetic_test_input=True,
         ),
+    trusted_reviewed_input=True,
     )
-    assert resp.status == "success"
+    assert resp.status == "failed"
+    assert resp.predictions == {}
     assert resp.unvalidated_research_output is True
     assert resp.suitability is not None
     assert resp.suitability.radiographic_verification_status == "VERIFIER_UNAVAILABLE_FAIL_CLOSED"
@@ -248,6 +250,7 @@ def test_inf001_request_cannot_bypass_verifier_or_gating(
             save_artifacts=False,
             is_synthetic_test_input=True,
         ),
+    trusted_reviewed_input=True,
     )
     assert blocked_lat.status == "failed"
     assert blocked_lat.predictions == {}
@@ -279,6 +282,7 @@ def test_inf001_request_cannot_bypass_verifier_or_gating(
             save_artifacts=False,
             is_synthetic_test_input=True,
         ),
+    trusted_reviewed_input=True,
     )
     assert blocked_uncertain.status == "failed"
     assert blocked_uncertain.predictions == {}

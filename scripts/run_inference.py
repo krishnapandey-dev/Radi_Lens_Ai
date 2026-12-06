@@ -49,16 +49,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--no-save", action="store_true", help="Do not write PNG outputs.")
     parser.add_argument("--synthetic", action="store_true", help="Mark input as synthetic test image.")
     parser.add_argument(
-        "--allow-uncertain",
+        "--confirm-reviewed-frontal",
         action="store_true",
-        help="Server-side research override permitting UNCERTAIN suitability inputs.",
+        help="Trusted local operator confirms this exact image is a frontal chest radiograph (research only).",
     )
     return parser.parse_args()
 
 
 def main() -> int:
     args = parse_args()
-    cfg = EngineConfig(allow_uncertain_inputs=args.allow_uncertain)
+    if not args.confirm_reviewed_frontal and not args.synthetic:
+        print("Review the image first, then use --confirm-reviewed-frontal. Research use only.", file=sys.stderr)
+        return 2
+    cfg = EngineConfig(allow_uncertain_inputs=True)
     request = AnalysisRequest(
         mode=AnalysisMode(args.mode),
         model_ids=[ModelId(m) for m in args.models] if args.models else None,
@@ -70,7 +73,7 @@ def main() -> int:
         is_synthetic_test_input=args.synthetic,
     )
     pipeline = RadiLensPipeline(config=cfg)
-    response = pipeline.analyze(Path(args.image), request=request)
+    response = pipeline.analyze(Path(args.image), request=request, trusted_reviewed_input=True)
     print(response.model_dump_json(indent=2))
     return 0 if response.status in ("success", "partial_success") else 1
 

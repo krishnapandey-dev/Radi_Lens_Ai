@@ -25,12 +25,23 @@ python scripts/verify_models.py
 pytest -v tests/
 
 # 4. Run CLI inference on a chest X-ray image (JPEG/PNG)
-#    Note: UNCERTAIN inputs are blocked unless --allow-uncertain is passed for controlled research evaluation.
+#    Review the exact frontal chest radiograph first; research-only confirmation is required.
 python scripts/run_inference.py \
   --image path/to/xray.png \
   --mode detailed \
   --primary-model resnet18 \
-  --xai gradcam lime
+  --xai gradcam lime --confirm-reviewed-frontal
 ```
 
 See [docs/PHASE_1_2_SCIENTIFIC_REPORT.md](docs/PHASE_1_2_SCIENTIFIC_REPORT.md) for geometric spatial alignment, signed LIME/SHAP attribution details, real public chest X-ray evaluation, and [docs/TECHNICAL_BACKLOG.md](docs/TECHNICAL_BACKLOG.md) for open Phase 1.1 infrastructure items.
+
+
+### Controlled research inference
+
+Review the exact image first and confirm it is a frontal chest radiograph. Then run locally:
+
+```bash
+python scripts/run_inference.py --image /path/to/reviewed.png --mode quick --xai gradcam --confirm-reviewed-frontal
+```
+
+For an already reviewed public frontal cohort, use `python scripts/evaluate_public_sample.py --confirm-reviewed-frontal-cohort`. Requested segmentation and attribution proxies must succeed; Quick mode cannot request a proxy. No automatic radiograph identity or clinical diagnosis is claimed. The Python pipeline's `trusted_reviewed_input` argument is reserved for trusted operator/server code; it must not be copied from untrusted request JSON. The legacy automatic view acceptance setting has no effect.
