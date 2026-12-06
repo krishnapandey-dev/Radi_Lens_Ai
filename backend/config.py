@@ -59,6 +59,9 @@ class EngineConfig:
     max_cached_models: int = field(
         default_factory=lambda: int(os.getenv("RADILENS_MAX_CACHED_MODELS", "4"))
     )
+    cache_wait_timeout_seconds: float = field(
+        default_factory=lambda: float(os.getenv("RADILENS_CACHE_WAIT_TIMEOUT_SECONDS", "30.0"))
+    )
     xai_serialized_execution: bool = field(
         default_factory=lambda: _env_bool("RADILENS_XAI_SERIALIZED", True)
     )
@@ -148,6 +151,8 @@ class EngineConfig:
             raise ValueError("max_image_pixels must be positive.")
         if self.max_cached_models < 0:
             raise ValueError("max_cached_models cannot be negative.")
+        if self.cache_wait_timeout_seconds < 0.0:
+            raise ValueError("cache_wait_timeout_seconds cannot be negative.")
         if self.min_lime_samples <= 0 or self.min_lime_samples > self.max_lime_samples:
             raise ValueError("Invalid LIME sample bounds: require 0 < min_lime_samples <= max_lime_samples.")
         if not (self.min_lime_samples <= self.lime_num_samples <= self.max_lime_samples):

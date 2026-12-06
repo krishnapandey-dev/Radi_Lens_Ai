@@ -28,3 +28,11 @@
 7. **Experimental Severity & Attribution Proxy (`backend/ml/severity.py`)**
    - `ExperimentalAffectedAreaAssessor` computes `affected_lung_percentage` only with a valid lung mask and caller-supplied candidate lesion mask (`rale_inspired_score_out_of_16=None`, `severity_category="UNAVAILABLE_EXPERIMENTAL"`).
    - Optional `compute_attribution_coverage_proxy()` computes lung coverage of a thresholded attribution map as a separately named experimental research proxy.
+
+## 2. Model Lifecycle, Single-Flight Caching & Reference Release (Phase 1.1.A)
+
+- **Isolated Per-Model Execution Frame (`backend/ml/pipeline.py`)**: `RadiLensPipeline.analyze()` delegates each model's acquisition, preprocessing, classification, and XAI execution to `_execute_single_model(...)`. On uncached mode (`cache_models=False` or `max_cached_models=0`), the strong `LoadedModelEntry`, `nn.Module`, input tensors, and any exception tracebacks are destroyed upon returning from `_execute_single_model(...)` before the next model begins loading.
+- **Prompt Temporary Weight & XAI Cleanup (`backend/ml/checkpoint_loader.py`, `backend/ml/explainability/__init__.py`)**: `inspect_checkpoint()` releases the loaded `raw_obj` once metadata and `state_dict` are extracted, `_load_fresh_entry()` drops `state_dict` right after `load_strict_model()`, and `run_cam_explanation()` drops `cam`, `tensor`, and `targets` after clearing gradients.
+- **Single-Flight Concurrent Model Registry (`backend/ml/registry.py`, `backend/config.py`)**:
+  - `ModelRegistry` coordinates concurrent cache misses per `(model_id, device)` key via `_inflight: dict[str, _InFlightLoad]` and `threading.Condition(self._lock)`. Only one thread invokes `_load_fresh_entry(...)` per key while peer threads wait outside the registry lock and share the resulting `LoadedModelEntry` (deduplicating CPU-fallback keys cleanly) or receive the propagated load exception so retries work immediately.
+  - Strict capacity enforcement (`max_cached_models`) evicts idle LRU entries before loading, waits up to `cache_wait_timeout_seconds` (`RADILENS_CACHE_WAIT_TIMEOUT_SECONDS=30.0`) when all slots hold active leases before raising `CacheCapacityError`, protects active leases from eviction during `unload_model()` / `clear_cache()`, and trims deferred evictions on lease release.
