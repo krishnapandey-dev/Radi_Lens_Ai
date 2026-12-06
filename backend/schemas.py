@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from enum import Enum
+import math
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -53,11 +54,35 @@ class PreprocessingSpec(BaseModel):
     resize_strategy: Literal["direct_bilinear", "resize_256_center_crop_224"] = "direct_bilinear"
     normalize_mean: tuple[float, float, float] = (0.485, 0.456, 0.406)
     normalize_std: tuple[float, float, float] = (0.229, 0.224, 0.225)
-    provenance: Literal["provisional", "verified_from_training"] = "provisional"
+    provenance: Literal["provisional", "verified_from_training", "research_override"] = "provisional"
     notes: str = (
         "Checkpoint metadata confirms 224x224 input size (ResNet18, DenseNet121, DaViT-Tiny); "
         "ImageNet mean/std and resize strategy are provisional pending original training script verification."
     )
+
+    @field_validator("input_size")
+    @classmethod
+    def _validate_input_size(cls, v: tuple[int, int]) -> tuple[int, int]:
+        h, w = v
+        if h <= 0 or w <= 0:
+            raise ValueError(f"Preprocessing input_size dimensions must be positive, got {v}.")
+        return v
+
+    @field_validator("normalize_mean")
+    @classmethod
+    def _validate_normalize_mean(cls, v: tuple[float, float, float]) -> tuple[float, float, float]:
+        if not all(math.isfinite(x) for x in v):
+            raise ValueError(f"normalize_mean values must be finite, got {v}.")
+        return v
+
+    @field_validator("normalize_std")
+    @classmethod
+    def _validate_normalize_std(cls, v: tuple[float, float, float]) -> tuple[float, float, float]:
+        if not all(math.isfinite(x) and x > 0.0 for x in v):
+            raise ValueError(
+                f"normalize_std values must be finite and strictly positive, got {v}."
+            )
+        return v
 
 
 class SpatialTransform(BaseModel):
@@ -370,6 +395,22 @@ class AnalysisRequest(BaseModel):
     def _validate_explanations(cls, v: list[XAITechnique]) -> list[XAITechnique]:
         if len(set(v)) != len(v):
             raise ValueError("Duplicate XAI techniques in explanations are not permitted.")
+        return v
+
+    @field_validator("preprocessing_override")
+    @classmethod
+    def _validate_preprocessing_override(
+        cls, v: dict[ModelId, PreprocessingSpec] | None
+    ) -> dict[ModelId, PreprocessingSpec] | None:
+        if v is None:
+            return None
+        if len(v) == 0:
+            raise ValueError("preprocessing_override cannot be an empty mapping.")
+        for mid, spec in v.items():
+            if spec.provenance == "verified_from_training":
+                raise ValueError(
+                    f"Callers cannot assign verified_from_training provenance to override for '{mid.value}'."
+                )
         return v
 
     @model_validator(mode="after")

@@ -2,27 +2,40 @@
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import torch
 from PIL import Image
 from torchvision import transforms
+import torchvision.transforms.functional as TF
 
 from backend.ml.geometry import compute_spatial_transform
 from backend.schemas import PreprocessingSpec, SpatialTransform
 
 
-def _build_resize_transform(spec: PreprocessingSpec) -> transforms.Compose:
+def validate_preprocessing_spec(
+    spec: PreprocessingSpec,
+    expected_input_size: tuple[int, int] | None = None,
+) -> None:
+    """Validate finite normalization bounds, positive std, and supported geometry dimensions."""
     h, w = spec.input_size
-    if spec.resize_strategy == "direct_bilinear":
-        return transforms.Compose([
-            transforms.Resize((h, w), interpolation=transforms.InterpolationMode.BILINEAR),
-        ])
-    if spec.resize_strategy == "resize_256_center_crop_224":
-        return transforms.Compose([
-            transforms.Resize(256, interpolation=transforms.InterpolationMode.BILINEAR),
-            transforms.CenterCrop((h, w)),
-        ])
-    raise ValueError(f"Unsupported resize_strategy: {spec.resize_strategy}")
+    if h <= 0 or w <= 0:
+        raise ValueError(f"input_size must contain positive integers, got {spec.input_size}.")
+    if expected_input_size is not None and spec.input_size != expected_input_size:
+        raise ValueError(
+            f"Unsupported preprocessing input_size {spec.input_size}; expected {expected_input_size}."
+        )
+    if spec.resize_strategy not in ("direct_bilinear", "resize_256_center_crop_224"):
+        raise ValueError(f"Unsupported resize_strategy: {spec.resize_strategy}")
+    if spec.resize_strategy == "resize_256_center_crop_224" and (h > 256 or w > 256):
+        raise ValueError(
+            f"input_size {spec.input_size} cannot exceed 256 for resize_256_center_crop_224."
+        )
+    if not all(math.isfinite(m) for m in spec.normalize_mean):
+        raise ValueError(f"normalize_mean values must be finite, got {spec.normalize_mean}.")
+    if not all(math.isfinite(s) and s > 0.0 for s in spec.normalize_std):
+        raise ValueError(f"normalize_std values must be finite and > 0, got {spec.normalize_std}.")
 
 
 def prepare_classifier_inputs(
@@ -34,9 +47,10 @@ def prepare_classifier_inputs(
 ) -> tuple[torch.Tensor, np.ndarray, SpatialTransform]:
     """Return ((1, 3, H, W) tensor, (H, W, 3) float32 RGB [0, 1], SpatialTransform).
 
-    Maintains exact forward and inverse coordinate geometry between the orientation-normalized
-    original image and the 224x224 classifier input.
+    Uses `compute_spatial_transform` dimensions and crop coordinates as the single source of truth
+    so forward preprocessing and inverse spatial projection stay bit-exact with Torchvision.
     """
+    validate_preprocessing_spec(spec)
     rgb = image.convert("RGB")
     norm_w, norm_h = rgb.size
     spatial_transform = compute_spatial_transform(
@@ -48,7 +62,21 @@ def prepare_classifier_inputs(
         exif_transposed=exif_transposed,
     )
 
-    resized = _build_resize_transform(spec)(rgb)
+    resized = TF.resize(
+        rgb,
+        [spatial_transform.resized_height, spatial_transform.resized_width],
+        interpolation=TF.InterpolationMode.BILINEAR,
+    )
+    if spec.resize_strategy == "resize_256_center_crop_224":
+        crop_left, crop_top, _, _ = spatial_transform.crop_box
+        resized = TF.crop(
+            resized,
+            top=crop_top,
+            left=crop_left,
+            height=spatial_transform.classifier_height,
+            width=spatial_transform.classifier_width,
+        )
+
     rgb_float = np.asarray(resized, dtype=np.float32) / 255.0
     rgb_float = np.clip(rgb_float, 0.0, 1.0)
 
@@ -70,6 +98,7 @@ def preprocess_rgb_batch(
     Shared by perturbation-based XAI explainers (LIME, SHAP) so explanations reproduce the exact
     normalization applied during standard model inference.
     """
+    validate_preprocessing_spec(spec)
     arr = np.asarray(images_rgb)
     if arr.ndim == 3:
         arr = arr[None, ...]

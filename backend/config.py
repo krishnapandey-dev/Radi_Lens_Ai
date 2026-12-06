@@ -161,6 +161,9 @@ class EngineConfig:
     verifier_allow_auto_accept: bool = field(
         default_factory=lambda: _env_bool("RADILENS_VERIFIER_ALLOW_AUTO_ACCEPT", False)
     )
+    allow_preprocessing_override: bool = field(
+        default_factory=lambda: _env_bool("RADILENS_ALLOW_PREPROCESSING_OVERRIDE", False)
+    )
 
     def __post_init__(self) -> None:
         if self.device_preference not in {"cpu", "mps", "cuda", "auto"}:

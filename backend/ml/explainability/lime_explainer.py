@@ -87,13 +87,19 @@ def explain_lime(
                 preprocessing_spec=spec,
             )
 
-        segmenter = SegmentationAlgorithm(
+        base_segmenter = SegmentationAlgorithm(
             "slic",
             n_segments=n_segments,
             compactness=10,
             sigma=1,
-            start_label=1,
+            start_label=0,
         )
+
+        def contiguous_zero_based_segmenter(image: np.ndarray) -> np.ndarray:
+            raw_segments = np.asarray(base_segmenter(image))
+            _, inverse = np.unique(raw_segments, return_inverse=True)
+            return inverse.reshape(raw_segments.shape).astype(np.int32)
+
         explainer = lime_image.LimeImageExplainer(random_state=eff_seed)
         with entry.exec_lock:
             explanation = explainer.explain_instance(
@@ -104,14 +110,35 @@ def explain_lime(
                 hide_color=0,
                 num_samples=eff_samples,
                 batch_size=eff_batch,
-                segmentation_fn=segmenter,
+                segmentation_fn=contiguous_zero_based_segmenter,
                 random_seed=eff_seed,
             )
 
-        segments = explanation.segments
+        segments = np.asarray(explanation.segments, dtype=np.int32)
+        unique_ids = np.unique(segments)
+        expected_ids = np.arange(unique_ids.size, dtype=np.int32)
+        if not np.array_equal(unique_ids, expected_ids):
+            raise ValueError(
+                f"LIME superpixel labels must be contiguous 0..{unique_ids.size - 1}, got {unique_ids.tolist()}."
+            )
+
         weights_map = np.zeros(segments.shape, dtype=np.float32)
-        for seg_id, weight in explanation.local_exp[target_class_index]:
-            weights_map[segments == seg_id] = float(weight)
+        local_pairs = explanation.local_exp[target_class_index]
+        for seg_id, weight in local_pairs:
+            if not (0 <= int(seg_id) < unique_ids.size):
+                raise ValueError(
+                    f"LIME feature index {seg_id} outside valid superpixel range [0, {unique_ids.size - 1}]."
+                )
+            weights_map[segments == int(seg_id)] = float(weight)
+
+        limitations = [
+            "LIME weights reflect a local linear surrogate over SLIC superpixels occluded with hide_color=0.",
+            "Signed LIME attributions do not prove clinical lesion presence or absence.",
+        ]
+        if unique_ids.size < 2:
+            limitations.append(
+                "SLIC produced fewer than 2 distinct superpixels on this input; perturbation contrast is degenerate."
+            )
 
         surrogate_fidelity: dict[str, float] = {}
         if getattr(explanation, "score", None) is not None:
@@ -132,7 +159,9 @@ def explain_lime(
             execution_time_ms=elapsed_ms,
             configuration={
                 "segmentation": "slic",
+                "start_label": 0,
                 "n_segments": n_segments,
+                "num_actual_superpixels": int(unique_ids.size),
                 "num_samples": eff_samples,
                 "batch_size": eff_batch,
                 "seed": eff_seed,
@@ -144,10 +173,7 @@ def explain_lime(
             model_version=entry.registration.model_version,
             preprocessing_spec=spec,
             surrogate_fidelity=surrogate_fidelity or None,
-            scientific_limitations=[
-                "LIME weights reflect a local linear surrogate over SLIC superpixels occluded with hide_color=0.",
-                "Signed LIME attributions do not prove clinical lesion presence or absence.",
-            ],
+            scientific_limitations=limitations,
             extra_raw_arrays={"slic_segments": segments.astype(np.int32)},
             save_artifacts=save_artifacts,
             artifact_prefix=artifact_prefix,
