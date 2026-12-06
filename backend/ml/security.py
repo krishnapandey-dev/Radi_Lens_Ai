@@ -6,7 +6,15 @@ import logging
 import re
 
 from backend.config import EngineConfig
+from backend.ml.preprocessing import validate_preprocessing_spec
 from backend.schemas import AnalysisMode, AnalysisRequest, XAITechnique
+
+_DEFAULT_SUPPORTED_INPUT_SIZES: dict[str, tuple[int, int]] = {
+    "resnet18": (224, 224),
+    "densenet121": (224, 224),
+    "vgg16": (224, 224),
+    "davit_tiny": (224, 224),
+}
 
 
 logger = logging.getLogger("radilens.ml")
@@ -50,6 +58,7 @@ def validate_request_budget(
     request: AnalysisRequest,
     config: EngineConfig,
     supported_models: list[str],
+    expected_input_sizes: dict[str, tuple[int, int]] | None = None,
 ) -> dict[str, int]:
     """Validate request parameters against server-enforced EngineConfig safety limits.
 
@@ -119,6 +128,28 @@ def validate_request_budget(
             f"Estimated XAI workload ({estimated_total_units} units) exceeds server maximum "
             f"({config.max_estimated_xai_workload_units} units)."
         )
+
+    if request.preprocessing_override is not None:
+        if not config.allow_preprocessing_override:
+            raise ResourceBudgetError(
+                "preprocessing_override is disabled by server configuration (allow_preprocessing_override=False)."
+            )
+        size_map = expected_input_sizes or _DEFAULT_SUPPORTED_INPUT_SIZES
+        for mid_enum, override_spec in request.preprocessing_override.items():
+            mid = mid_enum.value
+            if override_spec.provenance == "verified_from_training":
+                raise ResourceBudgetError(
+                    f"Callers cannot assign verified_from_training provenance to override for '{mid}'."
+                )
+            try:
+                validate_preprocessing_spec(
+                    override_spec,
+                    expected_input_size=size_map.get(mid, (224, 224)),
+                )
+            except ValueError as exc:
+                raise ResourceBudgetError(
+                    f"Invalid preprocessing_override for '{mid}': {exc}"
+                ) from exc
 
     return {
         "lime_num_samples": eff_lime_samples,

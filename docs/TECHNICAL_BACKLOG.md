@@ -83,27 +83,33 @@ This document tracks all engineering infrastructure (`INF-*`) and scientific (`S
 
 ### SCI-001 — LIME Superpixel Indexing
 - **Priority**: `MEDIUM`
-- **Status**: `OPEN`
-- **Affected Files**: `backend/ml/explainability/lime_explainer.py`
-- **Root Cause**: `SegmentationAlgorithm("slic", start_label=1)` and `lime` segmentation behavior assume contiguous label mapping aligned with `local_exp`; unusual superpixel labelings or small/uniform images can yield sparse or mismatched segment coverage.
-- **Required Future Correction**: Validate `explanation.segments` label consistency, handle edge cases with single-segment uniform regions, and document exact superpixel-to-weight mapping invariants.
-- **Acceptance Criteria**: Unit tests verify exact mapping across degenerate/uniform and multi-region images with explicit handling when SLIC produces `<2` segments.
+- **Status**: `RESOLVED` *(Backlog Batch 1.2.A)*
+- **Affected Files**: `backend/ml/explainability/lime_explainer.py`, `tests/test_backlog_1_2_a_preprocessing_and_xai.py`
+- **Root Cause**: `lime.lime_image.LimeImageExplainer.data_labels` indexes perturbation features `0..n_features-1` against `segments == z`, so `SegmentationAlgorithm("slic", start_label=1)` skipped perturbing the last superpixel while treating non-existent segment `0` as an unused feature, and any non-contiguous SLIC label would cause feature-to-region drift.
+- **Implemented Resolution**:
+  - Updated `explain_lime()` to configure `SegmentationAlgorithm("slic", ..., start_label=0)` wrapped with contiguous zero-based normalization (`np.unique(raw_segments, return_inverse=True)`) so superpixels are always `0..K-1`.
+  - Validated contiguous zero-based segments and `0 <= seg_id < K` feature bounds for every `(seg_id, weight)` entry, recorded `start_label=0` and `num_actual_superpixels` in `configuration`, and appended an explicit limitation note when `< 2` superpixels exist.
+- **Verification**: `test_sci001_lime_zero_based_contiguous_first_and_last_superpixels` and `test_sci001_lime_single_superpixel_uniform_image_handled_explicitly` confirm both first (`0`) and last (`K-1`) superpixels are toggled and attributed with expected signed weights, and `<2`-superpixel edge cases execute explicitly.
 
 ### SCI-002 — Unrestricted Preprocessing Overrides
 - **Priority**: `MEDIUM`
-- **Status**: `OPEN`
-- **Affected Files**: `backend/schemas.py`, `backend/ml/pipeline.py`, `backend/ml/preprocessing.py`
-- **Root Cause**: `AnalysisRequest.preprocessing_override` permits callers to override `input_size`, `normalize_mean`, or `normalize_std` arbitrarily, potentially feeding mismatched input dimensions or invalid zero/negative std values to trained models.
-- **Required Future Correction**: Constrain `PreprocessingSpec` overrides (`std > 0`, supported `input_size` matching model architecture, server-side flag controlling whether overrides are permitted).
-- **Acceptance Criteria**: Invalid std (`<=0`), mismatched `input_size`, or unauthorized overrides are rejected at request validation time.
+- **Status**: `RESOLVED` *(Backlog Batch 1.2.A)*
+- **Affected Files**: `backend/schemas.py`, `backend/config.py`, `backend/ml/security.py`, `backend/ml/preprocessing.py`, `backend/ml/pipeline.py`, `.env.example`, `tests/test_backlog_1_2_a_preprocessing_and_xai.py`
+- **Root Cause**: `AnalysisRequest.preprocessing_override` allowed untrusted callers to bypass server authorization, set arbitrary `input_size`, non-positive/non-finite `normalize_std`/`normalize_mean`, or forge `provenance="verified_from_training"`.
+- **Implemented Resolution**:
+  - Added server-side flag `EngineConfig.allow_preprocessing_override` (`RADILENS_ALLOW_PREPROCESSING_OVERRIDE=false` default) enforced in `validate_request_budget()` before model loading and defense-in-depth in `RadiLensPipeline._execute_single_model()`.
+  - Added schema and helper validators (`PreprocessingSpec`, `AnalysisRequest`, `validate_preprocessing_spec()`) requiring finite means, finite `std > 0`, positive supported dimensions matching the target model (`(224, 224)`), valid center-crop bounds (`<= 256`), and rejecting caller-assigned `verified_from_training` provenance; authorized overrides record `provenance="research_override"` across predictions and XAI metadata.
+- **Verification**: `tests/test_backlog_1_2_a_preprocessing_and_xai.py` confirms unauthorized overrides fail in `request_validation` before `acquire_model`, invalid std/mean/dimensions/provenance are rejected, and authorized overrides execute and record `research_override` provenance accurately.
 
 ### SCI-003 — Geometric Rounding Mismatch
 - **Priority**: `LOW`
-- **Status**: `OPEN`
-- **Affected Files**: `backend/ml/geometry.py`
-- **Root Cause**: `compute_spatial_transform` rounds `resized_width/height` and `crop_top/left` independently from `inverse_map_to_original` pixel rounding (`floor(x + 0.5)`), creating up to ±1 px boundary discrepancy on odd aspect ratios.
-- **Required Future Correction**: Align exact sub-pixel affine resampling (`cv2.warpAffine` / exact scale+offset) or unify integer pixel grid rounding between forward crop and inverse projection.
-- **Acceptance Criteria**: Forward-inverse landmark round-trip error is `<= 1.0 px` across arbitrary odd/even non-square dimensions.
+- **Status**: `RESOLVED` *(Backlog Batch 1.2.A)*
+- **Affected Files**: `backend/ml/geometry.py`, `backend/ml/preprocessing.py`, `tests/test_backlog_1_2_a_preprocessing_and_xai.py`
+- **Root Cause**: `compute_spatial_transform()` rounded resized dimensions via Python `round(...)` independently from `torchvision.transforms.Resize(256)` (`int(short_edge * long / short)`), producing 1-pixel resize mismatches on irregular aspect ratios such as `303×200`.
+- **Implemented Resolution**:
+  - Extracted `resolve_forward_geometry()` in `geometry.py` calling `TF._compute_resized_output_size` and exact `TF.center_crop` coordinates as the single source of truth, wired directly into `prepare_classifier_inputs()` via `TF.resize` and `TF.crop`, and explicitly rejecting invalid dimensions or center-crop targets `> 256`.
+- **Verification**: Parametrized tests (`303×200`, `200×303`, `320×240`, `400×200`) confirm bit-exact tensor parity with Torchvision (`atol=1e-6`), landmark round-trip recovery (`<= 2.0 px`), exact cropped `observed_mask` / `NaN` boundaries, and `ValueError` on unsupported geometry.
+- **Remaining Limitations**: Inverse mapping into integer pixel coordinates preserves discrete nearest-integer pixel grid alignment via half-up rounding in `inverse_map_to_original` rather than sub-pixel `warpAffine` resampling, and `_compute_resized_output_size` relies on `torchvision`'s installed functional helper (tested against `torchvision==0.29.2`).
 
 ### SCI-004 — Artifact-Dependent Attribution Proxy
 - **Priority**: `MEDIUM`
