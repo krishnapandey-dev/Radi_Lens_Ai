@@ -1,4 +1,4 @@
-"""Pydantic v2 schemas with strict request validation for RadiLens V2."""
+"""Pydantic v2 schemas with strict request validation, spatial geometry, and signed XAI outputs."""
 
 from __future__ import annotations
 
@@ -60,8 +60,29 @@ class PreprocessingSpec(BaseModel):
     )
 
 
+class SpatialTransform(BaseModel):
+    """Exact forward and inverse geometric mapping between original image and classifier input."""
+
+    encoded_width: int
+    encoded_height: int
+    exif_transposed: bool = False
+    normalized_width: int
+    normalized_height: int
+    resize_strategy: str
+    resized_width: int
+    resized_height: int
+    scale_x: float
+    scale_y: float
+    crop_box: tuple[int, int, int, int]  # (left, top, right, bottom) in resized coordinates
+    padding_box: tuple[int, int, int, int] = (0, 0, 0, 0)  # (left, top, right, bottom)
+    classifier_width: int
+    classifier_height: int
+    observed_region_in_normalized: tuple[float, float, float, float]  # (x0, y0, x1, y1) in normalized coords
+    observed_area_fraction: float
+
+
 class CheckpointMetadata(BaseModel):
-    """Verified inspection metadata extracted from a PyTorch checkpoint file."""
+    """Verified inspection metadata extracted from checkpoint and instantiated PyTorch model."""
 
     model_id: str
     checkpoint_path: str
@@ -82,7 +103,10 @@ class CheckpointMetadata(BaseModel):
     batch_size: int | None = None
     learning_rate: float | None = None
     weight_dtypes: list[str]
-    parameter_count: int
+    parameter_count: int  # Total instantiated nn.Module parameters (excluding non-param buffers)
+    trainable_parameter_count: int | None = None
+    registered_buffer_elements: int | None = None
+    state_dict_tensor_elements: int | None = None
     tensor_count: int
     all_tensors_finite: bool
 
@@ -92,6 +116,8 @@ class ValidationResult(BaseModel):
 
     valid: bool
     detected_format: str | None = None
+    encoded_width: int | None = None
+    encoded_height: int | None = None
     original_width: int | None = None
     original_height: int | None = None
     color_mode: str | None = None
@@ -186,6 +212,9 @@ class ExplanationResult(BaseModel):
     status: Literal["success", "failed"]
     explained_target_class: str
     target_class_index: int
+    model_version: str | None = None
+    preprocessing_provenance: str | None = None
+    attribution_type: Literal["non_negative_activation", "signed_contribution"] = "non_negative_activation"
     heatmap_shape: tuple[int, int] | None = None
     min_score: float | None = None
     max_score: float | None = None
@@ -193,11 +222,36 @@ class ExplanationResult(BaseModel):
     execution_time_ms: float | None = None
     heatmap_path: str | None = None
     overlay_path: str | None = None
+    positive_map_path: str | None = None
+    negative_map_path: str | None = None
+    raw_artifact_path: str | None = None
+    artifact_uri: str | None = None
+    geometry: SpatialTransform | None = None
+    observed_region_coverage: float | None = None
+    surrogate_fidelity: dict[str, float] | None = None
+    quality_metrics: dict[str, Any] | None = None
     configuration: dict[str, Any] = Field(default_factory=dict)
+    scientific_limitations: list[str] = Field(default_factory=list)
     attribution_disclaimer: str = (
         "XAI visualizations represent post-hoc model attribution, not clinically confirmed lesion boundaries."
     )
     error: str | None = None
+
+
+class AttributionCoverageProxyResult(BaseModel):
+    """Optional unvalidated research proxy measuring thresholded attribution inside lung masks."""
+
+    experimental: bool = True
+    methodology_verified: bool = False
+    model_id: str
+    technique: XAITechnique
+    target_class: str
+    normalization: str
+    threshold: float
+    attribution_lung_coverage_fraction: float
+    disclaimer: str = (
+        "Experimental attribution-coverage proxy only; NOT confirmed pneumonia lesion extent or clinical severity."
+    )
 
 
 class SeverityResult(BaseModel):
@@ -211,6 +265,7 @@ class SeverityResult(BaseModel):
     rale_inspired_score_out_of_16: float | None = None
     severity_category: str = "UNAVAILABLE_EXPERIMENTAL"
     candidate_mask_source: str | None = None
+    attribution_proxy: AttributionCoverageProxyResult | None = None
     limitations: list[str] = Field(default_factory=list)
     error: str | None = None
 
@@ -251,8 +306,18 @@ class AnalysisRequest(BaseModel):
     lime_batch_size: int | None = None
     shap_max_evals: int | None = None
     shap_batch_size: int | None = None
+    preprocessing_override: dict[ModelId, PreprocessingSpec] | None = None
+    compute_attribution_proxy: bool = False
+    attribution_proxy_threshold: float = 0.5
 
-    @field_validator("target_class_index", "lime_num_samples", "lime_batch_size", "shap_max_evals", "shap_batch_size", mode="before")
+    @field_validator(
+        "target_class_index",
+        "lime_num_samples",
+        "lime_batch_size",
+        "shap_max_evals",
+        "shap_batch_size",
+        mode="before",
+    )
     @classmethod
     def _reject_bool_for_int(cls, v: Any) -> Any:
         if isinstance(v, bool):
@@ -273,6 +338,13 @@ class AnalysisRequest(BaseModel):
     def _validate_positive_ints(cls, v: int | None) -> int | None:
         if v is not None and v <= 0:
             raise ValueError(f"Numeric workload parameter must be positive, got {v}.")
+        return v
+
+    @field_validator("attribution_proxy_threshold")
+    @classmethod
+    def _validate_proxy_threshold(cls, v: float) -> float:
+        if not (0.0 < v < 1.0):
+            raise ValueError("attribution_proxy_threshold must be strictly between 0 and 1.")
         return v
 
     @field_validator("model_ids")

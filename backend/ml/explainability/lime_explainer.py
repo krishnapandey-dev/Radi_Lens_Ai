@@ -1,4 +1,4 @@
-"""Deterministic image-based LIME explanation module with server-bounded budgets."""
+"""Signed deterministic image-based LIME explanation module."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from backend.ml.classification import predict_rgb_batch_probabilities
 from backend.ml.explainability import finalize_explanation
 from backend.ml.registry import LoadedModelEntry
 from backend.ml.security import sanitize_error_message
-from backend.schemas import ExplanationResult, PreprocessingSpec, XAITechnique
+from backend.schemas import ExplanationResult, PreprocessingSpec, SpatialTransform, XAITechnique
 
 
 def explain_lime(
@@ -26,12 +26,13 @@ def explain_lime(
     n_segments: int = 50,
     batch_size: int | None = None,
     seed: int | None = None,
+    spatial_transform: SpatialTransform | None = None,
     save_artifacts: bool = True,
     artifact_prefix: str = "xai",
     preprocessing_spec: PreprocessingSpec | None = None,
     config: EngineConfig | None = None,
 ) -> ExplanationResult:
-    """Generate deterministic LIME superpixel attributions bounded by EngineConfig ceilings."""
+    """Generate signed, deterministic LIME superpixel attributions bounded by EngineConfig."""
     cfg = config or get_default_config()
     if target_class_index not in (0, 1):
         return ExplanationResult(
@@ -40,6 +41,7 @@ def explain_lime(
             status="failed",
             explained_target_class="INVALID",
             target_class_index=target_class_index,
+            attribution_type="signed_contribution",
             error=f"Invalid target_class_index={target_class_index}; expected 0 or 1.",
         )
 
@@ -56,6 +58,7 @@ def explain_lime(
             status="failed",
             explained_target_class=target_class_name,
             target_class_index=target_class_index,
+            attribution_type="signed_contribution",
             error=(
                 f"lime_num_samples={eff_samples} violates server bounds "
                 f"[{cfg.min_lime_samples}, {cfg.max_lime_samples}]."
@@ -68,6 +71,7 @@ def explain_lime(
             status="failed",
             explained_target_class=target_class_name,
             target_class_index=target_class_index,
+            attribution_type="signed_contribution",
             error=f"lime_batch_size={eff_batch} exceeds server maximum ({cfg.max_lime_batch_size}).",
         )
 
@@ -109,6 +113,14 @@ def explain_lime(
         for seg_id, weight in explanation.local_exp[target_class_index]:
             weights_map[segments == seg_id] = float(weight)
 
+        surrogate_fidelity: dict[str, float] = {}
+        if getattr(explanation, "score", None) is not None:
+            surrogate_fidelity["local_r2_score"] = round(float(explanation.score), 6)
+        if isinstance(getattr(explanation, "intercept", None), dict) and target_class_index in explanation.intercept:
+            surrogate_fidelity["intercept"] = round(float(explanation.intercept[target_class_index]), 6)
+        if getattr(explanation, "local_pred", None) is not None and len(explanation.local_pred) > 0:
+            surrogate_fidelity["local_surrogate_pred"] = round(float(explanation.local_pred[0]), 6)
+
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return finalize_explanation(
             model_id=entry.registration.model_id,
@@ -124,8 +136,19 @@ def explain_lime(
                 "num_samples": eff_samples,
                 "batch_size": eff_batch,
                 "seed": eff_seed,
+                "hide_color": 0,
                 "device": entry.device.type,
             },
+            attribution_type="signed_contribution",
+            spatial_transform=spatial_transform,
+            model_version=entry.registration.model_version,
+            preprocessing_spec=spec,
+            surrogate_fidelity=surrogate_fidelity or None,
+            scientific_limitations=[
+                "LIME weights reflect a local linear surrogate over SLIC superpixels occluded with hide_color=0.",
+                "Signed LIME attributions do not prove clinical lesion presence or absence.",
+            ],
+            extra_raw_arrays={"slic_segments": segments.astype(np.int32)},
             save_artifacts=save_artifacts,
             artifact_prefix=artifact_prefix,
             config=cfg,
@@ -138,6 +161,7 @@ def explain_lime(
             status="failed",
             explained_target_class=target_class_name,
             target_class_index=target_class_index,
+            attribution_type="signed_contribution",
             execution_time_ms=round(elapsed_ms, 2),
             error=sanitize_error_message(exc, "xai_lime"),
         )

@@ -1,4 +1,4 @@
-"""Explainable AI utilities shared across Grad-CAM, Grad-CAM++, LIME, and SHAP."""
+"""Explainable AI utilities supporting exact spatial inverse mapping and signed visualizations."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import time
 from contextlib import nullcontext
 from pathlib import Path
 from threading import RLock
-from typing import Any
+from typing import Any, Literal
 
 import cv2
 import numpy as np
@@ -15,55 +15,137 @@ from PIL import Image
 from pytorch_grad_cam.utils.image import show_cam_on_image
 from pytorch_grad_cam.utils.model_targets import ClassifierOutputTarget
 
-from backend.config import EngineConfig, get_default_config
+from backend.config import EngineConfig, PROJECT_ROOT, get_default_config
+from backend.ml.explainability.evaluation import evaluate_explanation_sanity
+from backend.ml.geometry import compute_spatial_transform, inverse_map_to_original
 from backend.ml.registry import LoadedModelEntry
 from backend.ml.security import sanitize_error_message
-from backend.schemas import ExplanationResult, XAITechnique
+from backend.schemas import (
+    ExplanationResult,
+    PreprocessingSpec,
+    SpatialTransform,
+    XAITechnique,
+)
 
 
 _GLOBAL_XAI_LOCK = RLock()
 
 
-def normalize_attribution_for_overlay(attribution_map: np.ndarray) -> np.ndarray:
-    """Convert a 2D attribution map (unsigned or signed) to [0, 1] float32 intensity."""
-    arr = np.asarray(attribution_map, dtype=np.float32)
-    if arr.ndim != 2:
-        raise ValueError(f"Expected 2D attribution map, got shape {arr.shape}.")
-    if not np.isfinite(arr).all():
-        raise ValueError("Attribution map contains non-finite values.")
-
-    if arr.min() < 0.0:
-        mag = np.abs(arr)
-    else:
-        mag = arr - arr.min()
-
-    max_val = float(mag.max())
-    if max_val > 1e-8:
-        mag = mag / max_val
-    return np.clip(mag, 0.0, 1.0).astype(np.float32)
+def _to_artifact_uri(path: Path, cfg: EngineConfig) -> str:
+    """Return a non-sensitive relative artifact URI avoiding internal user directory paths."""
+    try:
+        rel = path.relative_to(PROJECT_ROOT)
+        return f"local://{rel.as_posix()}"
+    except ValueError:
+        try:
+            rel = path.relative_to(cfg.outputs_dir)
+            return f"local://outputs/{rel.as_posix()}"
+        except ValueError:
+            return f"local://{path.name}"
 
 
-def build_aligned_overlay(
+def _dim_unobserved_region(
+    overlay_rgb: np.ndarray,
+    orig_rgb_float: np.ndarray,
+    observed_mask: np.ndarray,
+) -> np.ndarray:
+    """Visibly mark unobserved pixels outside the classifier crop box without stretching heatmaps."""
+    if bool(np.all(observed_mask)):
+        return overlay_rgb
+
+    out = overlay_rgb.copy()
+    unobserved = ~observed_mask
+    # Dimmed neutral grayscale outside observed classifier region
+    out[unobserved] = np.clip(orig_rgb_float[unobserved] * 0.35 * 255.0, 0, 255).astype(np.uint8)
+
+    # Draw a 1px dashed/solid bounding box around the observed classifier crop region
+    ys, xs = np.where(observed_mask)
+    if ys.size > 0 and xs.size > 0:
+        cv2.rectangle(
+            out,
+            (int(xs.min()), int(ys.min())),
+            (int(xs.max()), int(ys.max())),
+            color=(255, 220, 80),
+            thickness=1,
+        )
+    return out
+
+
+def render_non_negative_overlays(
     original_image: Image.Image,
-    normalized_heatmap_224: np.ndarray,
+    aligned_map: np.ndarray,
+    observed_mask: np.ndarray,
 ) -> tuple[Image.Image, Image.Image]:
-    """Resize a 224x224 [0, 1] heatmap to original image dimensions and blend an RGB overlay."""
+    """Render non-negative CAM heatmap and overlay restricted strictly to observed_mask."""
     orig_rgb = np.asarray(original_image.convert("RGB"), dtype=np.float32) / 255.0
-    orig_h, orig_w = orig_rgb.shape[:2]
+    obs_vals = np.where(observed_mask, np.nan_to_num(aligned_map, nan=0.0), 0.0)
+    obs_vals = np.clip(obs_vals, 0.0, 1.0).astype(np.float32)
 
-    resized_heat = cv2.resize(
-        normalized_heatmap_224,
-        (orig_w, orig_h),
-        interpolation=cv2.INTER_LINEAR,
+    heat_uint8 = (obs_vals * 255.0).astype(np.uint8)
+    heat_bgr = cv2.applyColorMap(heat_uint8, cv2.COLORMAP_JET)
+    heat_rgb = cv2.cvtColor(heat_bgr, cv2.COLOR_BGR2RGB)
+    heat_rgb[~observed_mask] = 32
+
+    overlay_rgb = show_cam_on_image(orig_rgb, obs_vals, use_rgb=True)
+    overlay_rgb = _dim_unobserved_region(overlay_rgb, orig_rgb, observed_mask)
+    return Image.fromarray(heat_rgb, mode="RGB"), Image.fromarray(overlay_rgb, mode="RGB")
+
+
+def render_signed_diverging_overlays(
+    original_image: Image.Image,
+    aligned_signed_map: np.ndarray,
+    observed_mask: np.ndarray,
+    v_abs_max: float,
+) -> tuple[Image.Image, Image.Image, Image.Image, Image.Image]:
+    """Render symmetric diverging signed visualizations (warm=+, cool=-, neutral=0).
+
+    Uses a shared symmetric scale `v_abs_max = max(|min|, |max|)` across positive, negative,
+    and combined views so relative magnitudes remain directly comparable.
+    Returns: (diverging_heatmap_img, combined_overlay_img, positive_overlay_img, negative_overlay_img).
+    """
+    orig_rgb = np.asarray(original_image.convert("RGB"), dtype=np.float32) / 255.0
+    signed = np.where(observed_mask, np.nan_to_num(aligned_signed_map, nan=0.0), 0.0)
+    scale = max(float(v_abs_max), 1e-8)
+
+    pos_norm = np.clip(signed / scale, 0.0, 1.0)
+    neg_norm = np.clip(-signed / scale, 0.0, 1.0)
+
+    warm_color = np.array([235.0, 64.0, 52.0], dtype=np.float32) / 255.0
+    cool_color = np.array([36.0, 118.0, 224.0], dtype=np.float32) / 255.0
+
+    # Standalone diverging heatmap on neutral gray canvas
+    heat_canvas = np.full_like(orig_rgb, 0.92)
+    heat_canvas = (
+        heat_canvas * (1.0 - pos_norm[..., None]) + warm_color * pos_norm[..., None]
     )
-    resized_heat = np.clip(resized_heat, 0.0, 1.0).astype(np.float32)
+    heat_canvas = (
+        heat_canvas * (1.0 - neg_norm[..., None]) + cool_color * neg_norm[..., None]
+    )
+    heat_rgb = np.clip(heat_canvas * 255.0, 0, 255).astype(np.uint8)
+    heat_rgb[~observed_mask] = 32
 
-    heatmap_uint8 = (resized_heat * 255.0).astype(np.uint8)
-    heatmap_bgr = cv2.applyColorMap(heatmap_uint8, cv2.COLORMAP_JET)
-    heatmap_rgb = cv2.cvtColor(heatmap_bgr, cv2.COLOR_BGR2RGB)
+    def _blend(weight_pos: np.ndarray, weight_neg: np.ndarray) -> Image.Image:
+        alpha = np.clip(0.75 * np.maximum(weight_pos, weight_neg), 0.0, 0.75)
+        tint = np.zeros_like(orig_rgb)
+        tint += warm_color * weight_pos[..., None]
+        tint += cool_color * weight_neg[..., None]
+        # Normalize tint color where weight > 0
+        mag = np.maximum(weight_pos, weight_neg)[..., None]
+        tint = np.where(mag > 1e-8, tint / np.maximum(mag, 1e-8), 0.0)
+        blended = orig_rgb * (1.0 - alpha[..., None]) + tint * alpha[..., None]
+        out_u8 = np.clip(blended * 255.0, 0, 255).astype(np.uint8)
+        out_u8 = _dim_unobserved_region(out_u8, orig_rgb, observed_mask)
+        return Image.fromarray(out_u8, mode="RGB")
 
-    overlay_rgb = show_cam_on_image(orig_rgb, resized_heat, use_rgb=True)
-    return Image.fromarray(heatmap_rgb, mode="RGB"), Image.fromarray(overlay_rgb, mode="RGB")
+    combined_overlay = _blend(pos_norm, neg_norm)
+    positive_overlay = _blend(pos_norm, np.zeros_like(neg_norm))
+    negative_overlay = _blend(np.zeros_like(pos_norm), neg_norm)
+    return (
+        Image.fromarray(heat_rgb, mode="RGB"),
+        combined_overlay,
+        positive_overlay,
+        negative_overlay,
+    )
 
 
 def finalize_explanation(
@@ -75,28 +157,97 @@ def finalize_explanation(
     original_image: Image.Image,
     execution_time_ms: float,
     configuration: dict[str, Any],
+    attribution_type: Literal["non_negative_activation", "signed_contribution"] = "non_negative_activation",
+    spatial_transform: SpatialTransform | None = None,
+    model_version: str | None = None,
+    preprocessing_spec: PreprocessingSpec | None = None,
+    surrogate_fidelity: dict[str, float] | None = None,
+    scientific_limitations: list[str] | None = None,
+    extra_raw_arrays: dict[str, np.ndarray] | None = None,
     save_artifacts: bool = True,
     artifact_prefix: str = "xai",
     config: EngineConfig | None = None,
 ) -> ExplanationResult:
-    """Validate, align, optionally persist, and package an XAI attribution map."""
+    """Validate, inverse-map into original coordinates, optionally save signed/unsigned artifacts, and package."""
     cfg = config or get_default_config()
-    norm_heat = normalize_attribution_for_overlay(raw_map)
+    arr_224 = np.asarray(raw_map, dtype=np.float32)
+    sanity = evaluate_explanation_sanity(arr_224)
+    if not sanity["finite"]:
+        raise ValueError("Attribution map contains non-finite values.")
+
+    transform = spatial_transform or compute_spatial_transform(
+        normalized_width=original_image.width,
+        normalized_height=original_image.height,
+        spec=preprocessing_spec or PreprocessingSpec(),
+    )
+    aligned_map, observed_mask = inverse_map_to_original(
+        arr_224,
+        transform=transform,
+        interpolation="continuous",
+    )
 
     heatmap_path: str | None = None
     overlay_path: str | None = None
+    positive_map_path: str | None = None
+    negative_map_path: str | None = None
+    raw_artifact_path: str | None = None
+    artifact_uri: str | None = None
     config_out = dict(configuration)
+
     if save_artifacts:
         try:
-            heatmap_img, overlay_img = build_aligned_overlay(original_image, norm_heat)
             out_dir = Path(cfg.outputs_dir) / "xai"
             out_dir.mkdir(parents=True, exist_ok=True)
-            p_heat = out_dir / f"{artifact_prefix}_{model_id}_{technique.value}_heatmap.png"
-            p_over = out_dir / f"{artifact_prefix}_{model_id}_{technique.value}_overlay.png"
-            heatmap_img.save(p_heat)
-            overlay_img.save(p_over)
+            base_name = f"{artifact_prefix}_{model_id}_{technique.value}"
+
+            p_heat = out_dir / f"{base_name}_heatmap.png"
+            p_over = out_dir / f"{base_name}_overlay.png"
+            p_raw = out_dir / f"{base_name}_raw.npz"
+
+            if attribution_type == "signed_contribution":
+                v_abs_max = float(np.max(np.abs(arr_224)))
+                config_out["symmetric_scale_abs_max"] = round(v_abs_max, 6)
+                config_out["visualization_semantics"] = (
+                    "Diverging symmetric scale [-v_abs_max, +v_abs_max]: warm=supports explained class, "
+                    "cool=opposes explained class, neutral=near zero."
+                )
+                heat_img, comb_img, pos_img, neg_img = render_signed_diverging_overlays(
+                    original_image=original_image,
+                    aligned_signed_map=aligned_map,
+                    observed_mask=observed_mask,
+                    v_abs_max=v_abs_max,
+                )
+                p_pos = out_dir / f"{base_name}_positive_overlay.png"
+                p_neg = out_dir / f"{base_name}_negative_overlay.png"
+                heat_img.save(p_heat)
+                comb_img.save(p_over)
+                pos_img.save(p_pos)
+                neg_img.save(p_neg)
+                positive_map_path = str(p_pos)
+                negative_map_path = str(p_neg)
+            else:
+                heat_img, comb_img = render_non_negative_overlays(
+                    original_image=original_image,
+                    aligned_map=aligned_map,
+                    observed_mask=observed_mask,
+                )
+                heat_img.save(p_heat)
+                comb_img.save(p_over)
+
+            npz_payload: dict[str, np.ndarray] = {
+                "raw_map_classifier_space": arr_224,
+                "aligned_map_original_space": aligned_map,
+                "observed_mask": observed_mask,
+            }
+            if extra_raw_arrays:
+                for k, v in extra_raw_arrays.items():
+                    npz_payload[k] = np.asarray(v)
+            np.savez_compressed(p_raw, **npz_payload)
+
             heatmap_path = str(p_heat)
             overlay_path = str(p_over)
+            raw_artifact_path = str(p_raw)
+            artifact_uri = _to_artifact_uri(p_over, cfg)
         except OSError as exc:
             config_out["artifact_save_error"] = sanitize_error_message(exc, "xai_artifact_save")
 
@@ -106,14 +257,26 @@ def finalize_explanation(
         status="success",
         explained_target_class=target_class_name,
         target_class_index=target_class_index,
-        heatmap_shape=(int(raw_map.shape[0]), int(raw_map.shape[1])),
-        min_score=round(float(np.min(raw_map)), 6),
-        max_score=round(float(np.max(raw_map)), 6),
-        mean_abs_score=round(float(np.mean(np.abs(raw_map))), 6),
+        model_version=model_version,
+        preprocessing_provenance=(preprocessing_spec.provenance if preprocessing_spec else "provisional"),
+        attribution_type=attribution_type,
+        heatmap_shape=(int(arr_224.shape[0]), int(arr_224.shape[1])),
+        min_score=round(float(np.min(arr_224)), 6),
+        max_score=round(float(np.max(arr_224)), 6),
+        mean_abs_score=round(float(np.mean(np.abs(arr_224))), 6),
         execution_time_ms=round(execution_time_ms, 2),
         heatmap_path=heatmap_path,
         overlay_path=overlay_path,
+        positive_map_path=positive_map_path,
+        negative_map_path=negative_map_path,
+        raw_artifact_path=raw_artifact_path,
+        artifact_uri=artifact_uri,
+        geometry=transform,
+        observed_region_coverage=transform.observed_area_fraction,
+        surrogate_fidelity=surrogate_fidelity,
+        quality_metrics=sanity,
         configuration=config_out,
+        scientific_limitations=scientific_limitations or [],
     )
 
 
@@ -124,11 +287,13 @@ def run_cam_explanation(
     input_tensor: torch.Tensor,
     original_image: Image.Image,
     target_class_index: int = 1,
+    spatial_transform: SpatialTransform | None = None,
+    preprocessing_spec: PreprocessingSpec | None = None,
     save_artifacts: bool = True,
     artifact_prefix: str = "xai",
     config: EngineConfig | None = None,
 ) -> ExplanationResult:
-    """Execute gradient-based CAM under model execution lock so shared hooks cannot collide."""
+    """Execute gradient-based CAM under execution lock with hook cleanup and finite checks."""
     cfg = config or get_default_config()
     if target_class_index not in (0, 1):
         return ExplanationResult(
@@ -156,14 +321,25 @@ def run_cam_explanation(
                         grayscale_cam = cam(input_tensor=tensor, targets=targets)[0]
                 entry.model.zero_grad(set_to_none=True)
 
+        raw_map = np.asarray(grayscale_cam, dtype=np.float32)
+        if not np.isfinite(raw_map).all():
+            raise ValueError("CAM produced non-finite attribution values.")
+
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         target_layer_names = [type(layer).__name__ for layer in entry.target_layers]
+        limitations = [
+            "Non-negative CAM activation highlights regions contributing positively at coarse feature-map resolution upsampled to input dimensions.",
+            "Grad-CAM/Grad-CAM++ intensity is not a disease probability and not a confirmed lesion boundary.",
+        ]
+        if float(np.max(raw_map)) <= 1e-8:
+            limitations.append("CAM produced a near-zero activation map for this target class and input.")
+
         return finalize_explanation(
             model_id=entry.registration.model_id,
             technique=technique,
             target_class_name=target_class_name,
             target_class_index=target_class_index,
-            raw_map=np.asarray(grayscale_cam, dtype=np.float32),
+            raw_map=raw_map,
             original_image=original_image,
             execution_time_ms=elapsed_ms,
             configuration={
@@ -172,6 +348,11 @@ def run_cam_explanation(
                 "device": entry.device.type,
                 "serialized": cfg.xai_serialized_execution,
             },
+            attribution_type="non_negative_activation",
+            spatial_transform=spatial_transform,
+            model_version=entry.registration.model_version,
+            preprocessing_spec=preprocessing_spec or entry.registration.preprocessing,
+            scientific_limitations=limitations,
             save_artifacts=save_artifacts,
             artifact_prefix=artifact_prefix,
             config=cfg,

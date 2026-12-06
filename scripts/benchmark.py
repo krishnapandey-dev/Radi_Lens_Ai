@@ -24,10 +24,12 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from backend.config import EngineConfig
 from backend.ml.classification import predict_single
+from backend.ml.explainability import render_signed_diverging_overlays
 from backend.ml.explainability.gradcam import explain_gradcam
 from backend.ml.explainability.gradcam_plus import explain_gradcam_plus
 from backend.ml.explainability.lime_explainer import explain_lime
 from backend.ml.explainability.shap_explainer import explain_shap
+from backend.ml.geometry import compute_spatial_transform, inverse_map_to_original
 from backend.ml.pipeline import RadiLensPipeline
 from backend.ml.preprocessing import prepare_classifier_inputs
 from backend.ml.registry import ModelRegistry
@@ -168,6 +170,21 @@ def main() -> int:
         _ = assessor.assess(dec_img, config=config)
         suit_times.append((time.perf_counter() - ts0) * 1000.0)
 
+    # 0b. Geometric inverse mapping & signed visualization overhead (mean of 10 runs on 512x512)
+    geom_times: list[float] = []
+    signed_viz_times: list[float] = []
+    dummy_224 = np.linspace(-0.5, 0.8, 224 * 224, dtype=np.float32).reshape(224, 224)
+    sample_spec = registry.get_registration("resnet18").preprocessing
+    for _ in range(10):
+        tg0 = time.perf_counter()
+        stf = compute_spatial_transform(512, 512, sample_spec)
+        aligned_s, obs_s = inverse_map_to_original(dummy_224, stf, interpolation="continuous")
+        geom_times.append((time.perf_counter() - tg0) * 1000.0)
+
+        tsv0 = time.perf_counter()
+        _ = render_signed_diverging_overlays(synth_img, aligned_s, obs_s, v_abs_max=0.8)
+        signed_viz_times.append((time.perf_counter() - tsv0) * 1000.0)
+
     classifier_results: dict[str, dict] = {}
     xai_results: dict[str, dict[str, dict]] = {}
 
@@ -181,7 +198,7 @@ def main() -> int:
         load_ms = round((time.perf_counter() - t_load0) * 1000.0, 2)
         rss_after_load = update_peak()
 
-        tensor, rgb_224 = prepare_classifier_inputs(synth_img, entry.registration.preprocessing)
+        tensor, rgb_224, tf = prepare_classifier_inputs(synth_img, entry.registration.preprocessing)
         cold_pred = predict_single(entry, tensor)
         update_peak()
 
@@ -205,10 +222,10 @@ def main() -> int:
 
         model_xai: dict[str, dict] = {}
         for tech, fn in [
-            ("gradcam", lambda: explain_gradcam(entry, tensor, synth_img, target_class_index=1, save_artifacts=False, config=config)),
-            ("gradcam_plus", lambda: explain_gradcam_plus(entry, tensor, synth_img, target_class_index=1, save_artifacts=False, config=config)),
-            ("lime", lambda: explain_lime(entry, rgb_224, synth_img, target_class_index=1, num_samples=60, save_artifacts=False, config=config)),
-            ("shap", lambda: explain_shap(entry, rgb_224, synth_img, target_class_index=1, max_evals=32, batch_size=8, save_artifacts=False, config=config)),
+            ("gradcam", lambda: explain_gradcam(entry, tensor, synth_img, target_class_index=1, spatial_transform=tf, save_artifacts=True, artifact_prefix="bench", config=config)),
+            ("gradcam_plus", lambda: explain_gradcam_plus(entry, tensor, synth_img, target_class_index=1, spatial_transform=tf, save_artifacts=True, artifact_prefix="bench", config=config)),
+            ("lime", lambda: explain_lime(entry, rgb_224, synth_img, target_class_index=1, num_samples=60, spatial_transform=tf, save_artifacts=True, artifact_prefix="bench", config=config)),
+            ("shap", lambda: explain_shap(entry, rgb_224, synth_img, target_class_index=1, max_evals=32, batch_size=8, spatial_transform=tf, save_artifacts=True, artifact_prefix="bench", config=config)),
         ]:
             res = fn()
             cur_rss = update_peak()
@@ -265,6 +282,8 @@ def main() -> int:
         "peak_rss_mb": peak_rss,
         "validation_mean_ms": round(float(np.mean(val_times)), 2),
         "suitability_mean_ms": round(float(np.mean(suit_times)), 2),
+        "geometric_inverse_map_mean_ms": round(float(np.mean(geom_times)), 2),
+        "signed_visualization_render_mean_ms": round(float(np.mean(signed_viz_times)), 2),
         "classifiers": classifier_results,
         "segmentation": {
             "cold_status": seg_cold.result.status,
@@ -278,12 +297,12 @@ def main() -> int:
             "comparative_cached": cached_comparative,
             "comparative_uncached": uncached_comparative,
         },
-        "xai_budget_note": "Equivalent to Phase 1: LIME num_samples=60; SHAP PartitionExplainer max_evals=32, batch_size=8.",
+        "xai_budget_note": "LIME num_samples=60; SHAP PartitionExplainer max_evals=32, batch_size=8; XAI loop includes save_artifacts=True (.png overlays + compressed .npz).",
     }
 
     out_dir = config.outputs_dir / "benchmarks"
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / "phase1_1_cpu_benchmark.json"
+    out_path = out_dir / "phase1_2_cpu_benchmark.json"
     out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(json.dumps(report, indent=2))
     return 0

@@ -1,4 +1,4 @@
-"""Safe PyTorch checkpoint inspection, strict loading, and integrity verification."""
+"""Safe PyTorch checkpoint inspection, strict loading, and model parameter auditing."""
 
 from __future__ import annotations
 
@@ -42,7 +42,7 @@ def _extract_state_dict(raw_obj: Any) -> tuple[dict[str, torch.Tensor], str]:
 
 
 def _validate_tensor_dict(state_dict: dict[str, torch.Tensor]) -> tuple[list[str], int, bool]:
-    """Check floating-point tensors are finite and compute parameter/dtype summary."""
+    """Check floating-point tensors are finite and count state_dict tensor elements."""
     dtypes: set[str] = set()
     total_elements = 0
     for key, tensor in state_dict.items():
@@ -53,6 +53,14 @@ def _validate_tensor_dict(state_dict: dict[str, torch.Tensor]) -> tuple[list[str
         if tensor.is_floating_point() and not torch.isfinite(tensor).all():
             raise CheckpointLoadError(f"Non-finite values detected in checkpoint tensor '{key}'.")
     return sorted(dtypes), total_elements, True
+
+
+def count_model_parameters(model: nn.Module) -> tuple[int, int, int]:
+    """Return (total_parameters, trainable_parameters, registered_buffer_elements) from nn.Module."""
+    total_params = sum(int(p.numel()) for p in model.parameters())
+    trainable_params = sum(int(p.numel()) for p in model.parameters() if p.requires_grad)
+    buffer_elements = sum(int(b.numel()) for b in model.buffers())
+    return total_params, trainable_params, buffer_elements
 
 
 def load_checkpoint_raw(path: Path) -> tuple[Any, bool]:
@@ -71,6 +79,7 @@ def inspect_checkpoint(
     path: Path,
     default_threshold: float = 0.5,
     expected_sha256: str | None = None,
+    instantiated_model: nn.Module | None = None,
 ) -> tuple[CheckpointMetadata, dict[str, torch.Tensor]]:
     """Inspect a checkpoint, verify optional checksum, and return metadata + validated state_dict."""
     if not path.is_file():
@@ -84,7 +93,7 @@ def inspect_checkpoint(
 
     raw_obj, weights_only_loaded = load_checkpoint_raw(path)
     state_dict, sd_format = _extract_state_dict(raw_obj)
-    dtypes, tensor_elements, all_finite = _validate_tensor_dict(state_dict)
+    dtypes, sd_elements, all_finite = _validate_tensor_dict(state_dict)
 
     raw_classes = raw_obj.get("class_names")
     if isinstance(raw_classes, (list, tuple)) and len(raw_classes) == 2:
@@ -103,6 +112,14 @@ def inspect_checkpoint(
 
     raw_img_size = raw_obj.get("image_size")
     input_size = int(raw_img_size) if raw_img_size is not None else None
+
+    if instantiated_model is not None:
+        total_params, trainable_params, buffer_elements = count_model_parameters(instantiated_model)
+    else:
+        # Fallback estimate excluding tracked integer counters when no model is passed
+        total_params = sd_elements
+        trainable_params = None
+        buffer_elements = None
 
     metadata = CheckpointMetadata(
         model_id=model_id,
@@ -124,7 +141,10 @@ def inspect_checkpoint(
         batch_size=int(raw_obj["batch_size"]) if raw_obj.get("batch_size") is not None else None,
         learning_rate=float(raw_obj["learning_rate"]) if raw_obj.get("learning_rate") is not None else None,
         weight_dtypes=dtypes,
-        parameter_count=tensor_elements,
+        parameter_count=total_params,
+        trainable_parameter_count=trainable_params,
+        registered_buffer_elements=buffer_elements,
+        state_dict_tensor_elements=sd_elements,
         tensor_count=len(state_dict),
         all_tensors_finite=all_finite,
     )

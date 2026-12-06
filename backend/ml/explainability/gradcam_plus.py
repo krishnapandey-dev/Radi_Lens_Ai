@@ -9,7 +9,7 @@ from pytorch_grad_cam import GradCAMPlusPlus
 from backend.config import EngineConfig
 from backend.ml.explainability import run_cam_explanation
 from backend.ml.registry import LoadedModelEntry
-from backend.schemas import ExplanationResult, XAITechnique
+from backend.schemas import ExplanationResult, PreprocessingSpec, SpatialTransform, XAITechnique
 
 
 def explain_gradcam_plus(
@@ -17,11 +17,13 @@ def explain_gradcam_plus(
     input_tensor: torch.Tensor,
     original_image: Image.Image,
     target_class_index: int = 1,
+    spatial_transform: SpatialTransform | None = None,
+    preprocessing_spec: PreprocessingSpec | None = None,
     save_artifacts: bool = True,
     artifact_prefix: str = "xai",
     config: EngineConfig | None = None,
 ) -> ExplanationResult:
-    """Generate a Grad-CAM++ attribution heatmap using verified target layers."""
+    """Generate a spatially aligned Grad-CAM++ attribution heatmap."""
     return run_cam_explanation(
         cam_cls=GradCAMPlusPlus,
         technique=XAITechnique.GRADCAM_PLUS,
@@ -29,6 +31,8 @@ def explain_gradcam_plus(
         input_tensor=input_tensor,
         original_image=original_image,
         target_class_index=target_class_index,
+        spatial_transform=spatial_transform,
+        preprocessing_spec=preprocessing_spec,
         save_artifacts=save_artifacts,
         artifact_prefix=artifact_prefix,
         config=config,
