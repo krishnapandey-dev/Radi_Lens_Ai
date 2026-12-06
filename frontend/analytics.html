@@ -1,0 +1,570 @@
+<!DOCTYPE html>
+
+<html lang="en">
+
+<head>
+    <meta charset="utf-8" />
+    <meta content="width=device-width, initial-scale=1.0" name="viewport" />
+    <title>PulmoScan AI - Analytics</title>
+    <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;display=swap"
+        rel="stylesheet" />
+    <link
+        href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap"
+        rel="stylesheet" />
+    <link
+        href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap"
+        rel="stylesheet" />
+    <script id="tailwind-config">
+        tailwind.config = {
+            darkMode: "class",
+            theme: {
+                extend: {
+                    "colors": {
+                        "surface-container-high": "#e6e8f0",
+                        "secondary-container": "#85f6e5",
+                        "surface-tint": "#005faf",
+                        "inverse-surface": "#2d3037",
+                        "on-error": "#ffffff",
+                        "outline": "#717783",
+                        "background": "#f9f9ff",
+                        "outline-variant": "#c1c6d4",
+                        "error": "#ba1a1a",
+                        "primary-fixed-dim": "#a5c8ff",
+                        "tertiary-fixed-dim": "#ffb688",
+                        "on-primary": "#ffffff",
+                        "surface-bright": "#f9f9ff",
+                        "tertiary-fixed": "#ffdbc7",
+                        "on-tertiary-container": "#fffeff",
+                        "on-secondary-fixed": "#00201c",
+                        "on-surface-variant": "#414752",
+                        "on-secondary-container": "#007166",
+                        "primary-container": "#1976d2",
+                        "primary": "#005dac",
+                        "on-error-container": "#93000a",
+                        "on-tertiary-fixed-variant": "#733600",
+                        "on-surface": "#181c21",
+                        "surface-container": "#ecedf6",
+                        "surface-container-highest": "#e0e2ea",
+                        "secondary-fixed": "#85f6e5",
+                        "on-background": "#181c21",
+                        "surface-variant": "#e0e2ea",
+                        "error-container": "#ffdad6",
+                        "surface-container-low": "#f2f3fc",
+                        "surface": "#f9f9ff",
+                        "primary-fixed": "#d4e3ff",
+                        "on-secondary": "#ffffff",
+                        "on-tertiary-fixed": "#311300",
+                        "on-tertiary": "#ffffff",
+                        "secondary-fixed-dim": "#67d9c9",
+                        "on-secondary-fixed-variant": "#005048",
+                        "inverse-on-surface": "#eff0f9",
+                        "surface-dim": "#d8dae2",
+                        "on-primary-fixed": "#001c3a",
+                        "tertiary": "#944700",
+                        "tertiary-container": "#ba5b00",
+                        "surface-container-lowest": "#ffffff",
+                        "on-primary-container": "#fffdff",
+                        "secondary": "#006a60",
+                        "inverse-primary": "#a5c8ff",
+                        "on-primary-fixed-variant": "#004786"
+                    },
+                    "borderRadius": {
+                        "DEFAULT": "0.25rem",
+                        "lg": "0.5rem",
+                        "xl": "0.75rem",
+                        "full": "9999px"
+                    },
+                    "spacing": {
+                        "base": "8px",
+                        "md": "16px",
+                        "xs": "4px",
+                        "container-margin": "32px",
+                        "gutter": "16px",
+                        "lg": "24px",
+                        "xl": "40px",
+                        "sm": "8px"
+                    },
+                    "fontFamily": {
+                        "display-lg": [
+                            "Inter"
+                        ],
+                        "body-main": [
+                            "Inter"
+                        ],
+                        "title-sm": [
+                            "Inter"
+                        ],
+                        "label-bold": [
+                            "Inter"
+                        ],
+                        "data-mono": [
+                            "Inter"
+                        ],
+                        "body-sm": [
+                            "Inter"
+                        ],
+                        "headline-md": [
+                            "Inter"
+                        ]
+                    },
+                    "fontSize": {
+                        "display-lg": [
+                            "32px",
+                            {
+                                "lineHeight": "40px",
+                                "letterSpacing": "-0.02em",
+                                "fontWeight": "700"
+                            }
+                        ],
+                        "body-main": [
+                            "16px",
+                            {
+                                "lineHeight": "24px",
+                                "fontWeight": "400"
+                            }
+                        ],
+                        "title-sm": [
+                            "18px",
+                            {
+                                "lineHeight": "24px",
+                                "fontWeight": "600"
+                            }
+                        ],
+                        "label-bold": [
+                            "12px",
+                            {
+                                "lineHeight": "16px",
+                                "letterSpacing": "0.05em",
+                                "fontWeight": "600"
+                            }
+                        ],
+                        "data-mono": [
+                            "14px",
+                            {
+                                "lineHeight": "20px",
+                                "letterSpacing": "0.01em",
+                                "fontWeight": "500"
+                            }
+                        ],
+                        "body-sm": [
+                            "14px",
+                            {
+                                "lineHeight": "20px",
+                                "fontWeight": "400"
+                            }
+                        ],
+                        "headline-md": [
+                            "24px",
+                            {
+                                "lineHeight": "32px",
+                                "letterSpacing": "-0.01em",
+                                "fontWeight": "600"
+                            }
+                        ]
+                    }
+                },
+            },
+        }
+    </script>
+</head>
+
+<body
+    class="bg-background text-on-background font-body-main antialiased selection:bg-primary selection:text-on-primary min-h-screen flex">
+    <!-- SideNavBar -->
+    <aside
+        class="bg-slate-50 dark:bg-slate-900 text-blue-700 dark:text-blue-500 font-sans text-sm font-medium h-screen w-64 fixed left-0 top-0 border-r border-slate-200 dark:border-slate-800 flat no shadows flex flex-col p-4 space-y-2 z-40 hidden md:flex">
+        <!-- Brand -->
+        <div class="mb-lg px-md pt-sm">
+            <span class="text-lg font-black text-blue-700">PulmoScan AI</span>
+        </div>
+        <!-- Header Profile -->
+        <div class="flex items-center space-x-md px-md mb-lg">
+            <img alt="Clinician Profile" class="w-10 h-10 rounded-full object-cover border border-outline-variant"
+                data-alt="Professional headshot of a male clinician wearing a white coat, brightly lit"
+                src="https://lh3.googleusercontent.com/aida-public/AB6AXuCJO7X2L2QKDsnZO1SKqQY4fZ5mukPsxYjPQl6ve7QmUIGDrag3Dn8cU84gju7Qvq0GCI8rjIT1lK5oRb9mreN47Au-d6Z4nzAz1ofzRua-QYacvPD__g6Ioy28uNJ6sxY7LmC4Pi9ZGjvpYz_hNt-1BtEL-oIiRmmO_MpTm2wYbxQiSNnM9NOMRD9xBbRukF2pE3R7ukNHtY3u3eGe1KMDeIbhCO-nu3JZnwPcRGTe1N26HHIRy76lyu_X4Uij077hyrZpCLqHKIpK" />
+            <div>
+                <div class="font-title-sm text-title-sm text-on-surface">Dr. Richardson</div>
+                <div class="font-body-sm text-body-sm text-on-surface-variant">Radiology Department</div>
+            </div>
+        </div>
+        <!-- CTA -->
+        <button
+            class="bg-primary-container text-on-primary-container font-label-bold text-label-bold h-10 rounded-DEFAULT w-full mb-lg flex items-center justify-center space-x-sm hover:bg-primary transition-colors">
+            <span class="material-symbols-outlined" style="font-variation-settings: 'FILL' 1;">add</span>
+            <span>New Scan</span>
+        </button>
+        <!-- Navigation Links -->
+        <nav class="flex-1 space-y-sm">
+            <a class="text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-all active:scale-95 duration-150 flex items-center space-x-md px-md py-sm rounded-DEFAULT"
+                href="index.html">
+                <span class="material-symbols-outlined">clinical_notes</span>
+                <span>Diagnostic Hub</span>
+            </a>
+            <a class="text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-all active:scale-95 duration-150 flex items-center space-x-md px-md py-sm rounded-DEFAULT"
+                href="patient-records.html">
+                <span class="material-symbols-outlined">groups</span>
+                <span>Patient Records</span>
+            </a>
+            <a class="bg-white dark:bg-slate-800 text-blue-700 dark:text-blue-400 shadow-sm border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 transition-all active:scale-95 duration-150 flex items-center space-x-md px-md py-sm rounded-DEFAULT"
+                href="analytics.html">
+                <span class="material-symbols-outlined">analytics</span>
+                <span>Analytics</span>
+            </a>
+        </nav>
+        <!-- Footer Links -->
+        <div class="mt-auto space-y-sm">
+            <a class="text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-all active:scale-95 duration-150 flex items-center space-x-md px-md py-sm rounded-DEFAULT"
+                href="#">
+                <span class="material-symbols-outlined">settings</span>
+                <span>Settings</span>
+            </a>
+            <a class="text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-all active:scale-95 duration-150 flex items-center space-x-md px-md py-sm rounded-DEFAULT"
+                href="#">
+                <span class="material-symbols-outlined">help</span>
+                <span>Support</span>
+            </a>
+        </div>
+    </aside>
+    <!-- Main Content Canvas -->
+    <main class="flex-1 md:ml-64 bg-background min-h-screen">
+        <!-- TopAppBar (Mobile Only for Navigation, Web for Top Actions) -->
+        <header
+            class="bg-white dark:bg-slate-950 text-blue-700 dark:text-blue-500 font-sans antialiased text-slate-900 dark:text-slate-100 w-full sticky top-0 z-30 border-b border-slate-200 dark:border-slate-800 flat no shadows flex justify-between items-center h-16 px-6 max-w-[1440px] mx-auto md:hidden">
+            <div class="text-xl font-bold tracking-tight text-blue-700 dark:text-blue-500">PulmoScan AI</div>
+            <div class="flex items-center space-x-md">
+                <button
+                    class="text-slate-500 dark:text-slate-400 hover:text-blue-600 dark:hover:text-blue-300 transition-colors cursor-pointer active:opacity-70">
+                    <span class="material-symbols-outlined">notifications</span>
+                </button>
+                <button
+                    class="text-slate-500 dark:text-slate-400 hover:text-blue-600 dark:hover:text-blue-300 transition-colors cursor-pointer active:opacity-70">
+                    <span class="material-symbols-outlined">account_circle</span>
+                </button>
+            </div>
+        </header>
+        <!-- Web Top Actions Area (Matches TopAppBar JSON structure without Brand/Mobile Nav) -->
+        <div
+            class="hidden md:flex justify-between items-center h-16 px-container-margin max-w-[1440px] mx-auto w-full sticky top-0 z-30 bg-surface-container-lowest/80 backdrop-blur-md">
+            <div class="font-headline-md text-headline-md text-on-surface">Analytics Dashboard</div>
+            <div class="flex items-center space-x-md">
+                <!-- Search Bar -->
+                <div class="relative">
+                    <span
+                        class="material-symbols-outlined absolute left-sm top-1/2 -translate-y-1/2 text-outline">search</span>
+                    <input
+                        class="pl-xl pr-md py-sm bg-surface-container-low border border-outline-variant rounded-DEFAULT focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary text-body-sm font-body-sm text-on-surface placeholder-outline w-64 h-10 transition-colors"
+                        placeholder="Search analytics..." type="text" />
+                </div>
+                <button
+                    class="text-on-surface-variant hover:text-primary transition-colors cursor-pointer active:opacity-70 w-10 h-10 flex items-center justify-center rounded-full hover:bg-surface-container">
+                    <span class="material-symbols-outlined">notifications</span>
+                </button>
+                <button
+                    class="text-on-surface-variant hover:text-primary transition-colors cursor-pointer active:opacity-70 w-10 h-10 flex items-center justify-center rounded-full hover:bg-surface-container">
+                    <span class="material-symbols-outlined">account_circle</span>
+                </button>
+            </div>
+        </div>
+        <div class="p-container-margin max-w-[1440px] mx-auto space-y-lg">
+            <!-- Controls Row -->
+            <div class="flex flex-col sm:flex-row justify-between items-start sm:items-center space-y-md sm:space-y-0">
+                <div
+                    class="flex items-center space-x-sm bg-surface-container-lowest border border-outline-variant rounded-DEFAULT p-xs">
+                    <button
+                        class="px-md py-xs bg-surface-container-high text-on-surface font-label-bold text-label-bold rounded-sm">7D</button>
+                    <button
+                        class="px-md py-xs text-on-surface-variant hover:bg-surface-container font-label-bold text-label-bold rounded-sm transition-colors">30D</button>
+                    <button
+                        class="px-md py-xs text-on-surface-variant hover:bg-surface-container font-label-bold text-label-bold rounded-sm transition-colors">90D</button>
+                    <div class="w-px h-4 bg-outline-variant mx-xs"></div>
+                    <button
+                        class="flex items-center space-x-xs px-md py-xs text-on-surface-variant hover:bg-surface-container font-label-bold text-label-bold rounded-sm transition-colors">
+                        <span class="material-symbols-outlined text-[18px]">calendar_today</span>
+                        <span>Custom</span>
+                    </button>
+                </div>
+                <div class="flex space-x-md">
+                    <button
+                        class="h-10 px-md flex items-center space-x-sm border border-outline-variant rounded-DEFAULT text-on-surface font-label-bold text-label-bold hover:bg-surface-container transition-colors">
+                        <span class="material-symbols-outlined text-[18px]">download</span>
+                        <span>Export CSV</span>
+                    </button>
+                    <button
+                        class="h-10 px-md flex items-center space-x-sm bg-primary-container text-on-primary-container rounded-DEFAULT font-label-bold text-label-bold hover:bg-primary transition-colors">
+                        <span class="material-symbols-outlined text-[18px]">picture_as_pdf</span>
+                        <span>Report</span>
+                    </button>
+                </div>
+            </div>
+            <!-- KPIs (Bento Style) -->
+            <div class="grid grid-cols-1 md:grid-cols-3 gap-md">
+                <!-- Accuracy Rate -->
+                <div
+                    class="bg-surface-container-lowest border border-outline-variant rounded-lg p-lg flex flex-col justify-between h-32 relative overflow-hidden">
+                    <div class="flex justify-between items-start">
+                        <span class="font-title-sm text-title-sm text-on-surface-variant">Model Accuracy</span>
+                        <span class="material-symbols-outlined text-secondary-container">target</span>
+                    </div>
+                    <div class="flex items-end justify-between">
+                        <div class="font-display-lg text-display-lg text-on-surface">98.4<span
+                                class="text-body-main font-body-main text-on-surface-variant">%</span></div>
+                        <div
+                            class="flex items-center space-x-xs text-secondary font-label-bold text-label-bold bg-secondary-fixed/20 px-sm py-xs rounded-sm">
+                            <span class="material-symbols-outlined text-[14px]">arrow_upward</span>
+                            <span>0.2%</span>
+                        </div>
+                    </div>
+                    <!-- Decorative subtle gradient -->
+                    <div
+                        class="absolute -right-8 -bottom-8 w-32 h-32 bg-secondary-fixed opacity-10 rounded-full blur-2xl">
+                    </div>
+                </div>
+                <!-- Total Scans -->
+                <div
+                    class="bg-surface-container-lowest border border-outline-variant rounded-lg p-lg flex flex-col justify-between h-32 relative overflow-hidden">
+                    <div class="flex justify-between items-start">
+                        <span class="font-title-sm text-title-sm text-on-surface-variant">Total Scans Analyzed</span>
+                        <span class="material-symbols-outlined text-primary-container">radiology</span>
+                    </div>
+                    <div class="flex items-end justify-between">
+                        <div class="font-display-lg text-display-lg text-on-surface">12,450</div>
+                        <div
+                            class="flex items-center space-x-xs text-secondary font-label-bold text-label-bold bg-secondary-fixed/20 px-sm py-xs rounded-sm">
+                            <span class="material-symbols-outlined text-[14px]">arrow_upward</span>
+                            <span>5.4%</span>
+                        </div>
+                    </div>
+                    <div
+                        class="absolute -right-8 -bottom-8 w-32 h-32 bg-primary-fixed opacity-10 rounded-full blur-2xl">
+                    </div>
+                </div>
+                <!-- Detection Rate -->
+                <div
+                    class="bg-surface-container-lowest border border-outline-variant rounded-lg p-lg flex flex-col justify-between h-32 relative overflow-hidden">
+                    <div class="flex justify-between items-start">
+                        <span class="font-title-sm text-title-sm text-on-surface-variant">Pneumonia Detection
+                            Rate</span>
+                        <span class="material-symbols-outlined text-tertiary-container">warning</span>
+                    </div>
+                    <div class="flex items-end justify-between">
+                        <div class="font-display-lg text-display-lg text-on-surface">14.2<span
+                                class="text-body-main font-body-main text-on-surface-variant">%</span></div>
+                        <div
+                            class="flex items-center space-x-xs text-on-surface-variant font-label-bold text-label-bold bg-surface-container-high px-sm py-xs rounded-sm">
+                            <span class="material-symbols-outlined text-[14px]">horizontal_rule</span>
+                            <span>0.0%</span>
+                        </div>
+                    </div>
+                    <div
+                        class="absolute -right-8 -bottom-8 w-32 h-32 bg-tertiary-fixed opacity-10 rounded-full blur-2xl">
+                    </div>
+                </div>
+            </div>
+            <!-- Main Charts Row -->
+            <div class="grid grid-cols-1 lg:grid-cols-3 gap-md h-[400px]">
+                <!-- Detection Trends (Line Chart Placeholder) -->
+                <div
+                    class="bg-surface-container-lowest border border-outline-variant rounded-lg p-lg lg:col-span-2 flex flex-col relative overflow-hidden">
+                    <div class="flex justify-between items-center mb-lg">
+                        <h3 class="font-title-sm text-title-sm text-on-surface">Detection Trends</h3>
+                        <button
+                            class="material-symbols-outlined text-outline hover:text-on-surface transition-colors">more_vert</button>
+                    </div>
+                    <!-- Chart Graphic (CSS based placeholder for a line chart) -->
+                    <div class="flex-1 relative w-full h-full">
+                        <!-- Y-Axis -->
+                        <div
+                            class="absolute left-0 top-0 bottom-6 w-8 flex flex-col justify-between text-body-sm font-data-mono text-outline-variant items-end pr-sm">
+                            <span>400</span>
+                            <span>300</span>
+                            <span>200</span>
+                            <span>100</span>
+                            <span>0</span>
+                        </div>
+                        <!-- Grid Lines -->
+                        <div class="absolute left-8 right-0 top-0 bottom-6 flex flex-col justify-between">
+                            <div class="w-full border-t border-outline-variant border-dashed opacity-50 h-0"></div>
+                            <div class="w-full border-t border-outline-variant border-dashed opacity-50 h-0"></div>
+                            <div class="w-full border-t border-outline-variant border-dashed opacity-50 h-0"></div>
+                            <div class="w-full border-t border-outline-variant border-dashed opacity-50 h-0"></div>
+                            <div class="w-full border-t border-outline-variant opacity-100 h-0"></div>
+                        </div>
+                        <!-- Data Lines (Simulated with SVG for precision in a fixed container) -->
+                        <div class="absolute left-8 right-0 top-0 bottom-6">
+                            <svg class="overflow-visible" height="100%" preserveaspectratio="none" viewbox="0 0 100 100"
+                                width="100%">
+                                <!-- Normal Scans Line -->
+                                <path d="M0,80 Q10,75 20,60 T40,50 T60,65 T80,40 T100,30" fill="none" stroke="#e0e2ea"
+                                    stroke-width="2" vector-effect="non-scaling-stroke"></path>
+                                <!-- Detection Line -->
+                                <path d="M0,95 Q15,90 30,85 T50,80 T70,75 T90,60 T100,55" fill="none" stroke="#1976d2"
+                                    stroke-width="3" vector-effect="non-scaling-stroke"></path>
+                                <!-- Highlight Area -->
+                                <path d="M0,95 Q15,90 30,85 T50,80 T70,75 T90,60 T100,55 L100,100 L0,100 Z"
+                                    fill="url(#blue-gradient)" opacity="0.2"></path>
+                                <defs>
+                                    <lineargradient id="blue-gradient" x1="0" x2="0" y1="0" y2="1">
+                                        <stop offset="0%" stop-color="#1976d2"></stop>
+                                        <stop offset="100%" stop-color="transparent"></stop>
+                                    </lineargradient>
+                                </defs>
+                            </svg>
+                        </div>
+                        <!-- X-Axis Labels -->
+                        <div
+                            class="absolute left-8 right-0 bottom-0 h-6 flex justify-between text-body-sm font-data-mono text-outline-variant items-end">
+                            <span>Mon</span>
+                            <span>Tue</span>
+                            <span>Wed</span>
+                            <span>Thu</span>
+                            <span>Fri</span>
+                            <span>Sat</span>
+                            <span>Sun</span>
+                        </div>
+                    </div>
+                    <!-- Legend -->
+                    <div class="flex justify-center space-x-md mt-sm">
+                        <div class="flex items-center space-x-xs">
+                            <div class="w-3 h-3 rounded-full bg-surface-variant"></div>
+                            <span class="font-body-sm text-body-sm text-on-surface-variant">Normal Scans</span>
+                        </div>
+                        <div class="flex items-center space-x-xs">
+                            <div class="w-3 h-3 rounded-full bg-primary-container"></div>
+                            <span class="font-body-sm text-body-sm text-on-surface-variant">Pneumonia Detected</span>
+                        </div>
+                    </div>
+                </div>
+                <!-- Prediction Distribution (Donut Chart) -->
+                <div class="bg-surface-container-lowest border border-outline-variant rounded-lg p-lg flex flex-col">
+                    <h3 class="font-title-sm text-title-sm text-on-surface mb-lg">Prediction Distribution</h3>
+                    <div class="flex-1 flex flex-col items-center justify-center">
+                        <!-- CSS Donut Chart -->
+                        <div class="relative w-48 h-48 rounded-full flex items-center justify-center"
+                            style="background: conic-gradient(#1976d2 0% 14.2%, #e0e2ea 14.2% 100%);">
+                            <!-- Inner Cutout -->
+                            <div
+                                class="absolute w-32 h-32 bg-surface-container-lowest rounded-full flex flex-col items-center justify-center">
+                                <span class="font-display-lg text-display-lg text-on-surface">14.2%</span>
+                                <span
+                                    class="font-body-sm text-body-sm text-on-surface-variant text-center leading-tight">Positivity<br />Rate</span>
+                            </div>
+                        </div>
+                        <!-- Legend Details -->
+                        <div class="mt-xl w-full space-y-sm">
+                            <div class="flex justify-between items-center border-b border-outline-variant pb-xs">
+                                <div class="flex items-center space-x-sm">
+                                    <div class="w-3 h-3 rounded-sm bg-surface-variant"></div>
+                                    <span class="font-body-sm text-body-sm text-on-surface-variant">Normal
+                                        (Negative)</span>
+                                </div>
+                                <span class="font-data-mono text-data-mono text-on-surface">10,682</span>
+                            </div>
+                            <div class="flex justify-between items-center">
+                                <div class="flex items-center space-x-sm">
+                                    <div class="w-3 h-3 rounded-sm bg-primary-container"></div>
+                                    <span class="font-body-sm text-body-sm text-on-surface-variant">Pneumonia
+                                        (Positive)</span>
+                                </div>
+                                <span class="font-data-mono text-data-mono text-on-surface">1,768</span>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            <!-- Heatmap Row -->
+            <div class="bg-surface-container-lowest border border-outline-variant rounded-lg p-lg">
+                <div class="flex justify-between items-center mb-lg">
+                    <div>
+                        <h3 class="font-title-sm text-title-sm text-on-surface">System Confidence Heatmap</h3>
+                        <p class="font-body-sm text-body-sm text-on-surface-variant">Aggregated focal points across
+                            positive detections (Top 100 recent scans).</p>
+                    </div>
+                    <button
+                        class="text-primary hover:text-primary-container font-label-bold text-label-bold flex items-center space-x-xs transition-colors">
+                        <span>View Detailed Heatmap</span>
+                        <span class="material-symbols-outlined text-[16px]">arrow_forward</span>
+                    </button>
+                </div>
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-xl">
+                    <!-- Image representation -->
+                    <div
+                        class="relative bg-surface-container rounded-DEFAULT overflow-hidden aspect-[4/3] flex items-center justify-center border border-outline-variant">
+                        <!-- Simulated X-Ray Base -->
+                        <div
+                            class="absolute inset-0 bg-gradient-to-br from-inverse-surface to-on-surface opacity-90 mix-blend-multiply">
+                        </div>
+                        <!-- Simulated Heatmap Overlays (CSS Radial Gradients) -->
+                        <div class="absolute w-32 h-32 rounded-full bg-error opacity-40 blur-xl top-1/3 left-1/4"></div>
+                        <div class="absolute w-24 h-24 rounded-full bg-error opacity-60 blur-lg top-[40%] right-1/3">
+                        </div>
+                        <div
+                            class="absolute w-40 h-40 rounded-full bg-tertiary opacity-30 blur-2xl bottom-1/4 left-1/3">
+                        </div>
+                        <!-- Scan Lines Overlay for clinical feel -->
+                        <div
+                            class="absolute inset-0 bg-[linear-gradient(rgba(255,255,255,0.03)_1px,transparent_1px)] bg-[size:100%_4px] pointer-events-none">
+                        </div>
+                        <span
+                            class="absolute bottom-md right-md font-data-mono text-data-mono text-on-primary opacity-50">Composite:
+                            N=100</span>
+                    </div>
+                    <!-- Heatmap Data breakdown -->
+                    <div class="flex flex-col justify-center space-y-md">
+                        <h4 class="font-title-sm text-title-sm text-on-surface border-b border-outline-variant pb-xs">
+                            Primary Detection Zones</h4>
+                        <!-- Zone Items -->
+                        <div class="flex items-center justify-between">
+                            <span class="font-body-sm text-body-sm text-on-surface-variant">Right Lower Lobe
+                                (RLL)</span>
+                            <div class="flex items-center space-x-sm w-1/2">
+                                <div class="flex-1 bg-surface-variant h-2 rounded-full overflow-hidden">
+                                    <div class="bg-error h-full" style="width: 65%;"></div>
+                                </div>
+                                <span class="font-data-mono text-data-mono text-on-surface w-8 text-right">65%</span>
+                            </div>
+                        </div>
+                        <div class="flex items-center justify-between">
+                            <span class="font-body-sm text-body-sm text-on-surface-variant">Left Lower Lobe (LLL)</span>
+                            <div class="flex items-center space-x-sm w-1/2">
+                                <div class="flex-1 bg-surface-variant h-2 rounded-full overflow-hidden">
+                                    <div class="bg-error h-full opacity-80" style="width: 42%;"></div>
+                                </div>
+                                <span class="font-data-mono text-data-mono text-on-surface w-8 text-right">42%</span>
+                            </div>
+                        </div>
+                        <div class="flex items-center justify-between">
+                            <span class="font-body-sm text-body-sm text-on-surface-variant">Right Middle Lobe
+                                (RML)</span>
+                            <div class="flex items-center space-x-sm w-1/2">
+                                <div class="flex-1 bg-surface-variant h-2 rounded-full overflow-hidden">
+                                    <div class="bg-tertiary h-full opacity-60" style="width: 28%;"></div>
+                                </div>
+                                <span class="font-data-mono text-data-mono text-on-surface w-8 text-right">28%</span>
+                            </div>
+                        </div>
+                        <div class="flex items-center justify-between">
+                            <span class="font-body-sm text-body-sm text-on-surface-variant">Apical Segments</span>
+                            <div class="flex items-center space-x-sm w-1/2">
+                                <div class="flex-1 bg-surface-variant h-2 rounded-full overflow-hidden">
+                                    <div class="bg-tertiary-fixed h-full" style="width: 12%;"></div>
+                                </div>
+                                <span class="font-data-mono text-data-mono text-on-surface w-8 text-right">12%</span>
+                            </div>
+                        </div>
+                        <div
+                            class="mt-md p-md bg-surface-container-low rounded-DEFAULT border border-outline-variant flex items-start space-x-md">
+                            <span class="material-symbols-outlined text-primary-container">info</span>
+                            <p class="font-body-sm text-body-sm text-on-surface-variant">
+                                The AI model exhibits high confidence in basilar consolidations, consistent with typical
+                                community-acquired pneumonia presentations in the current dataset.
+                            </p>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </main>
+</body>
+
+</html>
