@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from pathlib import Path
 from threading import RLock
-from typing import Any, Literal
+from typing import Any, Iterator, Literal
 
 import cv2
 import numpy as np
@@ -16,7 +17,6 @@ from pytorch_grad_cam.utils.image import show_cam_on_image
 from pytorch_grad_cam.utils.model_targets import ClassifierOutputTarget
 
 from backend.config import EngineConfig, PROJECT_ROOT, get_default_config
-from backend.ml.explainability.evaluation import evaluate_explanation_sanity
 from backend.ml.geometry import (
     compute_bounded_dimensions,
     compute_spatial_transform,
@@ -33,6 +33,23 @@ from backend.schemas import (
 
 
 _GLOBAL_XAI_LOCK = RLock()
+_ACTIVE_RAW_MAP_SINK: ContextVar[list[np.ndarray] | None] = ContextVar(
+    "_ACTIVE_RAW_MAP_SINK", default=None
+)
+
+
+@contextmanager
+def capture_raw_attribution_maps() -> Iterator[list[np.ndarray]]:
+    """Temporarily capture 224x224 raw attribution arrays in memory without artifact I/O."""
+    sink: list[np.ndarray] = []
+    token = _ACTIVE_RAW_MAP_SINK.set(sink)
+    try:
+        yield sink
+    finally:
+        _ACTIVE_RAW_MAP_SINK.reset(token)
+
+
+from backend.ml.explainability.evaluation import evaluate_explanation_sanity  # noqa: E402
 
 
 def _to_artifact_uri(path: Path, cfg: EngineConfig) -> str:
@@ -228,6 +245,9 @@ def finalize_explanation(
 
     if raw_map_sink is not None:
         raw_map_sink.append(arr_224.copy())
+    ctx_sink = _ACTIVE_RAW_MAP_SINK.get()
+    if ctx_sink is not None:
+        ctx_sink.append(arr_224.copy())
 
     transform = spatial_transform or compute_spatial_transform(
         normalized_width=original_image.width,

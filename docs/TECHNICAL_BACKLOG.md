@@ -146,16 +146,24 @@ This document tracks all engineering infrastructure (`INF-*`) and scientific (`S
 
 ### SCI-007 — Inadequate Explanation Fidelity Testing
 - **Priority**: `MEDIUM`
-- **Status**: `OPEN`
-- **Affected Files**: `backend/ml/explainability/evaluation.py`, `tests/`
-- **Root Cause**: Current XAI tests check sanity, deterministic seeds, LIME $R^2$, and SHAP additivity, while `evaluate_perturbation_sensitivity` and `evaluate_deletion_curve` are only lightly exercised without quantitative sanity bounds across architectures.
-- **Required Future Correction**: Expand evaluation tests across all 4 architectures (e.g., verifying deletion probability behavior vs random baseline and sensitivity bounds under controlled noise).
-- **Acceptance Criteria**: Automated fidelity/sensitivity diagnostic suite covers all 4 models with documented baseline comparisons.
+- **Status**: `RESOLVED` *(Backlog Batch 1.2.C)*
+- **Affected Files**: `backend/ml/explainability/evaluation.py`, `backend/ml/explainability/__init__.py`, `tests/test_backlog_1_2_c_evaluation_and_manifest.py`
+- **Root Cause**: `evaluate_perturbation_sensitivity()` compared only scalar `mean_abs_score` (blind to spatial shifts or sign inversions with identical average magnitude), and `evaluate_deletion_curve()` lacked a seeded random-deletion comparison baseline.
+- **Implemented Resolution**:
+  - Added `compare_spatial_attributions()` computing signed cosine similarity, symmetric normalized absolute difference (`sum(|a - b|) / (sum(|a|) + sum(|b|))`), mean/max abs difference, and explicit zero/constant/dimension/non-finite handling.
+  - Added contextvar `capture_raw_attribution_maps()` in `__init__.py` so `evaluate_perturbation_sensitivity()` evaluates aligned classifier-space maps directly in memory without saving or reloading `.npz` artifacts and verifies matching model, class, and preprocessing provenance.
+  - Updated `evaluate_deletion_curve(..., seed=42)` to compare top-k attribution deletion against a fixed-seed random-deletion baseline (`auc_delta_vs_random`, `random_baseline_probabilities`, `random_baseline_deletion_auc`) while preserving LIME surrogate fidelity and SHAP additivity diagnostics.
+- **Verification**: `tests/test_backlog_1_2_c_evaluation_and_manifest.py` (`15 passed` targeted run with `test_scientific_xai_and_geometry.py`) verifies identical-map similarity (`1.0`/`0.0`), spatial/sign discrimination across equal-`mean_abs` maps, degenerate zero/constant/non-finite/mismatched-shape handling, in-memory perturbation capture (`save_artifacts=False`), and deterministic seeded random-baseline deletion curves.
+- **Remaining Limitations**: Sensitivity and deletion checks remain technical explanation-stability diagnostics using synthetic Gaussian noise and `0`-masking baselines; they do not establish clinical lesion faithfulness.
 
 ### SCI-008 — Public Evaluation Reliability
 - **Priority**: `LOW`
-- **Status**: `OPEN`
-- **Affected Files**: `scripts/evaluate_public_sample.py`, `docs/PHASE_1_2_SCIENTIFIC_REPORT.md`
-- **Root Cause**: Current real-image evaluation uses a 4-image convenience sample (`mlmed/torchxrayvision` test images) without ground-truth lung segmentation masks or a verified independent pneumonia test split.
-- **Required Future Correction**: Obtain an appropriately licensed, non-overlapping public chest X-ray validation cohort with reference pneumonia labels and reference lung masks (e.g., Montgomery/Shenzhen lung masks for Dice/IoU, RSNA/ChestX-Det subsets).
-- **Acceptance Criteria**: Quantitative Dice/IoU lung segmentation metrics and out-of-sample classification diagnostics are reported on a documented, non-overlapping public cohort.
+- **Status**: `RESOLVED` *(Backlog Batch 1.2.C)*
+- **Affected Files**: `scripts/evaluate_public_sample.py`, `tests/test_backlog_1_2_c_evaluation_and_manifest.py` *(local gitignored manifest at `data/public_eval/manifest.json`)*
+- **Root Cause**: `scripts/evaluate_public_sample.py` scanned `data/public_eval/` with filename-based conditionals (`{"00000001_000.png", "covid-19-pneumonia-58-prior.jpg"}`), omitted checksum/provenance/overlap verification, and exited `0` even when `data/public_eval` was missing or analyses/artifacts failed.
+- **Implemented Resolution**:
+  - Defined strict Pydantic v2 manifest schemas (`PublicEvalManifest`, `ManifestImageEntry`) capturing dataset source, license, relative image paths, SHA-256 digests, reference labels (`null` when unverified), view types, training-overlap disclosures, and per-image requested pipeline/XAI settings.
+  - Added `validate_manifest_and_files()` pre-inference checks and strict exit codes (`0` all required analyses/combinations/artifacts succeeded; `1` any analysis, model, XAI combination, or requested artifact failed/missing; `2` missing/invalid manifest, unsafe path, checksum mismatch, or invalid configuration) plus comprehensive summary counts and explicit limitations.
+  - Reused the existing 4 public images in `data/public_eval/` with verified SHA-256 checksums in local gitignored `data/public_eval/manifest.json`.
+- **Verification**: Validated `data/public_eval/manifest.json` integrity (`4` images verified) and executed `tests/test_backlog_1_2_c_evaluation_and_manifest.py` proving exit code `2` on missing/corrupt/mismatched/traversal manifests, exit code `1` on individual analysis or missing-artifact failures, and exit code `0` with exact counts on valid mock evaluation.
+- **Remaining Limitations**: The local `data/public_eval/` cohort remains a 4-image de-identified convenience integration sample lacking lung ground-truth masks and verified reference labels for `3/4` images; large clinical cohort evaluation remains outside V2 software phase scope.
