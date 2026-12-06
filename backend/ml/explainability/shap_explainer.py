@@ -29,6 +29,7 @@ def explain_shap(
     artifact_prefix: str = "xai",
     preprocessing_spec: PreprocessingSpec | None = None,
     config: EngineConfig | None = None,
+    raw_map_sink: list[np.ndarray] | None = None,
 ) -> ExplanationResult:
     """Generate signed bounded SHAP PartitionExplainer attributions with additivity diagnostics."""
     cfg = config or get_default_config()
@@ -149,6 +150,7 @@ def explain_shap(
             save_artifacts=save_artifacts,
             artifact_prefix=artifact_prefix,
             config=cfg,
+            raw_map_sink=raw_map_sink,
         )
     except Exception as exc:
         elapsed_ms = (time.perf_counter() - t0) * 1000.0

@@ -112,6 +112,71 @@ def compute_spatial_transform(
     )
 
 
+def compute_bounded_dimensions(
+    width: int,
+    height: int,
+    max_edge: int,
+) -> tuple[int, int, bool]:
+    """Return aspect-preserving (target_w, target_h, downsampled) capped by max_edge without upscaling."""
+    if width <= 0 or height <= 0:
+        raise ValueError(f"Dimensions must be positive, got ({width}, {height}).")
+    if max_edge <= 0:
+        raise ValueError(f"max_edge must be positive, got {max_edge}.")
+    longest = max(width, height)
+    if longest <= max_edge:
+        return width, height, False
+    if width >= height:
+        return max_edge, max(1, int(round(height * (max_edge / float(width))))) , True
+    return max(1, int(round(width * (max_edge / float(height))))), max_edge, True
+
+
+def inverse_map_to_target_resolution(
+    classifier_map: np.ndarray,
+    transform: SpatialTransform,
+    target_width: int,
+    target_height: int,
+    interpolation: str = "continuous",
+) -> tuple[np.ndarray, np.ndarray]:
+    """Project a classifier-space (H_c, W_c) map directly into a (target_height, target_width) frame.
+
+    Used to map directly into a bounded visualization frame without allocating full-resolution arrays,
+    and reused identically for full-resolution projection when target == normalized dimensions.
+    """
+    arr = np.asarray(classifier_map, dtype=np.float32)
+    expected_shape = (transform.classifier_height, transform.classifier_width)
+    if arr.shape != expected_shape:
+        raise ValueError(
+            f"Expected classifier-space map of shape {expected_shape}, got {arr.shape}."
+        )
+    if not np.isfinite(arr).all():
+        raise ValueError("Classifier-space attribution map contains non-finite values.")
+    if target_width <= 0 or target_height <= 0:
+        raise ValueError(f"Target dimensions must be positive, got ({target_width}, {target_height}).")
+
+    viz_scale_x = target_width / float(transform.normalized_width)
+    viz_scale_y = target_height / float(transform.normalized_height)
+    x0_f, y0_f, x1_f, y1_f = transform.observed_region_in_normalized
+
+    x0 = max(0, int(math.floor(x0_f * viz_scale_x + 0.5)))
+    y0 = max(0, int(math.floor(y0_f * viz_scale_y + 0.5)))
+    x1 = min(target_width, int(math.floor(x1_f * viz_scale_x + 0.5)))
+    y1 = min(target_height, int(math.floor(y1_f * viz_scale_y + 0.5)))
+
+    obs_w = max(1, x1 - x0)
+    obs_h = max(1, y1 - y0)
+
+    cv_interp = cv2.INTER_NEAREST if interpolation == "binary" else cv2.INTER_LINEAR
+    mapped_patch = cv2.resize(arr, (obs_w, obs_h), interpolation=cv_interp).astype(np.float32)
+
+    aligned = np.full((target_height, target_width), np.nan, dtype=np.float32)
+    aligned[y0:y1, x0:x1] = mapped_patch
+
+    observed_mask = np.zeros((target_height, target_width), dtype=bool)
+    observed_mask[y0:y1, x0:x1] = True
+
+    return aligned, observed_mask
+
+
 def inverse_map_to_original(
     classifier_map: np.ndarray,
     transform: SpatialTransform,
@@ -124,34 +189,10 @@ def inverse_map_to_original(
         - aligned_map: float32 (normalized_height, normalized_width) with np.nan outside observed region.
         - observed_mask: bool (normalized_height, normalized_width), True only inside classifier field.
     """
-    arr = np.asarray(classifier_map, dtype=np.float32)
-    expected_shape = (transform.classifier_height, transform.classifier_width)
-    if arr.shape != expected_shape:
-        raise ValueError(
-            f"Expected classifier-space map of shape {expected_shape}, got {arr.shape}."
-        )
-    if not np.isfinite(arr).all():
-        raise ValueError("Classifier-space attribution map contains non-finite values.")
-
-    norm_h = transform.normalized_height
-    norm_w = transform.normalized_width
-    x0_f, y0_f, x1_f, y1_f = transform.observed_region_in_normalized
-
-    x0 = max(0, int(math.floor(x0_f + 0.5)))
-    y0 = max(0, int(math.floor(y0_f + 0.5)))
-    x1 = min(norm_w, int(math.floor(x1_f + 0.5)))
-    y1 = min(norm_h, int(math.floor(y1_f + 0.5)))
-
-    obs_w = max(1, x1 - x0)
-    obs_h = max(1, y1 - y0)
-
-    cv_interp = cv2.INTER_NEAREST if interpolation == "binary" else cv2.INTER_LINEAR
-    mapped_patch = cv2.resize(arr, (obs_w, obs_h), interpolation=cv_interp).astype(np.float32)
-
-    aligned = np.full((norm_h, norm_w), np.nan, dtype=np.float32)
-    aligned[y0:y1, x0:x1] = mapped_patch
-
-    observed_mask = np.zeros((norm_h, norm_w), dtype=bool)
-    observed_mask[y0:y1, x0:x1] = True
-
-    return aligned, observed_mask
+    return inverse_map_to_target_resolution(
+        classifier_map=classifier_map,
+        transform=transform,
+        target_width=transform.normalized_width,
+        target_height=transform.normalized_height,
+        interpolation=interpolation,
+    )
