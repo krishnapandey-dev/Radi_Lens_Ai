@@ -8,6 +8,7 @@ import numpy as np
 from PIL import Image
 
 from backend.config import EngineConfig, get_default_config
+from backend.ml.content_verifier import TorchXRayVisionViewVerifier
 from backend.schemas import SuitabilityOutcome, SuitabilityResult
 
 
@@ -15,8 +16,9 @@ MAX_SUITABILITY_EDGE = 1024
 
 DEFAULT_SUITABILITY_LIMITATIONS = [
     "Technical quality checks (intensity range, contrast, clipping, RGB channel spread) cannot prove an image is a real frontal chest radiograph.",
-    "No verified chest-vs-non-chest radiographic discriminator is enabled in Phase 1.1; grayscale images passing quality checks return UNCERTAIN unless a verified verifier is plugged in.",
-    "Inputs exceeding 1024 px on their longest edge are downsampled before quality analysis; downsampled quality checks are approximate and do not establish radiograph identity.",
+    "The integrated TorchXRayVision xinario ResNet-50 view classifier only separates Frontal vs. Lateral chest views; it cannot alone prove chest-radiograph identity over non-chest X-rays or arbitrary grayscale photographs.",
+    "Softmax outputs from the pretrained view classifier are uncalibrated scores, not calibrated probabilities; automatic suitability acceptance remains disabled by default (verifier_allow_auto_accept=False).",
+    "Inputs exceeding 1024 px on their longest edge are downsampled before quality and view verification; downsampled checks are approximate and do not establish radiograph identity.",
     "Synthetic or research-override outputs must never be presented as clinically validated diagnoses.",
 ]
 
@@ -54,7 +56,12 @@ class ChestXRaySuitabilityAssessor:
         content_verifier: RadiographContentVerifier | None = None,
     ) -> None:
         self.config = config or get_default_config()
-        self.content_verifier = content_verifier or ConservativeUnverifiedChecker()
+        if content_verifier is not None:
+            self.content_verifier = content_verifier
+        elif self.config.enable_pretrained_content_verifier:
+            self.content_verifier = TorchXRayVisionViewVerifier(config=self.config)
+        else:
+            self.content_verifier = ConservativeUnverifiedChecker()
 
     @staticmethod
     def _prepare_assessment_image(
@@ -78,15 +85,7 @@ class ChestXRaySuitabilityAssessor:
         return resized, (orig_w, orig_h), (new_w, new_h), True
 
     @classmethod
-    def _compute_metrics(
-        cls,
-        image: Image.Image,
-        max_edge: int = MAX_SUITABILITY_EDGE,
-    ) -> tuple[dict[str, float], tuple[int, int], tuple[int, int], bool]:
-        work_img, orig_dims, assess_dims, downsampled = cls._prepare_assessment_image(
-            image,
-            max_edge=max_edge,
-        )
+    def _compute_metrics_from_image(cls, work_img: Image.Image) -> dict[str, float]:
         # Convert the bounded-resolution image to uint8 arrays; never allocate full-res float32 arrays.
         rgb_u8 = np.asarray(work_img if work_img.mode == "RGB" else work_img.convert("RGB"), dtype=np.uint8)
         max_c = np.max(rgb_u8, axis=2)
@@ -104,7 +103,7 @@ class ChestXRaySuitabilityAssessor:
         clipped_fraction = float(np.mean((gray_u8 <= 2) | (gray_u8 >= 253), dtype=np.float64))
         del gray_u8
 
-        metrics = {
+        return {
             "gray_mean": round(gray_mean, 4),
             "gray_std": round(gray_std, 4),
             "gray_p01": round(float(p1), 4),
@@ -116,6 +115,18 @@ class ChestXRaySuitabilityAssessor:
             "high_chroma_pixel_fraction": round(high_chroma_fraction, 4),
             "clipped_extreme_fraction": round(clipped_fraction, 4),
         }
+
+    @classmethod
+    def _compute_metrics(
+        cls,
+        image: Image.Image,
+        max_edge: int = MAX_SUITABILITY_EDGE,
+    ) -> tuple[dict[str, float], tuple[int, int], tuple[int, int], bool]:
+        work_img, orig_dims, assess_dims, downsampled = cls._prepare_assessment_image(
+            image,
+            max_edge=max_edge,
+        )
+        metrics = cls._compute_metrics_from_image(work_img)
         return metrics, orig_dims, assess_dims, downsampled
 
     def assess(
@@ -125,7 +136,8 @@ class ChestXRaySuitabilityAssessor:
     ) -> SuitabilityResult:
         """Evaluate technical quality and radiographic suitability without allowing request bypass."""
         cfg = config or self.config
-        metrics, orig_dims, assess_dims, downsampled = self._compute_metrics(image)
+        work_img, orig_dims, assess_dims, downsampled = self._prepare_assessment_image(image)
+        metrics = self._compute_metrics_from_image(work_img)
         rejection_reasons: list[str] = []
 
         if metrics["gray_std"] < 3.0 or metrics["dynamic_range_p99_p01"] < 10.0:
@@ -150,6 +162,9 @@ class ChestXRaySuitabilityAssessor:
                 outcome=SuitabilityOutcome.REJECTED,
                 permitted_to_proceed=False,
                 assessment_method=self.content_verifier.method_name,
+                verifier_model_version=getattr(self.content_verifier, "model_version", None),
+                verifier_weight_source=getattr(self.content_verifier, "weight_source", None),
+                verifier_license=getattr(self.content_verifier, "license_name", None),
                 original_dimensions=orig_dims,
                 assessment_dimensions=assess_dims,
                 downsampled_for_assessment=downsampled,
@@ -159,19 +174,41 @@ class ChestXRaySuitabilityAssessor:
                 limitations=DEFAULT_SUITABILITY_LIMITATIONS,
             )
 
-        outcome, verifier_reasons, ver_status = self.content_verifier.verify(image)
+        verifier_model_version = getattr(self.content_verifier, "model_version", None)
+        verifier_weight_source = getattr(self.content_verifier, "weight_source", None)
+        verifier_license = getattr(self.content_verifier, "license_name", None)
+        verifier_scores = None
+
+        use_detailed = (
+            isinstance(self.content_verifier, TorchXRayVisionViewVerifier)
+            and "verify" not in self.content_verifier.__dict__
+        )
+        if use_detailed:
+            assert isinstance(self.content_verifier, TorchXRayVisionViewVerifier)
+            det = self.content_verifier.verify_detailed(work_img, config=cfg)
+            outcome = det.outcome
+            verifier_reasons = list(det.reasons)
+            ver_status = det.verification_status
+            verifier_model_version = det.model_version
+            verifier_weight_source = det.weight_source
+            verifier_license = det.license_name
+            verifier_scores = det.scores
+        else:
+            outcome, verifier_reasons, ver_status = self.content_verifier.verify(work_img)
+            verifier_reasons = list(verifier_reasons)
+
         if outcome == SuitabilityOutcome.ACCEPTED:
             permitted = True
         elif outcome == SuitabilityOutcome.UNCERTAIN:
             permitted = bool(cfg.allow_uncertain_inputs)
             if not permitted:
-                verifier_reasons = list(verifier_reasons) + [
+                verifier_reasons.append(
                     "Server policy blocks UNCERTAIN inputs from ordinary diagnostic execution (allow_uncertain_inputs=False)."
-                ]
+                )
             else:
-                verifier_reasons = list(verifier_reasons) + [
+                verifier_reasons.append(
                     "Permitted only via server-side research configuration (allow_uncertain_inputs=True); output is unvalidated."
-                ]
+                )
         else:
             permitted = False
 
@@ -179,6 +216,10 @@ class ChestXRaySuitabilityAssessor:
             outcome=outcome,
             permitted_to_proceed=permitted,
             assessment_method=self.content_verifier.method_name,
+            verifier_model_version=verifier_model_version,
+            verifier_weight_source=verifier_weight_source,
+            verifier_license=verifier_license,
+            verifier_scores=verifier_scores,
             original_dimensions=orig_dims,
             assessment_dimensions=assess_dims,
             downsampled_for_assessment=downsampled,
