@@ -1,4 +1,4 @@
-"""Pydantic v2 schemas for RadiLens V2 inference inputs, outputs, and metadata."""
+"""Pydantic v2 schemas with strict request validation for RadiLens V2."""
 
 from __future__ import annotations
 
@@ -6,7 +6,16 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+
+class ModelId(str, Enum):
+    """Supported pneumonia classifier identifiers."""
+
+    RESNET18 = "resnet18"
+    DENSENET121 = "densenet121"
+    VGG16 = "vgg16"
+    DAVIT_TINY = "davit_tiny"
 
 
 class AnalysisMode(str, Enum):
@@ -26,8 +35,18 @@ class XAITechnique(str, Enum):
     SHAP = "shap"
 
 
+class SuitabilityOutcome(str, Enum):
+    """Input radiographic suitability and technical quality outcome."""
+
+    ACCEPTED = "ACCEPTED"
+    REJECTED = "REJECTED"
+    UNCERTAIN = "UNCERTAIN"
+
+
 class PreprocessingSpec(BaseModel):
     """Explicitly documented preprocessing configuration for a classifier."""
+
+    model_config = ConfigDict(extra="forbid")
 
     input_size: tuple[int, int] = (224, 224)
     color_mode: Literal["RGB"] = "RGB"
@@ -69,7 +88,7 @@ class CheckpointMetadata(BaseModel):
 
 
 class ValidationResult(BaseModel):
-    """Image decoding and validation summary."""
+    """Secure image decoding and validation summary."""
 
     valid: bool
     detected_format: str | None = None
@@ -79,6 +98,18 @@ class ValidationResult(BaseModel):
     file_size_bytes: int | None = None
     exif_transposed: bool = False
     error: str | None = None
+
+
+class SuitabilityResult(BaseModel):
+    """Input technical quality and chest X-ray suitability assessment."""
+
+    outcome: SuitabilityOutcome
+    permitted_to_proceed: bool
+    assessment_method: str
+    reasons: list[str] = Field(default_factory=list)
+    technical_metrics: dict[str, float] = Field(default_factory=dict)
+    radiographic_verification_status: str = "UNVERIFIED_TECHNICAL_HEURISTICS_ONLY"
+    limitations: list[str] = Field(default_factory=list)
 
 
 class ModelPrediction(BaseModel):
@@ -101,26 +132,36 @@ class ModelPrediction(BaseModel):
     model_version: str | None = None
     device: str | None = None
     used_lung_focused_input: bool = False
+    actual_input_used: str = "original_image"
     preprocessing_config: PreprocessingSpec | None = None
     error: str | None = None
 
 
 class MaskQualityIndicators(BaseModel):
-    """Quality checks on predicted lung segmentation masks."""
+    """Provisional technical quality indicators on predicted lung segmentation masks."""
 
     dimensions_valid: bool
     values_finite: bool
+    binary_valid: bool
+    non_empty: bool
+    left_lung_present: bool
+    right_lung_present: bool
     left_lung_coverage: float
     right_lung_coverage: float
     combined_lung_coverage: float
+    lung_overlap_ratio: float
     plausible_coverage: bool
+    plausible_geometry: bool
+    threshold_provenance: str = (
+        "Provisional technical indicators (combined 5%-85%, overlap <=20%), not clinically validated criteria."
+    )
     warnings: list[str] = Field(default_factory=list)
 
 
 class SegmentationResult(BaseModel):
-    """Lung segmentation output metadata and quality indicators."""
+    """Lung segmentation output metadata and quality gating status."""
 
-    status: Literal["success", "failed", "skipped"]
+    status: Literal["success", "degraded", "failed", "skipped"]
     architecture: str = "torchxrayvision.baseline_models.chestx_det.PSPNet"
     model_input_size: tuple[int, int] = (512, 512)
     original_size: tuple[int, int] | None = None
@@ -193,11 +234,13 @@ class ModelComparison(BaseModel):
 
 
 class AnalysisRequest(BaseModel):
-    """Input specification for the unified inference pipeline."""
+    """Strictly validated input specification for the unified inference pipeline."""
+
+    model_config = ConfigDict(extra="forbid")
 
     mode: AnalysisMode = AnalysisMode.QUICK
-    model_ids: list[str] | None = None
-    primary_model_id: str = "resnet18"
+    model_ids: list[ModelId] | None = None
+    primary_model_id: ModelId = ModelId.RESNET18
     explanations: list[XAITechnique] = Field(default_factory=list)
     run_segmentation: bool = True
     use_lung_focused_input: bool = False
@@ -205,7 +248,82 @@ class AnalysisRequest(BaseModel):
     save_artifacts: bool = True
     is_synthetic_test_input: bool = False
     lime_num_samples: int | None = None
+    lime_batch_size: int | None = None
     shap_max_evals: int | None = None
+    shap_batch_size: int | None = None
+
+    @field_validator("target_class_index", "lime_num_samples", "lime_batch_size", "shap_max_evals", "shap_batch_size", mode="before")
+    @classmethod
+    def _reject_bool_for_int(cls, v: Any) -> Any:
+        if isinstance(v, bool):
+            raise ValueError("Boolean value is not valid for integer parameter.")
+        return v
+
+    @field_validator("target_class_index")
+    @classmethod
+    def _validate_target_class_index(cls, v: int | None) -> int | None:
+        if v is not None and v not in (0, 1):
+            raise ValueError(
+                f"target_class_index must be 0 (NORMAL) or 1 (PNEUMONIA), got {v}."
+            )
+        return v
+
+    @field_validator("lime_num_samples", "lime_batch_size", "shap_max_evals", "shap_batch_size")
+    @classmethod
+    def _validate_positive_ints(cls, v: int | None) -> int | None:
+        if v is not None and v <= 0:
+            raise ValueError(f"Numeric workload parameter must be positive, got {v}.")
+        return v
+
+    @field_validator("model_ids")
+    @classmethod
+    def _validate_model_ids(cls, v: list[ModelId] | None) -> list[ModelId] | None:
+        if v is None:
+            return None
+        if len(v) == 0:
+            raise ValueError("model_ids cannot be an empty list; omit it or select at least one model.")
+        if len(set(v)) != len(v):
+            raise ValueError("Duplicate model identifiers in model_ids are not permitted.")
+        return v
+
+    @field_validator("explanations")
+    @classmethod
+    def _validate_explanations(cls, v: list[XAITechnique]) -> list[XAITechnique]:
+        if len(set(v)) != len(v):
+            raise ValueError("Duplicate XAI techniques in explanations are not permitted.")
+        return v
+
+    @model_validator(mode="after")
+    def _validate_mode_and_consistency(self) -> "AnalysisRequest":
+        if self.use_lung_focused_input and not self.run_segmentation:
+            raise ValueError(
+                "Contradictory request: use_lung_focused_input=True requires run_segmentation=True."
+            )
+
+        if self.mode == AnalysisMode.QUICK:
+            if self.model_ids is not None and len(self.model_ids) != 1:
+                raise ValueError(
+                    "Quick mode executes a single classifier; provide at most one model in model_ids or use comparative mode."
+                )
+            disallowed = [t.value for t in self.explanations if t != XAITechnique.GRADCAM]
+            if disallowed:
+                raise ValueError(
+                    f"Quick mode supports only optional gradcam explanations; incompatible techniques requested: {disallowed}."
+                )
+
+        if self.mode == AnalysisMode.DETAILED:
+            if self.model_ids is not None and len(self.model_ids) != 1:
+                raise ValueError(
+                    "Detailed mode analyzes a single classifier; provide one model or use comparative mode."
+                )
+
+        if self.mode == AnalysisMode.COMPARATIVE:
+            if self.model_ids is not None and len(self.model_ids) < 2:
+                raise ValueError(
+                    "Comparative mode requires at least two classifiers when model_ids is specified."
+                )
+
+        return self
 
 
 class AnalysisResponse(BaseModel):
@@ -217,11 +335,16 @@ class AnalysisResponse(BaseModel):
     timestamp_utc: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     device_used: str
     is_synthetic_test_input: bool = False
+    unvalidated_research_output: bool = False
     validation: ValidationResult
+    suitability: SuitabilityResult | None = None
     segmentation: SegmentationResult | None = None
+    segmentation_fallback_applied: bool = False
     predictions: dict[str, ModelPrediction] = Field(default_factory=dict)
     comparison: ModelComparison | None = None
     explanations: list[ExplanationResult] = Field(default_factory=list)
     severity: SeverityResult | None = None
+    operations_summary: dict[str, list[str]] = Field(default_factory=dict)
     total_latency_ms: float
     errors: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
