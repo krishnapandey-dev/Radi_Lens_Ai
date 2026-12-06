@@ -11,9 +11,12 @@ from backend.config import EngineConfig, get_default_config
 from backend.schemas import SuitabilityOutcome, SuitabilityResult
 
 
+MAX_SUITABILITY_EDGE = 1024
+
 DEFAULT_SUITABILITY_LIMITATIONS = [
     "Technical quality checks (intensity range, contrast, clipping, RGB channel spread) cannot prove an image is a real frontal chest radiograph.",
     "No verified chest-vs-non-chest radiographic discriminator is enabled in Phase 1.1; grayscale images passing quality checks return UNCERTAIN unless a verified verifier is plugged in.",
+    "Inputs exceeding 1024 px on their longest edge are downsampled before quality analysis; downsampled quality checks are approximate and do not establish radiograph identity.",
     "Synthetic or research-override outputs must never be presented as clinically validated diagnoses.",
 ]
 
@@ -54,25 +57,66 @@ class ChestXRaySuitabilityAssessor:
         self.content_verifier = content_verifier or ConservativeUnverifiedChecker()
 
     @staticmethod
-    def _compute_metrics(image: Image.Image) -> dict[str, float]:
-        rgb = np.asarray(image.convert("RGB"), dtype=np.float32)
-        gray = np.asarray(image.convert("L"), dtype=np.float32)
+    def _prepare_assessment_image(
+        image: Image.Image,
+        max_edge: int = MAX_SUITABILITY_EDGE,
+    ) -> tuple[Image.Image, tuple[int, int], tuple[int, int], bool]:
+        """Return a bounded-resolution assessment copy without modifying or upscaling the original."""
+        orig_w, orig_h = image.size
+        longest = max(orig_w, orig_h)
+        if longest <= max_edge:
+            return image, (orig_w, orig_h), (orig_w, orig_h), False
 
-        channel_spread = np.max(rgb, axis=2) - np.min(rgb, axis=2)
-        p1, p5, p95, p99 = np.percentile(gray, [1.0, 5.0, 95.0, 99.0])
+        if orig_w >= orig_h:
+            new_w = max_edge
+            new_h = max(1, int(round(orig_h * (max_edge / float(orig_w)))))
+        else:
+            new_h = max_edge
+            new_w = max(1, int(round(orig_w * (max_edge / float(orig_h)))))
 
-        return {
-            "gray_mean": round(float(np.mean(gray)), 4),
-            "gray_std": round(float(np.std(gray)), 4),
+        resized = image.resize((new_w, new_h), Image.Resampling.BILINEAR)
+        return resized, (orig_w, orig_h), (new_w, new_h), True
+
+    @classmethod
+    def _compute_metrics(
+        cls,
+        image: Image.Image,
+        max_edge: int = MAX_SUITABILITY_EDGE,
+    ) -> tuple[dict[str, float], tuple[int, int], tuple[int, int], bool]:
+        work_img, orig_dims, assess_dims, downsampled = cls._prepare_assessment_image(
+            image,
+            max_edge=max_edge,
+        )
+        # Convert the bounded-resolution image to uint8 arrays; never allocate full-res float32 arrays.
+        rgb_u8 = np.asarray(work_img if work_img.mode == "RGB" else work_img.convert("RGB"), dtype=np.uint8)
+        max_c = np.max(rgb_u8, axis=2)
+        min_c = np.min(rgb_u8, axis=2)
+        # max_c >= min_c pointwise, so uint8 subtraction stays strictly in [0, 255] with no underflow.
+        channel_spread = max_c - min_c
+        mean_rgb_spread = float(np.mean(channel_spread, dtype=np.float64))
+        high_chroma_fraction = float(np.mean(channel_spread > 30, dtype=np.float64))
+        del rgb_u8, max_c, min_c, channel_spread
+
+        gray_u8 = np.asarray(work_img if work_img.mode == "L" else work_img.convert("L"), dtype=np.uint8)
+        p1, p5, p95, p99 = np.percentile(gray_u8, [1.0, 5.0, 95.0, 99.0])
+        gray_mean = float(np.mean(gray_u8, dtype=np.float64))
+        gray_std = float(np.std(gray_u8, dtype=np.float64))
+        clipped_fraction = float(np.mean((gray_u8 <= 2) | (gray_u8 >= 253), dtype=np.float64))
+        del gray_u8
+
+        metrics = {
+            "gray_mean": round(gray_mean, 4),
+            "gray_std": round(gray_std, 4),
             "gray_p01": round(float(p1), 4),
             "gray_p05": round(float(p5), 4),
             "gray_p95": round(float(p95), 4),
             "gray_p99": round(float(p99), 4),
-            "dynamic_range_p99_p01": round(float(p99 - p1), 4),
-            "mean_rgb_channel_spread": round(float(np.mean(channel_spread)), 4),
-            "high_chroma_pixel_fraction": round(float(np.mean(channel_spread > 30.0)), 4),
-            "clipped_extreme_fraction": round(float(np.mean((gray <= 2.0) | (gray >= 253.0))), 4),
+            "dynamic_range_p99_p01": round(float(p99) - float(p1), 4),
+            "mean_rgb_channel_spread": round(mean_rgb_spread, 4),
+            "high_chroma_pixel_fraction": round(high_chroma_fraction, 4),
+            "clipped_extreme_fraction": round(clipped_fraction, 4),
         }
+        return metrics, orig_dims, assess_dims, downsampled
 
     def assess(
         self,
@@ -81,7 +125,7 @@ class ChestXRaySuitabilityAssessor:
     ) -> SuitabilityResult:
         """Evaluate technical quality and radiographic suitability without allowing request bypass."""
         cfg = config or self.config
-        metrics = self._compute_metrics(image)
+        metrics, orig_dims, assess_dims, downsampled = self._compute_metrics(image)
         rejection_reasons: list[str] = []
 
         if metrics["gray_std"] < 3.0 or metrics["dynamic_range_p99_p01"] < 10.0:
@@ -106,6 +150,9 @@ class ChestXRaySuitabilityAssessor:
                 outcome=SuitabilityOutcome.REJECTED,
                 permitted_to_proceed=False,
                 assessment_method=self.content_verifier.method_name,
+                original_dimensions=orig_dims,
+                assessment_dimensions=assess_dims,
+                downsampled_for_assessment=downsampled,
                 reasons=rejection_reasons,
                 technical_metrics=metrics,
                 radiographic_verification_status="REJECTED_BY_TECHNICAL_QUALITY_CHECK",
@@ -132,6 +179,9 @@ class ChestXRaySuitabilityAssessor:
             outcome=outcome,
             permitted_to_proceed=permitted,
             assessment_method=self.content_verifier.method_name,
+            original_dimensions=orig_dims,
+            assessment_dimensions=assess_dims,
+            downsampled_for_assessment=downsampled,
             reasons=verifier_reasons,
             technical_metrics=metrics,
             radiographic_verification_status=ver_status,

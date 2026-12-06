@@ -41,23 +41,26 @@ This document tracks all engineering infrastructure (`INF-*`) and scientific (`S
 
 ### INF-004 — Incomplete Exception Isolation
 - **Priority**: `HIGH`
-- **Status**: `OPEN`
-- **Affected Files**: `backend/ml/pipeline.py`, `backend/ml/suitability.py`, `backend/ml/severity.py`
-- **Root Cause**: Unexpected exceptions raised inside `suitability_assessor.assess(...)` or `severity_assessor.evaluate(...)` are not wrapped by dedicated stage `try/except` boundaries in `RadiLensPipeline.analyze(...)`.
-- **Required Future Correction**:
-  - Wrap `suitability_assessor.assess(...)` and `severity_assessor.evaluate(...)` in dedicated exception boundaries returning structured failed/unavailable states while preserving independent results.
-  - Add fault-injection regression tests.
-- **Acceptance Criteria**: Fault injection in suitability returns structured `AnalysisResponse(status="failed")`; fault injection in severity returns `status="partial_success"` with `severity.status="failed"`.
+- **Status**: `RESOLVED` *(Backlog Batch 1.1.B)*
+- **Affected Files**: `backend/ml/pipeline.py`, `tests/test_backlog_1_1_b_isolation_and_memory.py`
+- **Root Cause**: Unexpected exceptions raised inside `suitability_assessor.assess(...)`, `compute_attribution_coverage_proxy(...)`, or `severity_assessor.evaluate(...)` were not wrapped by dedicated stage `try/except` boundaries in `RadiLensPipeline.analyze(...)`.
+- **Implemented Resolution**:
+  - Wrapped `suitability_assessor.assess(...)` in a dedicated `try/except` block returning a structured failed `AnalysisResponse` (`SuitabilityResult` with `REJECTED` / `permitted_to_proceed=False` / `SUITABILITY_ASSESSMENT_ERROR`), sanitized error logging via `sanitize_error_message(...)`, accurate `operations_summary` (`failed` / `skipped`), and immediate short-circuit blocking segmentation, classification, XAI, and severity.
+  - Wrapped `compute_attribution_coverage_proxy(...)` and `severity_assessor.evaluate(...)` in separate stage `try/except` boundaries so proxy failures log sanitized errors/warnings and proceed cleanly without discarding independent severity, prediction, or XAI results, and severity exceptions return `SeverityResult(status="failed")` while preserving successful predictions/XAI as `partial_success`.
+- **Verification**: Fault-injection tests in `tests/test_backlog_1_1_b_isolation_and_memory.py` (`17 passed` targeted run with existing suitability, severity, and reliability suites) confirm structured failure on suitability errors (with `acquire_model` / `segment` uncalled) and `partial_success` with preserved predictions/XAI on severity and proxy errors.
+- **Remaining Limitations**: Stage boundaries isolate standard `Exception` subclasses inside `RadiLensPipeline.analyze(...)`; OS/interpreter-level crashes remain outside application catching, and request-level pre-decode rejection paths still follow existing outer validation handling.
 
 ### INF-005 — Large-Image Memory Overhead
 - **Priority**: `HIGH`
-- **Status**: `OPEN`
-- **Affected Files**: `backend/ml/suitability.py`, `backend/ml/validation.py`, `backend/config.py`
-- **Root Cause**: `ChestXRaySuitabilityAssessor._compute_metrics` materializes full-resolution float32 RGB/grayscale arrays, allocating excessive transient memory for permitted images near `40 MP`.
-- **Required Future Correction**:
-  - Compute technical quality metrics on a bounded-resolution representation without full-resolution float32 copies.
-  - Benchmark peak RSS on `4096×4096` / `8192×8192` images and reassess cloud memory limits.
-- **Acceptance Criteria**: Suitability assessment runs within bounded transient memory on large permitted images.
+- **Status**: `RESOLVED` *(Backlog Batch 1.1.B)*
+- **Affected Files**: `backend/ml/suitability.py`, `backend/schemas.py`, `tests/test_backlog_1_1_b_isolation_and_memory.py`
+- **Root Cause**: `ChestXRaySuitabilityAssessor._compute_metrics` materialized full-resolution float32 RGB and grayscale arrays, allocating excessive transient memory for permitted images near `40 MP`.
+- **Implemented Resolution**:
+  - Added `_prepare_assessment_image(..., max_edge=1024)` to create a temporary bilinear-downsampled assessment copy only when `max(width, height) > 1024`, preserving aspect ratio, never upscaling smaller images, and leaving the original `Image.Image` untouched.
+  - Updated `_compute_metrics(...)` to convert only the bounded-resolution image to `uint8` arrays (`max_c - min_c` with `max_c >= min_c` avoiding unsigned wraparound, using `float64` scalar reductions/percentiles) instead of full-resolution `float32` RGB/grayscale arrays.
+  - Added `original_dimensions`, `assessment_dimensions`, and `downsampled_for_assessment` to `SuitabilityResult` and updated `DEFAULT_SUITABILITY_LIMITATIONS` to document that downsampled quality checks are approximate and do not verify radiograph identity.
+- **Verification**: Targeted tests in `tests/test_backlog_1_1_b_isolation_and_memory.py` verify `4096×2048` inputs are resized to `1024×512` before `np.asarray` calls (only `uint8` `<=1024` arrays allocated), `320×240` inputs skip `Image.resize`, blank/color rejections and `UNCERTAIN` gating/research overrides hold identically, and end-to-end pipeline analysis retains original validated image dimensions (`2048×1536`).
+- **Remaining Limitations**: Bilinear downsampling smooths single-pixel extrema slightly, so suitability metrics above `1024 px` are approximate heuristics and do not establish radiograph identity (`INF-001` remains `OPEN`). Full-resolution image decoding and downstream overlay memory on `40 MP` images remain governed by existing decode ceilings (`validation.py`) and `SCI-006`; full-image `4096×4096`/`8192×8192` RSS benchmarking was outside Phase 1.1.B's lightweight test scope.
 
 ---
 
