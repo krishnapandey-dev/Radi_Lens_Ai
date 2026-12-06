@@ -12,6 +12,8 @@
 
 After each successfully completed RadiLens development phase, execute the relevant tests, generate the implementation report, inspect staged changes for secrets and excluded assets, commit the verified implementation, automatically push to `origin/main`, and verify remote synchronization.
 
+- **Testing & Scope Discipline**: Prefer minimal reliable fixes, targeted regression tests, and benchmarks only when necessary. Reserve full-system testing for integration milestones.
+
 ## Local Environment
 
 ```bash

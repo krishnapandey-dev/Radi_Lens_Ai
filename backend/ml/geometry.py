@@ -6,8 +6,46 @@ import math
 
 import cv2
 import numpy as np
+import torchvision.transforms.functional as TF
 
 from backend.schemas import PreprocessingSpec, SpatialTransform
+
+_RESIZE_SHORT_EDGE = 256
+
+
+def resolve_forward_geometry(
+    normalized_width: int,
+    normalized_height: int,
+    spec: PreprocessingSpec,
+) -> tuple[int, int, tuple[int, int, int, int]]:
+    """Compute exact forward resized dimensions and crop box matching Torchvision identically."""
+    if normalized_width <= 0 or normalized_height <= 0:
+        raise ValueError(
+            f"Normalized dimensions must be positive, got ({normalized_width}, {normalized_height})."
+        )
+    target_h, target_w = spec.input_size
+    if target_h <= 0 or target_w <= 0:
+        raise ValueError(f"Classifier input_size must be positive, got {spec.input_size}.")
+
+    if spec.resize_strategy == "direct_bilinear":
+        return target_w, target_h, (0, 0, target_w, target_h)
+
+    if spec.resize_strategy == "resize_256_center_crop_224":
+        if target_h > _RESIZE_SHORT_EDGE or target_w > _RESIZE_SHORT_EDGE:
+            raise ValueError(
+                f"Unsupported geometry: input_size={spec.input_size} exceeds short edge "
+                f"{_RESIZE_SHORT_EDGE} for resize_256_center_crop_224."
+            )
+        # Match torchvision.transforms.Resize(256) + CenterCrop((target_h, target_w)) identically
+        resized_h, resized_w = TF._compute_resized_output_size(
+            (normalized_height, normalized_width),
+            [_RESIZE_SHORT_EDGE],
+        )
+        crop_top = int(round((resized_h - target_h) / 2.0))
+        crop_left = int(round((resized_w - target_w) / 2.0))
+        return resized_w, resized_h, (crop_left, crop_top, crop_left + target_w, crop_top + target_h)
+
+    raise ValueError(f"Unsupported resize_strategy: {spec.resize_strategy}")
 
 
 def compute_spatial_transform(
@@ -20,45 +58,34 @@ def compute_spatial_transform(
 ) -> SpatialTransform:
     """Compute forward geometric parameters from orientation-normalized image to classifier input."""
     target_h, target_w = spec.input_size
+    if encoded_width is not None and encoded_width <= 0:
+        raise ValueError(f"encoded_width must be positive, got {encoded_width}.")
+    if encoded_height is not None and encoded_height <= 0:
+        raise ValueError(f"encoded_height must be positive, got {encoded_height}.")
+
     enc_w = encoded_width if encoded_width is not None else normalized_width
     enc_h = encoded_height if encoded_height is not None else normalized_height
 
+    resized_w, resized_h, crop_box = resolve_forward_geometry(
+        normalized_width=normalized_width,
+        normalized_height=normalized_height,
+        spec=spec,
+    )
+    crop_left, crop_top, crop_right, crop_bottom = crop_box
+    scale_x = resized_w / float(normalized_width)
+    scale_y = resized_h / float(normalized_height)
+
     if spec.resize_strategy == "direct_bilinear":
-        resized_w, resized_h = target_w, target_h
-        scale_x = resized_w / float(normalized_width)
-        scale_y = resized_h / float(normalized_height)
-        crop_box = (0, 0, target_w, target_h)
         obs_x0, obs_y0 = 0.0, 0.0
         obs_x1, obs_y1 = float(normalized_width), float(normalized_height)
         obs_frac = 1.0
-    elif spec.resize_strategy == "resize_256_center_crop_224":
-        # Match torchvision.transforms.Resize(256) + CenterCrop((target_h, target_w))
-        short_edge = 256
-        if normalized_width <= normalized_height:
-            resized_w = short_edge
-            resized_h = int(round(short_edge * (normalized_height / float(normalized_width))))
-        else:
-            resized_h = short_edge
-            resized_w = int(round(short_edge * (normalized_width / float(normalized_height))))
-
-        scale_x = resized_w / float(normalized_width)
-        scale_y = resized_h / float(normalized_height)
-
-        crop_top = int(round((resized_h - target_h) / 2.0))
-        crop_left = int(round((resized_w - target_w) / 2.0))
-        crop_right = crop_left + target_w
-        crop_bottom = crop_top + target_h
-        crop_box = (crop_left, crop_top, crop_right, crop_bottom)
-
-        # Map crop box back into normalized original coordinates
+    else:
         obs_x0 = max(0.0, crop_left / scale_x)
         obs_y0 = max(0.0, crop_top / scale_y)
         obs_x1 = min(float(normalized_width), crop_right / scale_x)
         obs_y1 = min(float(normalized_height), crop_bottom / scale_y)
         obs_area = max(0.0, obs_x1 - obs_x0) * max(0.0, obs_y1 - obs_y0)
         obs_frac = obs_area / float(normalized_width * normalized_height)
-    else:
-        raise ValueError(f"Unsupported resize_strategy: {spec.resize_strategy}")
 
     return SpatialTransform(
         encoded_width=enc_w,

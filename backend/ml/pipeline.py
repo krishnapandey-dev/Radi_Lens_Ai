@@ -184,7 +184,16 @@ class RadiLensPipeline:
                 if req.preprocessing_override:
                     override = req.preprocessing_override.get(ModelId(model_id))
                     if override is not None:
-                        spec = override
+                        if not self.config.allow_preprocessing_override:
+                            raise ResourceBudgetError(
+                                "preprocessing_override is disabled by server configuration."
+                            )
+                        spec = override.model_copy(
+                            update={
+                                "provenance": "research_override",
+                                "notes": f"Server-authorized research override applied. {override.notes}",
+                            }
+                        )
 
                 tensor, rgb_224, spatial_transform = prepare_classifier_inputs(
                     classifier_pil,
@@ -328,7 +337,16 @@ class RadiLensPipeline:
                 raise TypeError(f"Invalid request type: {type(request).__name__}")
 
             requested_models = resolve_requested_models(req, self.registry.supported_models)
-            budget = validate_request_budget(req, self.config, self.registry.supported_models)
+            expected_sizes = {
+                mid: self.registry.get_registration(mid).preprocessing.input_size
+                for mid in requested_models
+            }
+            budget = validate_request_budget(
+                req,
+                self.config,
+                self.registry.supported_models,
+                expected_input_sizes=expected_sizes,
+            )
         except (ValidationError, ResourceBudgetError, TypeError, ValueError) as exc:
             err_msg = sanitize_error_message(exc, "request_validation")
             return AnalysisResponse(
