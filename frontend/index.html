@@ -1,21 +1,286 @@
-<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="description" content="RadiLens AI — Automated pneumonia detection from chest X-ray images using deep learning. Multi-model ensemble with GradCAM explainability." />
-    <meta name="theme-color" content="#005dac" />
-    <title>RadiLens AI — Pneumonia Detection from Chest X-Ray</title>
-    <!-- Google Fonts: Inter -->
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-    <!-- Material Symbols Outlined -->
-    <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&display=swap" rel="stylesheet" />
-  </head>
-  <body>
-    <div id="root"></div>
-    <script type="module" src="/src/main.jsx"></script>
-  </body>
+<!DOCTYPE html>
+
+<html class="light" lang="en">
+
+<head>
+    <meta charset="utf-8" />
+    <meta content="width=device-width, initial-scale=1.0" name="viewport" />
+    <title>Pneumonia Detection System</title>
+    <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;display=swap"
+        rel="stylesheet" />
+    <link
+        href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap"
+        rel="stylesheet" />
+    <link
+        href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap"
+        rel="stylesheet" />
+    <script id="tailwind-config">
+        tailwind.config = {
+            darkMode: "class",
+            theme: {
+                extend: {
+                    "colors": {
+                        "inverse-on-surface": "#eff0f9",
+                        "on-error": "#ffffff",
+                        "surface-bright": "#f9f9ff",
+                        "on-tertiary": "#ffffff",
+                        "surface-dim": "#d8dae2",
+                        "background": "#f9f9ff",
+                        "surface-tint": "#005faf",
+                        "on-tertiary-fixed-variant": "#733600",
+                        "tertiary-container": "#ba5b00",
+                        "on-error-container": "#93000a",
+                        "error": "#ba1a1a",
+                        "on-secondary-fixed": "#00201c",
+                        "primary-container": "#1976d2",
+                        "on-surface-variant": "#414752",
+                        "on-secondary": "#ffffff",
+                        "surface-container-high": "#e6e8f0",
+                        "secondary-fixed": "#85f6e5",
+                        "surface-container-lowest": "#ffffff",
+                        "on-background": "#181c21",
+                        "on-primary-fixed-variant": "#004786",
+                        "inverse-surface": "#2d3037",
+                        "surface-container": "#ecedf6",
+                        "on-tertiary-container": "#fffeff",
+                        "on-secondary-container": "#007166",
+                        "on-primary-fixed": "#001c3a",
+                        "on-secondary-fixed-variant": "#005048",
+                        "error-container": "#ffdad6",
+                        "secondary-container": "#85f6e5",
+                        "inverse-primary": "#a5c8ff",
+                        "outline": "#717783",
+                        "on-surface": "#181c21",
+                        "primary-fixed": "#d4e3ff",
+                        "on-primary": "#ffffff",
+                        "surface": "#f9f9ff",
+                        "tertiary-fixed": "#ffdbc7",
+                        "tertiary": "#944700",
+                        "on-primary-container": "#fffdff",
+                        "secondary-fixed-dim": "#67d9c9",
+                        "outline-variant": "#c1c6d4",
+                        "tertiary-fixed-dim": "#ffb688",
+                        "primary": "#005dac",
+                        "surface-container-highest": "#e0e2ea",
+                        "secondary": "#006a60",
+                        "on-tertiary-fixed": "#311300",
+                        "surface-variant": "#e0e2ea",
+                        "surface-container-low": "#f2f3fc",
+                        "primary-fixed-dim": "#a5c8ff"
+                    },
+                    "borderRadius": {
+                        "DEFAULT": "0.25rem",
+                        "lg": "0.5rem",
+                        "xl": "0.75rem",
+                        "full": "9999px"
+                    },
+                    "spacing": {
+                        "lg": "24px",
+                        "xl": "40px",
+                        "sm": "8px",
+                        "md": "16px",
+                        "base": "8px",
+                        "container-margin": "32px",
+                        "xs": "4px",
+                        "gutter": "16px"
+                    },
+                    "fontFamily": {
+                        "display-lg": ["Inter"],
+                        "headline-md": ["Inter"],
+                        "body-sm": ["Inter"],
+                        "body-main": ["Inter"],
+                        "title-sm": ["Inter"],
+                        "label-bold": ["Inter"],
+                        "data-mono": ["Inter"]
+                    },
+                    "fontSize": {
+                        "display-lg": ["32px", { "lineHeight": "40px", "letterSpacing": "-0.02em", "fontWeight": "700" }],
+                        "headline-md": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+                        "body-sm": ["14px", { "lineHeight": "20px", "fontWeight": "400" }],
+                        "body-main": ["16px", { "lineHeight": "24px", "fontWeight": "400" }],
+                        "title-sm": ["18px", { "lineHeight": "24px", "fontWeight": "600" }],
+                        "label-bold": ["12px", { "lineHeight": "16px", "letterSpacing": "0.05em", "fontWeight": "600" }],
+                        "data-mono": ["14px", { "lineHeight": "20px", "letterSpacing": "0.01em", "fontWeight": "500" }]
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .material-symbols-outlined {
+            font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 24;
+        }
+    </style>
+</head>
+
+<body class="bg-background min-h-screen flex flex-col font-body-main text-on-surface">
+    <!-- TopAppBar -->
+    <header
+        class="bg-white dark:bg-slate-950 docked full-width top-0 z-50 border-b border-slate-200 dark:border-slate-800 shadow-sm dark:shadow-none">
+        <div
+            class="flex items-center justify-between px-8 h-16 w-full max-w-[1440px] mx-auto font-['Inter'] antialiased tracking-tight">
+            <div class="text-xl font-bold tracking-tighter text-blue-700 dark:text-blue-400 flex items-center gap-2">
+                <span class="material-symbols-outlined"
+                    style="font-variation-settings: 'FILL' 1;">medical_services</span>
+                PneumoAI
+            </div>
+            <nav class="hidden md:flex items-center gap-6">
+                <a class="text-blue-700 dark:text-blue-400 font-semibold border-b-2 border-blue-600 pb-1 cursor-pointer active:opacity-80"
+                    href="index.html">Diagnostic Hub</a>
+                <a class="text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 cursor-pointer active:opacity-80"
+                    href="patient-records.html">Patient Records</a>
+                <a class="text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 cursor-pointer active:opacity-80"
+                    href="analytics.html">Analytics</a>
+            </nav>
+            <div class="flex items-center gap-4">
+                <button
+                    class="text-slate-500 hover:bg-slate-50 dark:hover:bg-slate-900 transition-colors duration-200 p-2 rounded-full cursor-pointer active:opacity-80">
+                    <span class="material-symbols-outlined">notifications</span>
+                </button>
+                <button
+                    class="text-slate-500 hover:bg-slate-50 dark:hover:bg-slate-900 transition-colors duration-200 p-2 rounded-full cursor-pointer active:opacity-80">
+                    <span class="material-symbols-outlined">settings</span>
+                </button>
+                <img alt="Clinician Profile" class="w-8 h-8 rounded-full border border-slate-200 ml-2"
+                    data-alt="professional clinician headshot in medical setting"
+                    src="https://lh3.googleusercontent.com/aida-public/AB6AXuC4ZuTn290jOyqCN6qhePNBtfH5s9m-pigDKTO04N_gw_UjSoD4WaILZ6mIDef-5GhONjwAFovhZ76QBjvPgAIUVD1WnsgPW_hp5iFRY2E8qJ4a2QhBznVTBGFxdxfWa3YQv90-keU0JcKSaWeCRo5fBVAWw2b669SuYVcfgwH1f35DsdIO_RYjnkfxzdaW1G4bKEDRvGcpBE0cFiHfoxTTnfu22wrr1R4H-RK4ln894fFS5erd_4QiptZUUCDdVzxPzEJb-dHEKS1g" />
+            </div>
+        </div>
+    </header>
+    <!-- Main Content Canvas -->
+    <main class="flex-grow w-full max-w-[1440px] mx-auto px-8 py-container-margin">
+        <div class="mb-lg">
+            <h1 class="font-display-lg text-display-lg text-on-surface mb-2">Pneumonia Detection System</h1>
+            <p class="font-body-main text-body-main text-on-surface-variant">AI-powered chest X-ray analysis for
+                clinical decision support.</p>
+        </div>
+        <div class="grid grid-cols-1 lg:grid-cols-12 gap-lg">
+            <!-- Left Column: Upload & Actions -->
+            <div class="lg:col-span-5 flex flex-col gap-lg">
+                <!-- Upload Zone -->
+                <div
+                    class="bg-surface-container-lowest border border-outline-variant rounded-xl p-xl flex flex-col items-center justify-center text-center border-dashed hover:bg-surface-container-low transition-colors duration-200 cursor-pointer h-64">
+                    <span class="material-symbols-outlined text-4xl text-primary mb-4"
+                        style="font-variation-settings: 'FILL' 0;">upload_file</span>
+                    <h3 class="font-title-sm text-title-sm text-on-surface mb-xs">Upload Chest X-Ray</h3>
+                    <p class="font-body-sm text-body-sm text-on-surface-variant mb-md">Drag and drop DICOM or JPEG files
+                        here, or click to browse.</p>
+                    <button
+                        class="bg-primary-container text-on-primary font-label-bold text-label-bold px-md py-sm rounded-lg hover:opacity-90 transition-opacity">Select
+                        File</button>
+                </div>
+                <!-- Analysis Controls -->
+                <div
+                    class="bg-surface-container-lowest border border-outline-variant rounded-xl p-md shadow-[0_2px_4px_rgba(0,0,0,0.04)]">
+                    <h4 class="font-title-sm text-title-sm text-on-surface mb-md">Analysis Options</h4>
+                    <div class="flex items-center justify-between mb-sm">
+                        <span class="font-body-sm text-body-sm text-on-surface">Generate Heatmap</span>
+                        <div class="w-10 h-5 bg-primary-container rounded-full relative cursor-pointer">
+                            <div class="w-4 h-4 bg-white rounded-full absolute right-0.5 top-0.5"></div>
+                        </div>
+                    </div>
+                    <div class="flex items-center justify-between mb-md">
+                        <span class="font-body-sm text-body-sm text-on-surface">Include Detailed Report</span>
+                        <div class="w-10 h-5 bg-surface-variant rounded-full relative cursor-pointer">
+                            <div class="w-4 h-4 bg-white rounded-full absolute left-0.5 top-0.5 shadow-sm"></div>
+                        </div>
+                    </div>
+                    <button
+                        class="w-full bg-primary-container text-on-primary font-title-sm text-title-sm py-md rounded-lg hover:opacity-90 transition-opacity flex items-center justify-center gap-2">
+                        <span class="material-symbols-outlined">analytics</span>
+                        Run Analysis
+                    </button>
+                </div>
+            </div>
+            <!-- Right Column: Results & Visualization -->
+            <div class="lg:col-span-7 flex flex-col gap-lg">
+                <!-- Result Summary Card -->
+                <div
+                    class="bg-surface-container-lowest border border-outline-variant rounded-xl p-lg shadow-[0_2px_4px_rgba(0,0,0,0.04)] flex flex-col md:flex-row items-center justify-between gap-md">
+                    <div>
+                        <p class="font-label-bold text-label-bold text-on-surface-variant uppercase mb-1">AI Prediction
+                        </p>
+                        <!-- PNEUMONIA State (Example) -->
+                        <div class="flex items-center gap-2">
+                            <span class="material-symbols-outlined text-error"
+                                style="font-variation-settings: 'FILL' 1;">warning</span>
+                            <h2 class="font-display-lg text-display-lg text-error">PNEUMONIA</h2>
+                        </div>
+                    </div>
+                    <div class="w-full md:w-48 text-right">
+                        <div class="flex justify-between mb-1">
+                            <span class="font-label-bold text-label-bold text-on-surface-variant">Confidence</span>
+                            <span class="font-data-mono text-data-mono text-primary">98%</span>
+                        </div>
+                        <div class="w-full bg-surface-variant h-2 rounded-full overflow-hidden">
+                            <div class="bg-primary h-full rounded-full" style="width: 98%;"></div>
+                        </div>
+                    </div>
+                </div>
+                <!-- Visualizers -->
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-md h-full">
+                    <!-- Original Image -->
+                    <div
+                        class="bg-surface-container-lowest border border-outline-variant rounded-xl overflow-hidden flex flex-col shadow-[0_2px_4px_rgba(0,0,0,0.04)]">
+                        <div
+                            class="p-sm border-b border-outline-variant bg-surface-container-low flex justify-between items-center">
+                            <span class="font-label-bold text-label-bold text-on-surface">Original X-Ray</span>
+                            <button class="text-on-surface-variant hover:text-primary"><span
+                                    class="material-symbols-outlined text-[18px]">zoom_in</span></button>
+                        </div>
+                        <div class="flex-grow bg-black relative">
+                            <img alt="Chest X-Ray Original" class="w-full h-full object-contain opacity-80"
+                                data-alt="black and white medical chest x-ray scan showing lungs and ribs"
+                                src="https://lh3.googleusercontent.com/aida-public/AB6AXuD6jBwF6FEUcWptHvs5cc2r-i4kuXRS_FM_Piunx-Ye6MP0IP-rq3Yf4WhviIzPnsbFsvQOMcuy4OmYBiaZsFw9eUbjUOeYoSeQ6KCSBtQTybx0enoFYvP9KFJACb3BR-kFnwDp7pdHH-QFvYK2P5Pig0XZtsbt8bGUAwkfMNQ-Re0w8kE2YcXb2CI6i6VoDcwVNk-HxOfIU9-60qXv-ESqZ2QEUvI-BX67mR-LSYDLux-WiYTmyuS_ULMOsn7scn07sII3DwZnLd7I" />
+                        </div>
+                    </div>
+                    <!-- AI Heatmap -->
+                    <div
+                        class="bg-surface-container-lowest border border-outline-variant rounded-xl overflow-hidden flex flex-col shadow-[0_2px_4px_rgba(0,0,0,0.04)]">
+                        <div
+                            class="p-sm border-b border-outline-variant bg-surface-container-low flex justify-between items-center">
+                            <span class="font-label-bold text-label-bold text-on-surface">AI Heatmap Highlight</span>
+                            <div class="flex items-center gap-1">
+                                <span class="w-3 h-3 rounded-full bg-blue-500 opacity-50"></span>
+                                <span class="w-3 h-3 rounded-full bg-yellow-500 opacity-70"></span>
+                                <span class="w-3 h-3 rounded-full bg-red-500 opacity-90"></span>
+                            </div>
+                        </div>
+                        <div class="flex-grow bg-black relative">
+                            <img alt="Chest X-Ray Heatmap"
+                                class="w-full h-full object-contain opacity-70 mix-blend-screen"
+                                data-alt="medical chest x-ray scan with false color thermal heatmap overlay indicating areas of concern"
+                                src="https://lh3.googleusercontent.com/aida-public/AB6AXuBTgYfBk92_5mbXUfBUBugs0lPM1tuxZDmC5f5sCBO5ekYrhaihNpnTEwNeNrTH3n6h73G6LitOGUNaq-OOgPm3_DSTLQSpYRnHeuFWiUA2jpB4o2cT-AKMqb3YyYEIVmklfH5BxH_4RJH3YDPe5xhF8gIGXKcBzWFlUFIFSosuFWI5O8FO3sdm9Rzjz4nmGCLukxnSJc5HGC-vFIarKHQsKs3eUv25JZ693zOVxVZSoNHbo1Ac1anJkzdnBJgH-I496nwlEmOtXkCC" />
+                            <!-- Simulated Heatmap Overlay -->
+                            <div
+                                class="absolute inset-0 bg-[radial-gradient(ellipse_at_center,_var(--tw-gradient-stops))] from-red-500/40 via-transparent to-transparent mix-blend-overlay">
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </main>
+    <!-- Footer -->
+    <footer
+        class="bg-slate-50 dark:bg-slate-900 w-full border-t border-slate-200 dark:border-slate-800 flat no shadows mt-auto">
+        <div
+            class="flex flex-col md:flex-row justify-between items-center px-8 py-6 gap-4 w-full max-w-[1440px] mx-auto text-xs font-['Inter'] leading-relaxed">
+            <div class="text-slate-600 dark:text-slate-400">
+                © 2024 PneumoAI Clinical. Restricted to professional medical use only. AI insights must be verified by a
+                licensed radiologist.
+            </div>
+            <div class="flex gap-4">
+                <a class="text-slate-500 dark:text-slate-400 hover:text-blue-700 dark:hover:text-blue-300 transition-all duration-300"
+                    href="#">Medical Disclaimer</a>
+                <a class="text-slate-500 dark:text-slate-400 hover:text-blue-700 dark:hover:text-blue-300 transition-all duration-300"
+                    href="#">Privacy Policy</a>
+                <a class="text-slate-500 dark:text-slate-400 hover:text-blue-700 dark:hover:text-blue-300 transition-all duration-300"
+                    href="#">Technical Support</a>
+            </div>
+        </div>
+    </footer>
+</body>
+
 </html>
