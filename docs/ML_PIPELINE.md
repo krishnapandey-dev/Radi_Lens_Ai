@@ -1,39 +1,32 @@
-# RadiLens V2 — ML Pipeline Architecture
+# RadiLens V2 — ML Pipeline Architecture (Phase 1.1 Hardened)
 
 ## 1. Stage Breakdown
 
-1. **Image Validation (`backend/ml/validation.py`)**
-   - Decodes actual image bytes via Pillow (`Image.verify()` + full pixel load) rather than trusting file extensions.
-   - Accepts `JPEG` and `PNG`, rejects empty, corrupt, oversized, or unsupported formats.
-   - Normalizes EXIF orientation via `ImageOps.exif_transpose` and converts to `RGB`.
+1. **Strict Request & Budget Validation (`backend/schemas.py`, `backend/ml/security.py`)**
+   - `AnalysisRequest` enforces `ModelId` (`resnet18`, `densenet121`, `vgg16`, `davit_tiny`), `AnalysisMode` (`quick`, `detailed`, `comparative`), `XAITechnique`, non-empty & duplicate-free lists, `target_class_index in {0, 1}`, non-bool positive integers, and `extra="forbid"`.
+   - Rejects contradictory combinations (e.g., `use_lung_focused_input=True` with `run_segmentation=False`, `quick` mode with multiple models or non-Grad-CAM XAI, `comparative` mode with `<2` models).
+   - `validate_request_budget()` enforces server-controlled `EngineConfig` ceilings (`max_lime_samples`, `max_shap_evals`, `max_explanation_combinations`, `max_estimated_xai_workload_units`) **before** image decoding or model loading.
 
-2. **Lung Segmentation (`backend/ml/segmentation.py`)**
-   - Uses pretrained `torchxrayvision.baseline_models.chestx_det.PSPNet` (`512×512` input scaled to `[-1024, 1024]`).
-   - Non-square inputs are zero-padded to square before `512×512` resizing and un-padded back to exact original `(H, W)` dimensions to preserve aspect ratio and coordinate alignment without cropping lung edges.
-   - Produces left lung mask, right lung mask, combined mask, lung-focused image, RGBA-blended overlay, and `MaskQualityIndicators` (dimension check, finiteness, coverage warnings if `<5%` or `>85%`).
+2. **Secure Pre-Decode Image Validation (`backend/ml/validation.py`)**
+   - Validates source type, checks `stat().st_size` before reading local files, reads bounded bytes, inspects header format (`JPEG`/`PNG`) and dimensions before calling `verify()`/`load()`, traps `Image.DecompressionBombWarning` locally without disabling Pillow's global `MAX_IMAGE_PIXELS`, normalizes EXIF orientation, and converts to `RGB`.
 
-3. **Preprocessing (`backend/ml/preprocessing.py`)**
-   - Configurable `PreprocessingSpec` per model (`direct_bilinear` default or `resize_256_center_crop_224`).
-   - Explicitly labeled `provenance="provisional"` because original training notebooks/scripts are absent from the repository, though `image_size=224` is confirmed in checkpoint metadata for ResNet18, DenseNet121, and DaViT-Tiny (and `ai-service/model.py` in `v1-backup` used `224×224` ImageNet normalization).
-   - Shared `preprocess_rgb_batch()` ensures LIME and SHAP perturbation evaluators use the exact same normalization as standard inference.
+3. **Chest X-Ray Suitability Assessment (`backend/ml/suitability.py`)**
+   - Returns `ACCEPTED`, `REJECTED`, or `UNCERTAIN`.
+   - Rejects blank, extremely underexposed/overexposed, low-contrast/degraded, and strongly chromatic color images.
+   - Without a validated chest radiograph discriminator, grayscale images passing technical checks return `UNCERTAIN` and are blocked by default (`EngineConfig.allow_uncertain_inputs=False`); untrusted request fields (`is_synthetic_test_input`) cannot bypass this gate.
 
-4. **Classification (`backend/ml/classification.py`)**
-   - Executes in `torch.inference_mode()` on CPU (or optional verified accelerator with CPU fallback).
-   - Decision rule: `PNEUMONIA` when `P(PNEUMONIA) >= applied_threshold`, else `NORMAL`.
-   - `compare_predictions()` reports votes, consensus/tie, min/max `P(PNEUMONIA)`, and explicit model disagreements without inventing an ensemble accuracy.
+4. **Lung Segmentation & Quality Gating (`backend/ml/segmentation.py`)**
+   - Uses pretrained `torchxrayvision.baseline_models.chestx_det.PSPNet` (`512×512` input scaled to `[-1024, 1024]`) with square zero-padding/unpadding to preserve aspect ratio.
+   - Outputs `success`, `degraded`, `failed`, or `skipped` based on mask dimensions, finiteness, binary validity, non-empty masks, single/combined lung coverage (`5%–85%` provisional), overlap (`<=20%` provisional), and spatial span.
+   - Degraded or failed masks are never passed to severity or lung-focused classification; `segmentation_fallback_policy` (`"fail"` default or `"fallback_to_original"`) governs explicit fallback behavior.
 
-5. **Explainable AI (`backend/ml/explainability/`)**
-   - **Grad-CAM** (`gradcam.py`): `pytorch_grad_cam.GradCAM` with verified NCHW spatial target layers.
-   - **Grad-CAM++** (`gradcam_plus.py`): `pytorch_grad_cam.GradCAMPlusPlus` with verified target layers.
-   - **LIME** (`lime_explainer.py`): `LimeImageExplainer` + deterministic `SLIC` superpixels (`n_segments=50`, configurable `num_samples` & `seed`).
-   - **SHAP** (`shap_explainer.py`): `shap.Explainer` (`PartitionExplainer` + `shap.maskers.Image("inpaint_telea", (224, 224, 3))`) with bounded `max_evals` and `batch_size`, compatible with CNNs and DaViT-Tiny.
-   - All overlays are resized back to original image dimensions `(W, H)` and saved under `outputs/xai/` when `save_artifacts=True`.
+5. **Memory-Efficient Classification & On-Demand XAI (`backend/ml/registry.py`, `backend/ml/pipeline.py`)**
+   - `ModelRegistry` uses an LRU `OrderedDict` (`max_cached_models`), execution lease tracking (`acquire_model`) preventing eviction during active inference, and per-model + global XAI serialization locks.
+   - When `cache_models=False`, models are loaded, classified, explained, and released one classifier at a time without retaining multiple models simultaneously.
+   - Shared `preprocess_rgb_batch()` ensures LIME and SHAP perturbation wrappers reproduce classifier normalization.
 
 6. **Experimental Severity (`backend/ml/severity.py`)**
-   - Pluggable `SeverityMethodology` interface (`ExperimentalAffectedAreaAssessor`).
-   - Computes `affected_lung_percentage` only when both a valid lung mask and a caller-supplied candidate lesion mask are provided.
-   - Never computes severity from classification confidence or unverified XAI heatmap thresholds; `rale_inspired_score_out_of_16` remains `None` and `severity_category` remains `"UNAVAILABLE_EXPERIMENTAL"` until a validated clinical methodology is supplied.
+   - Computes `affected_lung_percentage` only when segmentation status is `success` and a caller-supplied candidate lesion mask is provided (`rale_inspired_score_out_of_16=None`, `severity_category="UNAVAILABLE_EXPERIMENTAL"`).
 
-7. **Unified Pipeline (`backend/ml/pipeline.py`)**
-   - Supports `quick`, `detailed`, and `comparative` execution modes returning Pydantic `AnalysisResponse`.
-   - Each stage isolates failures independently (`status="partial_success"` if a subset fails; `status="failed"` if validation fails or all models fail).
+7. **Structured Error Handling & Sanitization (`backend/ml/security.py`, `backend/ml/pipeline.py`)**
+   - Internal logs retain full diagnostic context while external error messages strip absolute filesystem paths and stack traces. `operations_summary` records `requested`, `executed`, `skipped`, and `failed` stages.

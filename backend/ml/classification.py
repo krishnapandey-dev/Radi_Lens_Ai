@@ -10,6 +10,7 @@ import torch
 
 from backend.ml.preprocessing import preprocess_rgb_batch
 from backend.ml.registry import LoadedModelEntry
+from backend.ml.security import sanitize_error_message
 from backend.schemas import ModelComparison, ModelPrediction, PreprocessingSpec
 
 
@@ -17,22 +18,26 @@ def predict_single(
     entry: LoadedModelEntry,
     input_tensor: torch.Tensor,
     used_lung_focused_input: bool = False,
+    actual_input_used: str = "original_image",
     preprocessing_spec: PreprocessingSpec | None = None,
 ) -> ModelPrediction:
     """Run eval-mode inference on one loaded classifier and apply its documented decision rule."""
     spec = preprocessing_spec or entry.registration.preprocessing
     t0 = time.perf_counter()
     try:
-        entry.model.eval()
-        tensor = input_tensor.to(entry.device)
-        with torch.inference_mode():
-            logits = entry.model(tensor)
-            if not torch.isfinite(logits).all():
-                raise ValueError("Model produced non-finite logits.")
-            probs = torch.softmax(logits, dim=1)[0].detach().cpu().numpy()
+        with entry.exec_lock:
+            entry.model.eval()
+            tensor = input_tensor.to(entry.device)
+            with torch.inference_mode():
+                logits = entry.model(tensor)
+                if not torch.isfinite(logits).all():
+                    raise ValueError("Model produced non-finite logits.")
+                probs = torch.softmax(logits, dim=1)[0].detach().cpu().numpy()
 
         if probs.shape != (2,) or not np.isfinite(probs).all():
             raise ValueError(f"Unexpected probability vector shape/values: {probs}")
+        if abs(float(np.sum(probs)) - 1.0) > 1e-4:
+            raise ValueError(f"Invalid probability sum: {float(np.sum(probs))}")
 
         class_to_idx = entry.metadata.class_to_index
         normal_idx = class_to_idx.get("NORMAL", 0)
@@ -60,6 +65,7 @@ def predict_single(
             model_version=entry.registration.model_version,
             device=entry.device.type,
             used_lung_focused_input=used_lung_focused_input,
+            actual_input_used=actual_input_used,
             preprocessing_config=spec,
         )
     except Exception as exc:
@@ -74,8 +80,9 @@ def predict_single(
             model_version=entry.registration.model_version,
             device=entry.device.type,
             used_lung_focused_input=used_lung_focused_input,
+            actual_input_used=actual_input_used,
             preprocessing_config=spec,
-            error=str(exc),
+            error=sanitize_error_message(exc, f"classification_{entry.registration.model_id}"),
         )
 
 
@@ -91,19 +98,22 @@ def predict_rgb_batch_probabilities(
     n = tensor.shape[0]
     outputs: list[np.ndarray] = []
 
-    entry.model.eval()
     class_to_idx = entry.metadata.class_to_index
     normal_idx = class_to_idx.get("NORMAL", 0)
     pneumonia_idx = class_to_idx.get("PNEUMONIA", 1)
 
-    with torch.inference_mode():
-        for start in range(0, n, batch_size):
-            batch = tensor[start : start + batch_size].to(entry.device)
-            logits = entry.model(batch)
-            probs = torch.softmax(logits, dim=1).detach().cpu().numpy()
-            if normal_idx != 0 or pneumonia_idx != 1:
-                probs = probs[:, [normal_idx, pneumonia_idx]]
-            outputs.append(probs)
+    with entry.exec_lock:
+        entry.model.eval()
+        with torch.inference_mode():
+            for start in range(0, n, batch_size):
+                batch = tensor[start : start + batch_size].to(entry.device)
+                logits = entry.model(batch)
+                if not torch.isfinite(logits).all():
+                    raise ValueError("Model produced non-finite logits during batched XAI prediction.")
+                probs = torch.softmax(logits, dim=1).detach().cpu().numpy()
+                if normal_idx != 0 or pneumonia_idx != 1:
+                    probs = probs[:, [normal_idx, pneumonia_idx]]
+                outputs.append(probs)
 
     return np.vstack(outputs) if outputs else np.empty((0, 2), dtype=np.float32)
 

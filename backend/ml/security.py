@@ -1,0 +1,130 @@
+"""Security helpers: server-side resource budget enforcement and sanitized error messages."""
+
+from __future__ import annotations
+
+import logging
+import re
+
+from backend.config import EngineConfig
+from backend.schemas import AnalysisMode, AnalysisRequest, XAITechnique
+
+
+logger = logging.getLogger("radilens.ml")
+
+_ABS_PATH_RE = re.compile(r"(?:/[A-Za-z0-9._-]+)+/?|[A-Za-z]:\\(?:[^\\\s]+\\)*[^\\\s]*")
+
+# Abstract estimated computational units per explanation run (not a wall-clock timeout guarantee).
+_CAM_ESTIMATED_UNITS = 5
+
+
+class ResourceBudgetError(ValueError):
+    """Raised when an analysis request violates server-defined workload or resource ceilings."""
+
+
+def sanitize_error_message(exc: Exception | str, context: str = "operation") -> str:
+    """Log full diagnostic context internally and strip filesystem paths from external messages."""
+    raw = str(exc).strip() or type(exc).__name__ if isinstance(exc, Exception) else str(exc)
+    if isinstance(exc, Exception):
+        logger.warning("Internal failure in %s: %s: %s", context, type(exc).__name__, raw)
+    else:
+        logger.warning("Internal failure in %s: %s", context, raw)
+
+    # Remove filesystem paths and collapse whitespace
+    cleaned = _ABS_PATH_RE.sub("<path>", raw)
+    cleaned = cleaned.splitlines()[0] if cleaned else "Unexpected failure"
+    return cleaned[:300]
+
+
+def resolve_requested_models(request: AnalysisRequest, supported_models: list[str]) -> list[str]:
+    """Resolve explicit ordered model IDs from a validated AnalysisRequest."""
+    if request.mode == AnalysisMode.COMPARATIVE:
+        if request.model_ids is not None:
+            return [m.value for m in request.model_ids]
+        return list(supported_models)
+    if request.model_ids is not None:
+        return [m.value for m in request.model_ids]
+    return [request.primary_model_id.value]
+
+
+def validate_request_budget(
+    request: AnalysisRequest,
+    config: EngineConfig,
+    supported_models: list[str],
+) -> dict[str, int]:
+    """Validate request parameters against server-enforced EngineConfig safety limits.
+
+    Returns resolved bounded parameters (`lime_num_samples`, `lime_batch_size`,
+    `shap_max_evals`, `shap_batch_size`, `estimated_xai_workload_units`).
+    """
+    models = resolve_requested_models(request, supported_models)
+    if len(models) > config.max_selected_models:
+        raise ResourceBudgetError(
+            f"Requested {len(models)} models exceeds server maximum ({config.max_selected_models})."
+        )
+
+    eff_lime_samples = (
+        request.lime_num_samples if request.lime_num_samples is not None else config.lime_num_samples
+    )
+    if not (config.min_lime_samples <= eff_lime_samples <= config.max_lime_samples):
+        raise ResourceBudgetError(
+            f"lime_num_samples={eff_lime_samples} is outside allowed server bounds "
+            f"[{config.min_lime_samples}, {config.max_lime_samples}]."
+        )
+
+    eff_lime_batch = (
+        request.lime_batch_size if request.lime_batch_size is not None else config.lime_batch_size
+    )
+    if eff_lime_batch > config.max_lime_batch_size:
+        raise ResourceBudgetError(
+            f"lime_batch_size={eff_lime_batch} exceeds server maximum ({config.max_lime_batch_size})."
+        )
+
+    eff_shap_evals = (
+        request.shap_max_evals if request.shap_max_evals is not None else config.shap_max_evals
+    )
+    if not (config.min_shap_evals <= eff_shap_evals <= config.max_shap_evals):
+        raise ResourceBudgetError(
+            f"shap_max_evals={eff_shap_evals} is outside allowed server bounds "
+            f"[{config.min_shap_evals}, {config.max_shap_evals}]."
+        )
+
+    eff_shap_batch = (
+        request.shap_batch_size if request.shap_batch_size is not None else config.shap_batch_size
+    )
+    if eff_shap_batch > config.max_shap_batch_size:
+        raise ResourceBudgetError(
+            f"shap_batch_size={eff_shap_batch} exceeds server maximum ({config.max_shap_batch_size})."
+        )
+
+    combinations = len(models) * len(request.explanations)
+    if combinations > config.max_explanation_combinations:
+        raise ResourceBudgetError(
+            f"Requested {combinations} model-XAI combinations ({len(models)} models x "
+            f"{len(request.explanations)} explanations) exceeds server maximum "
+            f"({config.max_explanation_combinations})."
+        )
+
+    per_model_units = 0
+    for tech in request.explanations:
+        if tech in (XAITechnique.GRADCAM, XAITechnique.GRADCAM_PLUS):
+            per_model_units += _CAM_ESTIMATED_UNITS
+        elif tech == XAITechnique.LIME:
+            per_model_units += eff_lime_samples
+        elif tech == XAITechnique.SHAP:
+            per_model_units += eff_shap_evals
+
+    estimated_total_units = per_model_units * len(models)
+    if estimated_total_units > config.max_estimated_xai_workload_units:
+        raise ResourceBudgetError(
+            f"Estimated XAI workload ({estimated_total_units} units) exceeds server maximum "
+            f"({config.max_estimated_xai_workload_units} units)."
+        )
+
+    return {
+        "lime_num_samples": eff_lime_samples,
+        "lime_batch_size": eff_lime_batch,
+        "shap_max_evals": eff_shap_evals,
+        "shap_batch_size": eff_shap_batch,
+        "explanation_combinations": combinations,
+        "estimated_xai_workload_units": estimated_total_units,
+    }

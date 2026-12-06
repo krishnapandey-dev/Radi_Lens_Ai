@@ -1,4 +1,4 @@
-"""Shared pytest fixtures for RadiLens V2 Phase 1 tests."""
+"""Shared pytest fixtures for RadiLens V2 Phase 1 and Phase 1.1 tests."""
 
 from __future__ import annotations
 
@@ -55,6 +55,7 @@ def synthetic_jpeg_bytes(synthetic_image: Image.Image) -> bytes:
 
 @pytest.fixture(scope="session")
 def shared_config(tmp_path_factory: pytest.TempPathFactory) -> EngineConfig:
+    """Strict default-policy config (blocks UNCERTAIN inputs)."""
     out_dir = tmp_path_factory.mktemp("radilens_outputs")
     return EngineConfig(
         device_preference="cpu",
@@ -64,6 +65,23 @@ def shared_config(tmp_path_factory: pytest.TempPathFactory) -> EngineConfig:
         lime_num_samples=25,
         shap_max_evals=16,
         shap_batch_size=8,
+        allow_uncertain_inputs=False,
+    )
+
+
+@pytest.fixture(scope="session")
+def research_config(tmp_path_factory: pytest.TempPathFactory) -> EngineConfig:
+    """Server-side research-testing config explicitly permitting UNCERTAIN synthetic fixtures."""
+    out_dir = tmp_path_factory.mktemp("radilens_research_outputs")
+    return EngineConfig(
+        device_preference="cpu",
+        outputs_dir=out_dir,
+        cache_models=True,
+        default_seed=42,
+        lime_num_samples=25,
+        shap_max_evals=16,
+        shap_batch_size=8,
+        allow_uncertain_inputs=True,
     )
 
 
