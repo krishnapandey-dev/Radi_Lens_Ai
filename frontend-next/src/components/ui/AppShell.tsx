@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { useStudio } from '../../context/StudioContext';
 import { LogoMark } from './LogoMark';
 
 export interface BreadcrumbItem {
@@ -32,20 +33,19 @@ interface NavItem {
   to: string;
   icon: typeof LayoutDashboard;
   badge?: string;
-  pendingPhase22?: boolean;
 }
 
 const NAV_ITEMS: NavItem[] = [
   { label: 'Overview', to: '/dashboard', icon: LayoutDashboard },
   { label: 'AI Diagnostic Studio', to: '/studio/upload', icon: ScanLine },
-  { label: 'Patient Records', to: '/patients', icon: FolderKanban, pendingPhase22: true },
-  { label: 'Analysis History', to: '/history', icon: History, pendingPhase22: true },
-  { label: 'Reports', to: '/reports', icon: FileText, pendingPhase22: true },
-  { label: 'Analytics', to: '/analytics', icon: BarChart3, pendingPhase22: true },
-  { label: 'Model Library', to: '/models', icon: Cpu, pendingPhase22: true },
-  { label: 'Notifications', to: '/notifications', icon: Bell, badge: '3', pendingPhase22: true },
-  { label: 'Settings', to: '/settings', icon: Settings, pendingPhase22: true },
-  { label: 'Help & Docs', to: '/help', icon: HelpCircle, pendingPhase22: true },
+  { label: 'Patient Records', to: '/patients', icon: FolderKanban },
+  { label: 'Analysis History', to: '/history', icon: History },
+  { label: 'Reports', to: '/reports', icon: FileText },
+  { label: 'Analytics', to: '/analytics', icon: BarChart3 },
+  { label: 'Model Library', to: '/models', icon: Cpu },
+  { label: 'Notifications', to: '/notifications', icon: Bell },
+  { label: 'Settings', to: '/settings', icon: Settings },
+  { label: 'Help & Docs', to: '/help', icon: HelpCircle },
 ];
 
 export function AppShell({
@@ -57,9 +57,18 @@ export function AppShell({
 }) {
   const { pathname } = useLocation();
   const navigate = useNavigate();
+  const { unreadCount, accountSettings } = useStudio();
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+
+  const initials = accountSettings.displayName
+    .replace(/^Dr\.\s*/i, '')
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((part) => part[0]?.toUpperCase() ?? '')
+    .join('') || 'RL';
 
   const isNavActive = (item: NavItem) => {
     if (item.to === '/dashboard') return pathname === '/dashboard';
@@ -167,9 +176,9 @@ export function AppShell({
                     <Icon className="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
                     {!collapsed && <span className="truncate">{item.label}</span>}
                   </span>
-                  {!collapsed && item.badge && (
+                  {!collapsed && item.to === '/notifications' && unreadCount > 0 && (
                     <span className="inline-flex items-center justify-center min-w-[20px] h-5 px-micro rounded-full bg-primary text-on-primary font-label text-label-md tabular-nums">
-                      {item.badge}
+                      {unreadCount}
                     </span>
                   )}
                 </Link>
@@ -194,11 +203,13 @@ export function AppShell({
           <div className="flex items-center justify-between gap-xs">
             <div className="flex items-center gap-xs min-w-0">
               <div className="w-8 h-8 rounded-full bg-primary-container text-on-primary-container flex items-center justify-center font-label text-label-md shrink-0">
-                EV
+                {initials}
               </div>
               {!collapsed && (
                 <div className="min-w-0">
-                  <p className="font-label text-label-md text-on-surface truncate">Dr. Elena Vance</p>
+                  <p className="font-label text-label-md text-on-surface truncate">
+                    {accountSettings.displayName}
+                  </p>
                   <p className="font-body text-body-sm text-text-muted truncate">Researcher (Demo)</p>
                 </div>
               )}
@@ -272,11 +283,13 @@ export function AppShell({
 
             <Link
               to="/notifications"
-              aria-label="Notifications (3 unread)"
+              aria-label={`Notifications (${unreadCount} unread)`}
               className="relative inline-flex items-center justify-center w-9 h-9 rounded-sm border border-outline bg-surface-card text-on-surface-variant hover:bg-surface-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
             >
               <Bell className="w-[18px] h-[18px]" aria-hidden="true" />
-              <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-error" aria-hidden="true" />
+              {unreadCount > 0 && (
+                <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-error" aria-hidden="true" />
+              )}
             </Link>
 
             <Link
@@ -284,7 +297,7 @@ export function AppShell({
               aria-label="Account settings"
               className="inline-flex items-center justify-center w-9 h-9 rounded-full bg-primary-container text-on-primary-container font-label text-label-md hover:ring-2 hover:ring-primary/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
             >
-              EV
+              {initials}
             </Link>
           </div>
         </header>
