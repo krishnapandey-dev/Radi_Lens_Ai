@@ -78,7 +78,7 @@ class TorchXRayVisionViewVerifier:
     - Because a 2-class Frontal/Lateral model lacks a non-radiograph class, passing a
       non-lateral score does NOT prove chest-radiograph identity over non-chest X-rays or
       arbitrary grayscale photographs. Accordingly, automatic acceptance remains disabled
-      by default (`verifier_allow_auto_accept=False`), failing conservatively to UNCERTAIN.
+      for all inputs, failing conservatively to UNCERTAIN.
     """
 
     method_name = "torchxrayvision_xinario_resnet50_view_v1"
@@ -104,7 +104,7 @@ class TorchXRayVisionViewVerifier:
                 return self._model, self._loaded_weights_source or self.weight_source
 
             weights_path = self._resolve_weights_path(cfg)
-            if cfg.verifier_weights_path is not None:
+            if cfg.verifier_weights_path is not None or weights_path.is_file():
                 model = _LocalXinarioResNet50Wrapper(weights_path)
                 source = f"{weights_path.name} (local weights_only=True)"
             else:
@@ -144,7 +144,10 @@ class TorchXRayVisionViewVerifier:
             tensor = self._preprocess(image).to(torch.device("cpu"))
             with self._exec_lock:
                 with torch.inference_mode():
-                    logits = model(tensor)[0]
+                    output = model(tensor)
+                    if not isinstance(output, torch.Tensor) or output.shape != (1, 2) or not torch.isfinite(output).all():
+                        raise ValueError("View verifier must return finite logits of shape (1, 2).")
+                    logits = output[0]
                     probs = torch.softmax(logits, dim=0)
                     frontal_score = round(float(probs[0].item()), 6)
                     lateral_score = round(float(probs[1].item()), 6)
@@ -189,48 +192,14 @@ class TorchXRayVisionViewVerifier:
                 scores=scores,
             )
 
-        if (
-            cfg.verifier_allow_auto_accept
-            and frontal_score >= cfg.verifier_frontal_acceptance_threshold
-        ):
-            return ContentVerificationOutput(
-                outcome=SuitabilityOutcome.ACCEPTED,
-                reasons=[
-                    (
-                        f"Pretrained view classifier indicated frontal-consistent projection "
-                        f"(uncalibrated_frontal_score={frontal_score:.4f} >= "
-                        f"{cfg.verifier_frontal_acceptance_threshold:.2f}) with server-enabled "
-                        "automatic acceptance."
-                    )
-                ],
-                verification_status="FRONTAL_VIEW_ACCEPTED_SERVER_CONFIGURED",
-                model_version=self.model_version,
-                weight_source=provenance,
-                license_name=self.license_name,
-                scores=scores,
-            )
-
         reason = (
             f"Pretrained view classifier ({self.model_version}) did not flag lateral view "
             f"(uncalibrated scores: frontal={frontal_score:.4f}, lateral={lateral_score:.4f}), "
             "but this binary Frontal/Lateral model cannot distinguish frontal chest X-rays from "
             "non-chest radiographs or unrelated grayscale photographs."
         )
-        if not cfg.verifier_allow_auto_accept:
-            status = "VIEW_CHECK_FRONTAL_CONSISTENT_IDENTITY_UNVERIFIED"
-            reasons = [
-                reason,
-                "Automatic suitability acceptance is disabled (verifier_allow_auto_accept=False); conservative UNCERTAIN gating retained.",
-            ]
-        else:
-            status = "FRONTAL_SCORE_BELOW_ACCEPTANCE_THRESHOLD"
-            reasons = [
-                reason,
-                (
-                    f"Uncalibrated frontal score ({frontal_score:.4f}) is below configured "
-                    f"acceptance threshold ({cfg.verifier_frontal_acceptance_threshold:.2f})."
-                ),
-            ]
+        status = "VIEW_CHECK_FRONTAL_CONSISTENT_IDENTITY_UNVERIFIED"
+        reasons = [reason, "View screening cannot certify identity; trusted human review is required for research inference."]
 
         return ContentVerificationOutput(
             outcome=SuitabilityOutcome.UNCERTAIN,

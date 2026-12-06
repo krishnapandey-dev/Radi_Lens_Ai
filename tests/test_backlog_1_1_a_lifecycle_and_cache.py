@@ -153,6 +153,7 @@ def test_inf002_uncached_previous_model_released_before_next_load_success_and_xa
             save_artifacts=False,
             lime_num_samples=15,
         ),
+    trusted_reviewed_input=True,
     )
 
     assert resp.status == "success"
@@ -216,6 +217,7 @@ def test_inf002_uncached_model_released_before_next_load_after_classification_an
             run_segmentation=False,
             save_artifacts=False,
         ),
+    trusted_reviewed_input=True,
     )
 
     assert resp.status == "partial_success"
@@ -256,7 +258,7 @@ def test_inf002_repeated_uncached_comparative_runs_keep_zero_retained_models(
     )
 
     for _run in range(3):
-        resp = pipeline.analyze(synthetic_png_bytes, req)
+        resp = pipeline.analyze(synthetic_png_bytes, req, trusted_reviewed_input=True)
         assert resp.status == "success"
         gc.collect()
         assert all(entry_ref() is None and model_ref() is None for _, entry_ref, model_ref in created_refs)
@@ -310,6 +312,7 @@ def test_inf002_real_checkpoints_uncached_comparative_releases_before_next_load(
             run_segmentation=False,
             save_artifacts=False,
         ),
+    trusted_reviewed_input=True,
     )
 
     assert resp.status == "success"

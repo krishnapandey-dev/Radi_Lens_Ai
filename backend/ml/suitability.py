@@ -17,7 +17,7 @@ MAX_SUITABILITY_EDGE = 1024
 DEFAULT_SUITABILITY_LIMITATIONS = [
     "Technical quality checks (intensity range, contrast, clipping, RGB channel spread) cannot prove an image is a real frontal chest radiograph.",
     "The integrated TorchXRayVision xinario ResNet-50 view classifier only separates Frontal vs. Lateral chest views; it cannot alone prove chest-radiograph identity over non-chest X-rays or arbitrary grayscale photographs.",
-    "Softmax outputs from the pretrained view classifier are uncalibrated scores, not calibrated probabilities; automatic suitability acceptance remains disabled by default (verifier_allow_auto_accept=False).",
+    "Softmax outputs from the pretrained view classifier are uncalibrated scores, not calibrated probabilities; automatic suitability acceptance is disabled; human review is required for controlled research inference.",
     "Inputs exceeding 1024 px on their longest edge are downsampled before quality and view verification; downsampled checks are approximate and do not establish radiograph identity.",
     "Synthetic or research-override outputs must never be presented as clinically validated diagnoses.",
 ]
@@ -197,7 +197,10 @@ class ChestXRaySuitabilityAssessor:
             outcome, verifier_reasons, ver_status = self.content_verifier.verify(work_img)
             verifier_reasons = list(verifier_reasons)
 
-        if outcome == SuitabilityOutcome.ACCEPTED:
+        if ver_status == "VERIFIER_UNAVAILABLE_FAIL_CLOSED":
+            permitted = False
+            verifier_reasons.append("Verifier infrastructure failure blocks inference, including research mode.")
+        elif outcome == SuitabilityOutcome.ACCEPTED:
             permitted = True
         elif outcome == SuitabilityOutcome.UNCERTAIN:
             permitted = bool(cfg.allow_uncertain_inputs)
@@ -207,7 +210,7 @@ class ChestXRaySuitabilityAssessor:
                 )
             else:
                 verifier_reasons.append(
-                    "Permitted only via server-side research configuration (allow_uncertain_inputs=True); output is unvalidated."
+                    "Eligible for trusted research review only; pipeline requires separate per-image human confirmation."
                 )
         else:
             permitted = False

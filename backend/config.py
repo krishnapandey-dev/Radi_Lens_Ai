@@ -146,7 +146,7 @@ class EngineConfig:
         default_factory=lambda: _env_bool("RADILENS_ENABLE_CONTENT_VERIFIER", True)
     )
     verifier_allow_weight_download: bool = field(
-        default_factory=lambda: _env_bool("RADILENS_VERIFIER_ALLOW_DOWNLOAD", True)
+        default_factory=lambda: _env_bool("RADILENS_VERIFIER_ALLOW_DOWNLOAD", False)
     )
     verifier_weights_path: Path | None = field(
         default_factory=lambda: (

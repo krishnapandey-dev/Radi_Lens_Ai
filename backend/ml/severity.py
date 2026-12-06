@@ -200,25 +200,6 @@ class ExperimentalAffectedAreaAssessor:
                 error="Candidate-region provenance (candidate_mask_source) must be non-empty when candidate_region_mask is supplied.",
             )
 
-        if candidate_coordinate_frame is not None:
-            cand_frame = candidate_coordinate_frame.strip()
-            lung_frame = lung_coordinate_frame.strip()
-            if not cand_frame or cand_frame != lung_frame:
-                return SeverityResult(
-                    status="failed",
-                    experimental=True,
-                    methodology=self.name,
-                    methodology_verified=False,
-                    candidate_mask_source=clean_source,
-                    severity_category="UNAVAILABLE_EXPERIMENTAL",
-                    attribution_proxy=attribution_proxy,
-                    limitations=DEFAULT_LIMITATIONS,
-                    error=(
-                        f"Coordinate frame mismatch: candidate_coordinate_frame='{candidate_coordinate_frame}' "
-                        f"does not match lung_coordinate_frame='{lung_coordinate_frame}'."
-                    ),
-                )
-
         cand_ok, cand_bool, cand_err = _validate_binary_2d_mask(candidate_region_mask, "Candidate region mask")
         if not cand_ok or cand_bool is None:
             return SeverityResult(
@@ -246,6 +227,23 @@ class ExperimentalAffectedAreaAssessor:
                 error=(
                     f"Candidate mask shape {cand_bool.shape} does not match lung mask shape "
                     f"{lung_bool.shape}."
+                ),
+            )
+
+        if (candidate_coordinate_frame != "original_normalized_image"
+                or lung_coordinate_frame != "original_normalized_image"):
+            return SeverityResult(
+                status="failed",
+                experimental=True,
+                methodology=self.name,
+                methodology_verified=False,
+                candidate_mask_source=clean_source,
+                severity_category="UNAVAILABLE_EXPERIMENTAL",
+                attribution_proxy=attribution_proxy,
+                limitations=DEFAULT_LIMITATIONS,
+                error=(
+                    f"Coordinate frame mismatch: candidate_coordinate_frame='{candidate_coordinate_frame}' "
+                    f"must match the supported original_normalized_image frame; lung_coordinate_frame='{lung_coordinate_frame}'."
                 ),
             )
 

@@ -112,11 +112,11 @@ def _run_isolated_comparative_worker(cache_models: bool) -> dict:
         is_synthetic_test_input=True,
     )
     t0 = time.perf_counter()
-    resp = pipeline.analyze(synth_bytes, req)
+    resp = pipeline.analyze(synth_bytes, req, trusted_reviewed_input=True)
     cold_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
     t1 = time.perf_counter()
-    resp2 = pipeline.analyze(synth_bytes, req)
+    resp2 = pipeline.analyze(synth_bytes, req, trusted_reviewed_input=True)
     warm_ms = round((time.perf_counter() - t1) * 1000.0, 2)
 
     proc = psutil.Process(os.getpid())
@@ -179,13 +179,13 @@ def _run_uncached_transition_worker() -> dict:
     )
 
     t0 = time.perf_counter()
-    resp1 = pipeline.analyze(synth_bytes, req)
+    resp1 = pipeline.analyze(synth_bytes, req, trusted_reviewed_input=True)
     run1_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     gc.collect()
     run1_end_rss = rss_mb(proc)
 
     t1 = time.perf_counter()
-    resp2 = pipeline.analyze(synth_bytes, req)
+    resp2 = pipeline.analyze(synth_bytes, req, trusted_reviewed_input=True)
     run2_ms = round((time.perf_counter() - t1) * 1000.0, 2)
     gc.collect()
     run2_end_rss = rss_mb(proc)
@@ -393,6 +393,7 @@ def main() -> int:
             save_artifacts=False,
             is_synthetic_test_input=True,
         ),
+    trusted_reviewed_input=True,
     )
     update_peak()
 
