@@ -1,4 +1,3 @@
-import { useQuery } from '@tanstack/react-query';
 import {
   ArrowRight,
   CheckCircle2,
@@ -15,29 +14,23 @@ import { Link } from 'react-router-dom';
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { AppShell } from '../components/ui/AppShell';
 import { StatusBadge } from '../components/ui/StatusBadge';
-import { DASHBOARD_ACTIVITY_SERIES, DASHBOARD_MODEL_USAGE } from '../data/mockData';
-import { listMockAnalyses, listMockPatients } from '../services/analysisService';
+import { useStudio } from '../context/StudioContext';
+import { DASHBOARD_ACTIVITY_SERIES, DASHBOARD_MODEL_USAGE } from '../mocks/mockData';
 
 export function OverviewDashboardPage() {
   const [viewState, setViewState] = useState<'demo' | 'empty'>('demo');
   const [dateRange, setDateRange] = useState('Last 30 days');
-
-  const { data: recentAnalyses = [] } = useQuery({
-    queryKey: ['mock-analyses'],
-    queryFn: listMockAnalyses,
-  });
-
-  const { data: patients = [] } = useQuery({
-    queryKey: ['mock-patients'],
-    queryFn: listMockPatients,
-  });
+  const { analyses, patients, accountSettings } = useStudio();
+  const recentAnalyses = Object.values(analyses);
 
   return (
     <AppShell breadcrumbs={[{ label: 'RadiLens', to: '/dashboard' }, { label: 'Overview' }]}>
       {/* Page Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-md">
         <div>
-          <h1 className="font-headline text-headline-lg text-on-surface">Welcome back, Dr. Vance</h1>
+          <h1 className="font-headline text-headline-lg text-on-surface">
+            Welcome back, {accountSettings.displayName}
+          </h1>
           <p className="font-body text-body-sm text-on-surface-variant tabular-nums">
             Individual Research Workspace · Prototype Dashboard
           </p>

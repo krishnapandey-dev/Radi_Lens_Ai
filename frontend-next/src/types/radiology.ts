@@ -212,13 +212,58 @@ export interface AnalysisResponse {
   image_preview_url?: string;
 }
 
+export type PatientStatus = 'Active' | 'Archived';
+
 export interface MockPatientRecord {
   id: string;
   ageBand: string;
   sex: 'F' | 'M' | 'Unspecified';
+  cohort?: string;
+  status: PatientStatus;
+  createdAt: string;
   priorAnalyses: number;
   lastUpdated: string;
   notes: string;
+}
+
+export interface ReportRecord {
+  id: string;
+  analysisId: string;
+  patientId: string | null;
+  generatedAt: string;
+  status: 'Ready' | 'Failed';
+}
+
+export interface NotificationItem {
+  id: string;
+  kind: 'completed' | 'report' | 'rejected' | 'partial';
+  title: string;
+  message: string;
+  timestamp: string;
+  read: boolean;
+  linkTo?: string;
+  linkLabel?: string;
+}
+
+export interface AccountSettingsState {
+  displayName: string;
+  email: string;
+  institution: string;
+  researchRole: string;
+  defaultMode: AnalysisMode;
+  preferredModel: ModelId;
+  defaultXai: XAITechnique;
+  notifyAnalysisComplete: boolean;
+  notifyDisagreement: boolean;
+  notifyReportReady: boolean;
+}
+
+export interface ActivityLogEntry {
+  id: string;
+  timestampUtc: string;
+  event: string;
+  context: string;
+  status: 'Verified' | 'Completed' | 'Saved';
 }
 
 export interface ClassifierInfo {

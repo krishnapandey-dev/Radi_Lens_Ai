@@ -16,7 +16,6 @@ import { AppShell } from '../../components/ui/AppShell';
 import { StatusBadge } from '../../components/ui/StatusBadge';
 import { StudioStepper } from '../../components/ui/StudioStepper';
 import { useStudio } from '../../context/StudioContext';
-import { MOCK_PATIENTS } from '../../data/mockData';
 import { validateImageMetadata } from '../../services/analysisService';
 
 export function StudioUploadPage() {
@@ -33,16 +32,18 @@ export function StudioUploadPage() {
     setNewPatientAlias,
     newPatientAgeBand,
     setNewPatientAgeBand,
+    patients,
   } = useStudio();
 
   const [patientSearch, setPatientSearch] = useState('');
   const [dragActive, setDragActive] = useState(false);
 
-  const filteredPatients = MOCK_PATIENTS.filter((p) =>
+  const activePatients = patients.filter((p) => p.status !== 'Archived');
+  const filteredPatients = activePatients.filter((p) =>
     p.id.toLowerCase().includes(patientSearch.trim().toLowerCase())
   );
   const activePatient =
-    MOCK_PATIENTS.find((p) => p.id === selectedPatientId) ?? MOCK_PATIENTS[0];
+    patients.find((p) => p.id === selectedPatientId) ?? activePatients[0] ?? patients[0];
 
   const handleFile = (file: File) => {
     const isJpegOrPng =
@@ -82,7 +83,7 @@ export function StudioUploadPage() {
         previewUrl: check.valid ? objectUrl : null,
         validationError: check.error,
         sha256Preview: `sha256:${file.size.toString(16).padStart(4, '0')}...demo`,
-        reviewerAcknowledged: check.valid,
+        reviewerAcknowledged: false,
       });
       if (!check.valid) URL.revokeObjectURL(objectUrl);
     };
@@ -116,7 +117,7 @@ export function StudioUploadPage() {
       previewUrl: null,
       validationError: null,
       sha256Preview: 'sha256:9f4a...c21e',
-      reviewerAcknowledged: true,
+      reviewerAcknowledged: false,
     });
   };
 
@@ -501,7 +502,7 @@ export function StudioUploadPage() {
                 className="mt-micro rounded-xs border-outline-strong text-primary focus:ring-primary"
               />
               <span className="font-body text-body-sm text-on-surface">
-                Confirm this upload is a frontal chest radiograph for research inspection. Trusted reviewer authorization is enforced server-side in future integration.
+                Demo workflow acknowledgment: confirm this upload is a frontal chest radiograph before proceeding. This does not grant server authorization; trusted reviewer authorization is strictly server-controlled in backend integration.
               </span>
             </label>
 

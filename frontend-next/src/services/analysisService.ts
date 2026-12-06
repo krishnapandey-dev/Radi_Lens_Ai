@@ -1,4 +1,4 @@
-import { CLASSIFIERS, DEMO_ANALYSES, ENGINE_LIMITS, MOCK_PATIENTS } from '../data/mockData';
+import { CLASSIFIERS, DEMO_ANALYSES, ENGINE_LIMITS, MOCK_PATIENTS } from '../mocks/mockData';
 import type {
   AnalysisRequest,
   AnalysisResponse,
@@ -309,22 +309,22 @@ export function buildSimulatedAnalysisResponse(input: SimulatedRunInput): Analys
     suitability: {
       outcome: 'ACCEPTED',
       permitted_to_proceed: true,
-      assessment_method: 'combined_mobilenetv3_identity_plus_xinario_view_v1',
-      verifier_model_version: 'MobileNetV3-Small Identity + xinario ResNet-50 ViewModel (Demo)',
+      assessment_method: 'torchxrayvision_xinario_resnet50_view_plus_trusted_reviewer_v1',
+      verifier_model_version: 'TorchXRayVision xinario ResNet-50 ViewModel + Trusted Reviewer Screening (Demo)',
       verifier_weight_source: 'Simulated frontend preview',
       verifier_license: 'Apache-2.0 / Research',
-      verifier_scores: { p_frontal_chest_xray: 0.98, uncalibrated_frontal_score: 0.97 },
-      verifier_thresholds: { identity_frontal_acceptance_threshold: 0.85 },
+      verifier_scores: { uncalibrated_frontal_score: 0.97, uncalibrated_lateral_score: 0.03 },
+      verifier_thresholds: { verifier_frontal_acceptance_threshold: 0.95 },
       original_dimensions: [imageMeta.width, imageMeta.height],
       assessment_dimensions: [
         Math.min(1024, imageMeta.width),
         Math.min(1024, imageMeta.height),
       ],
       downsampled_for_assessment: Math.max(imageMeta.width, imageMeta.height) > 1024,
-      reasons: ['Illustrative demo suitability check passed.'],
+      reasons: ['Frontal chest view screening and demo reviewer acknowledgment recorded.'],
       technical_metrics: { gray_mean: 119.2, gray_std: 52.1 },
-      radiographic_verification_status: 'VERIFIED_FRONTAL_CHEST_XRAY_COMBINED',
-      limitations: ['Simulated frontend demonstration only.'],
+      radiographic_verification_status: 'TRUSTED_REVIEWER_SCREENED_FRONTAL_DEMO',
+      limitations: ['Simulated frontend demonstration only; trusted reviewer authorization is server-controlled in production.'],
     },
     segmentation: request.run_segmentation
       ? {

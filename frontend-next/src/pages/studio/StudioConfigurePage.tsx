@@ -3,7 +3,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { AppShell } from '../../components/ui/AppShell';
 import { StudioStepper } from '../../components/ui/StudioStepper';
 import { useStudio } from '../../context/StudioContext';
-import { CLASSIFIERS, ENGINE_LIMITS, XAI_METHODS } from '../../data/mockData';
+import { CLASSIFIERS, ENGINE_LIMITS, XAI_METHODS } from '../../mocks/mockData';
 import { validateAnalysisRequest } from '../../services/analysisService';
 import type { AnalysisMode } from '../../types/radiology';
 
