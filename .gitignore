@@ -1,0 +1,16 @@
+models/
+*.pth
+*.pt
+*.ckpt
+*.safetensors
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+__pycache__/
+*.pyc
+node_modules/
+dist/
+.DS_Store
+.vscode/
