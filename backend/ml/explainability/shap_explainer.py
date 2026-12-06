@@ -1,4 +1,4 @@
-"""Bounded SHAP PartitionExplainer with Image telea-inpainting masker."""
+"""Signed bounded SHAP PartitionExplainer with Image telea-inpainting masker."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from backend.ml.classification import predict_rgb_batch_probabilities
 from backend.ml.explainability import finalize_explanation
 from backend.ml.registry import LoadedModelEntry
 from backend.ml.security import sanitize_error_message
-from backend.schemas import ExplanationResult, PreprocessingSpec, XAITechnique
+from backend.schemas import ExplanationResult, PreprocessingSpec, SpatialTransform, XAITechnique
 
 
 def explain_shap(
@@ -24,12 +24,13 @@ def explain_shap(
     max_evals: int | None = None,
     batch_size: int | None = None,
     seed: int | None = None,
+    spatial_transform: SpatialTransform | None = None,
     save_artifacts: bool = True,
     artifact_prefix: str = "xai",
     preprocessing_spec: PreprocessingSpec | None = None,
     config: EngineConfig | None = None,
 ) -> ExplanationResult:
-    """Generate bounded SHAP PartitionExplainer attributions for CNN and DaViT models."""
+    """Generate signed bounded SHAP PartitionExplainer attributions with additivity diagnostics."""
     cfg = config or get_default_config()
     if target_class_index not in (0, 1):
         return ExplanationResult(
@@ -38,6 +39,7 @@ def explain_shap(
             status="failed",
             explained_target_class="INVALID",
             target_class_index=target_class_index,
+            attribution_type="signed_contribution",
             error=f"Invalid target_class_index={target_class_index}; expected 0 or 1.",
         )
 
@@ -54,6 +56,7 @@ def explain_shap(
             status="failed",
             explained_target_class=target_class_name,
             target_class_index=target_class_index,
+            attribution_type="signed_contribution",
             error=(
                 f"shap_max_evals={eff_evals} violates server bounds "
                 f"[{cfg.min_shap_evals}, {cfg.max_shap_evals}]."
@@ -66,6 +69,7 @@ def explain_shap(
             status="failed",
             explained_target_class=target_class_name,
             target_class_index=target_class_index,
+            attribution_type="signed_contribution",
             error=f"shap_batch_size={eff_batch} exceeds server maximum ({cfg.max_shap_batch_size}).",
         )
 
@@ -96,8 +100,14 @@ def explain_shap(
                 outputs=[target_class_index],
                 silent=True,
             )
+            model_prob = float(predict_fn(img_uint8[None, ...])[0, target_class_index])
 
-        raw_map = np.asarray(shap_values.values[0, :, :, :, 0], dtype=np.float32).sum(axis=-1)
+        shap_3d = np.asarray(shap_values.values[0, :, :, :, 0], dtype=np.float32)
+        raw_map = shap_3d.sum(axis=-1)
+
+        base_val = float(np.asarray(shap_values.base_values).reshape(-1)[0])
+        shap_sum = float(np.sum(shap_3d))
+        additivity_residual = abs((base_val + shap_sum) - model_prob)
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return finalize_explanation(
@@ -109,12 +119,32 @@ def explain_shap(
             original_image=original_image,
             execution_time_ms=elapsed_ms,
             configuration={
-                "shap_method": "PartitionExplainer",
+                "shap_method": "PartitionExplainer (approximate hierarchical Owen values)",
                 "masker": "Image(inpaint_telea)",
+                "channel_aggregation": "sum_over_rgb_channels",
                 "max_evals": eff_evals,
                 "batch_size": eff_batch,
                 "seed": eff_seed,
                 "device": entry.device.type,
+            },
+            attribution_type="signed_contribution",
+            spatial_transform=spatial_transform,
+            model_version=entry.registration.model_version,
+            preprocessing_spec=spec,
+            surrogate_fidelity={
+                "expected_base_value": round(base_val, 6),
+                "model_target_probability": round(model_prob, 6),
+                "attribution_sum": round(shap_sum, 6),
+                "additivity_residual": round(additivity_residual, 6),
+            },
+            scientific_limitations=[
+                "PartitionExplainer computes bounded hierarchical approximate Owen values, not exact pixel-level Shapley values.",
+                "Per-channel RGB SHAP values are summed to produce 2D spatial attribution.",
+                "Signed SHAP contributions reflect relative perturbation effects under inpaint_telea masking, not confirmed clinical lesions.",
+            ],
+            extra_raw_arrays={
+                "per_channel_shap": shap_3d,
+                "base_value": np.array([base_val], dtype=np.float32),
             },
             save_artifacts=save_artifacts,
             artifact_prefix=artifact_prefix,
@@ -128,6 +158,7 @@ def explain_shap(
             status="failed",
             explained_target_class=target_class_name,
             target_class_index=target_class_index,
+            attribution_type="signed_contribution",
             execution_time_ms=round(elapsed_ms, 2),
             error=sanitize_error_message(exc, "xai_shap"),
         )

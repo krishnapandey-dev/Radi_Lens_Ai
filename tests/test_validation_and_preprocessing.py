@@ -85,7 +85,8 @@ def test_exif_orientation_normalized() -> None:
 def test_preprocessing_outputs_and_batch_consistency(synthetic_image: Image.Image) -> None:
     for strategy in ("direct_bilinear", "resize_256_center_crop_224"):
         spec = PreprocessingSpec(resize_strategy=strategy)  # type: ignore[arg-type]
-        tensor, rgb_224 = prepare_classifier_inputs(synthetic_image, spec)
+        tensor, rgb_224, transform = prepare_classifier_inputs(synthetic_image, spec)
+        assert transform.classifier_width == 224 and transform.classifier_height == 224
         assert tensor.shape == (1, 3, 224, 224)
         assert torch.isfinite(tensor).all()
         assert rgb_224.shape == (224, 224, 3)
