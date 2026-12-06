@@ -132,6 +132,10 @@ class SuitabilityResult(BaseModel):
     outcome: SuitabilityOutcome
     permitted_to_proceed: bool
     assessment_method: str
+    verifier_model_version: str | None = None
+    verifier_weight_source: str | None = None
+    verifier_license: str | None = None
+    verifier_scores: dict[str, float] | None = None
     original_dimensions: tuple[int, int] | None = None
     assessment_dimensions: tuple[int, int] | None = None
     downsampled_for_assessment: bool = False

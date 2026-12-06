@@ -8,14 +8,29 @@ This document tracks all engineering infrastructure (`INF-*`) and scientific (`S
 
 ### INF-001 — Chest X-ray Content Identification
 - **Priority**: `HIGH`
-- **Status**: `OPEN`
-- **Affected Files**: `backend/ml/suitability.py`, `backend/ml/pipeline.py`, `backend/schemas.py`
-- **Root Cause**: Technical quality checks (intensity range, contrast, exposure, clipping, RGB channel spread) cannot reliably distinguish genuine frontal chest radiographs from unrelated grayscale images. `ConservativeUnverifiedChecker` returns `UNCERTAIN` for quality-passing grayscale inputs.
-- **Required Future Correction**:
-  - Integrate an appropriately licensed pretrained radiograph / frontal-view identification method.
-  - Evaluate frontal-view accuracy, false acceptance rate, and false rejection rate on a documented cohort.
-  - Preserve conservative default gating (`allow_uncertain_inputs=False`) until verified.
-- **Acceptance Criteria**: Verified radiograph validator separates chest X-rays from non-chest grayscale images with documented benchmarks and zero bypass paths.
+- **Status**: `PARTIALLY FIXED` *(Backlog Batch 1.1.C)*
+- **Affected Files**: `backend/ml/content_verifier.py`, `backend/ml/suitability.py`, `backend/config.py`, `backend/schemas.py`, `.env.example`, `tests/test_backlog_1_1_c_content_verifier.py`
+- **Root Cause**: Technical quality checks alone (intensity range, contrast, exposure, clipping, RGB spread) cannot separate genuine frontal chest radiographs from unsupported lateral chest views, non-chest X-rays, or unrelated grayscale images.
+- **Selected Verification Method, Source & License**:
+  - **Verifier**: `TorchXRayVisionViewVerifier` (`backend/ml/content_verifier.py`) integrated via `RadiographContentVerifier` inside `ChestXRaySuitabilityAssessor`.
+  - **Pretrained Model**: `torchxrayvision.baseline_models.xinario.ViewModel` (`xinario_chestViewSplit_resnet-50.pt`, ResNet-50, `97.8 MB` cached outside Git in `~/.torchxrayvision/models_data/`, zero additional Python dependencies beyond `torchxrayvision==1.5.7`).
+  - **Source & License**: `https://github.com/mlmed/torchxrayvision` (`xinario/chestViewSplit`, **Apache-2.0** license).
+  - **Runtime Behavior**: Thread-safe lazy CPU initialization (`RLock`), reusable `eval()` instance, XRV preprocessing (`[-1024, 1024]` grayscale normalization, `XRayCenterCrop`, `224×224` bilinear resize) operating on the `<=1024 px` bounded assessment image, explicit provenance (`verifier_model_version`, `verifier_weight_source`, `verifier_license`, `verifier_scores`), and fail-closed `UNCERTAIN` return (`VERIFIER_UNAVAILABLE_FAIL_CLOSED`) on missing weights or runtime errors.
+- **Decision Logic**:
+  - Color photographs and defective/blank/clipped inputs are deterministically `REJECTED` by pre-verifier technical checks.
+  - `REJECTED` when uncalibrated `lateral_score >= verifier_lateral_rejection_threshold` (default `0.90`).
+  - `ACCEPTED` only if server config explicitly sets `verifier_allow_auto_accept=True` (default `False`!) **and** `frontal_score >= verifier_frontal_acceptance_threshold` (default `0.95`).
+  - Otherwise `UNCERTAIN`: blocked by default (`allow_uncertain_inputs=False`), permitted only under explicit server-side research configuration (`allow_uncertain_inputs=True`), with request-level override fields rejected.
+- **Evaluation Results (`N=17` Documented Public Convenience Cohort, Cached Outside Git)**:
+  - **Frontal CXR (`4` samples: `mlmed/torchxrayvision/tests` `00000001_000.png`, `00027426_000.png`, `16747_3_1.jpg`, `covid-19-pneumonia-58-prior.jpg`)**: Uncalibrated `frontal_score = 0.9979–0.9999` (`lateral_score <= 0.0021`). Under default safe gating (`verifier_allow_auto_accept=False`): `4/4 UNCERTAIN` (intentionally blocked from ordinary inference; `0/4` falsely rejected as lateral). Under `verifier_allow_auto_accept=True` ablation: `4/4 ACCEPTED` (`0/4` false rejections).
+  - **Lateral CXR (`3` samples: Wikimedia Commons `Normal_lateral_chest_radiograph_(X-ray).jpg` CC0, `Chest_Xray_Lateral_3-8-2010.png` CC0, `Normal_lateral_chest_x-ray.jpg` CC-BY-3.0)**: Uncalibrated `lateral_score = 0.9976–1.0000`. **`3/3 REJECTED`** (`0/3` false acceptances).
+  - **Non-chest X-rays (`3` samples: Wikimedia Commons hand/ankle/knee X-rays, CC0)**: Uncalibrated `lateral_score = 0.9396–0.9797`. **`3/3 REJECTED`** (`0/3` false acceptances).
+  - **Ordinary Color Photos (`3` samples: `skimage.data` astronaut, cat, coffee, BSD/CC0)**: **`3/3 REJECTED`** by pre-verifier RGB chroma spread (`0/3` false acceptances).
+  - **Unrelated Grayscale Photos (`4` samples: `skimage.data` camera, coins, grayscale astronaut, grayscale cat)**: `3/4 REJECTED` (`sk_camera` `0.9910`, `sk_coins` `0.9934`, `sk_cat_gray` `0.9235`), `1/4 UNCERTAIN` (`sk_astronaut_gray` `frontal=0.1839, lateral=0.8161`, blocked `permitted_to_proceed=False`) — **`0/4` false acceptances** under both configs.
+- **Remaining Limitations (Why INF-001 Remains `PARTIALLY FIXED`)**:
+  - `xinario.ViewModel` is a closed-set 2-class `(Frontal, Lateral)` chest X-ray view classifier with **no** explicit non-chest-radiograph or natural-photograph class; non-chest radiographs (e.g., AP abdomen/pelvis) or out-of-distribution grayscale images outside this small `N=17` sample could still receive a high `Frontal` score.
+  - Softmax scores are uncalibrated (`calibration` not established), and `N=17` is a small convenience evaluation cohort that cannot prove broad generalization or clinical suitability.
+  - Therefore **automatic acceptance remains disabled by default (`verifier_allow_auto_accept=False`)** until a validated multi-domain chest-vs-non-chest radiograph discriminator is integrated and benchmarked on a larger labeled cohort.
 
 ### INF-002 — Incomplete Model Reference Release
 - **Priority**: `MEDIUM`
