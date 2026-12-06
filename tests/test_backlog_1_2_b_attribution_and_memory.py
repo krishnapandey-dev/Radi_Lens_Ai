@@ -56,6 +56,7 @@ def test_sci004_attribution_proxy_works_without_artifact_persistence_and_matches
             compute_attribution_proxy=True,
             is_synthetic_test_input=True,
         ),
+    trusted_reviewed_input=True,
     )
 
     # Ensure pipeline does not touch np.load when save_artifacts=False
@@ -78,6 +79,7 @@ def test_sci004_attribution_proxy_works_without_artifact_persistence_and_matches
             compute_attribution_proxy=True,
             is_synthetic_test_input=True,
         ),
+    trusted_reviewed_input=True,
     )
 
     assert resp_saved.status == "success"
@@ -100,6 +102,7 @@ def test_sci004_attribution_proxy_works_without_artifact_persistence_and_matches
             compute_attribution_proxy=True,
             is_synthetic_test_input=True,
         ),
+    trusted_reviewed_input=True,
     )
     assert "attribution_proxy" in resp_no_seg.operations_summary["skipped"]
     assert any("attribution coverage proxy unavailable" in w for w in resp_no_seg.warnings)
@@ -132,6 +135,7 @@ def test_sci004_artifact_save_failure_preserves_attribution_proxy_calculation(
             compute_attribution_proxy=True,
             is_synthetic_test_input=True,
         ),
+    trusted_reviewed_input=True,
     )
 
     import backend.ml.explainability as explain_mod
@@ -153,6 +157,7 @@ def test_sci004_artifact_save_failure_preserves_attribution_proxy_calculation(
             compute_attribution_proxy=True,
             is_synthetic_test_input=True,
         ),
+    trusted_reviewed_input=True,
     )
 
     assert with_io_err.status == "success"

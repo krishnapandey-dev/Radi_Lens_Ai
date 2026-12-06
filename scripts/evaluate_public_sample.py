@@ -17,6 +17,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from backend.config import EngineConfig
 from backend.ml.pipeline import RadiLensPipeline
+from backend.ml.security import sanitize_error_message
 from backend.schemas import AnalysisMode, AnalysisRequest, ModelId, XAITechnique
 
 
@@ -141,6 +142,8 @@ def validate_manifest_and_files(
     base_dir = manifest_path.resolve().parent
     resolved_paths: list[Path] = []
     errors: list[str] = []
+    seen_paths: set[Path] = set()
+    seen_hashes: set[str] = set()
 
     for entry in manifest.images:
         candidate = (base_dir / entry.relative_path).resolve()
@@ -154,7 +157,16 @@ def validate_manifest_and_files(
             errors.append(f"Missing evaluation image: {entry.relative_path}")
             continue
 
-        actual_sha = _sha256_file(candidate)
+        if candidate in seen_paths or entry.sha256 in seen_hashes:
+            errors.append(f"Duplicate evaluation image: {entry.relative_path}")
+            continue
+        seen_paths.add(candidate)
+        seen_hashes.add(entry.sha256)
+        try:
+            actual_sha = _sha256_file(candidate)
+        except OSError as exc:
+            errors.append(sanitize_error_message(exc, "evaluation_image_read"))
+            continue
         if actual_sha != entry.sha256:
             errors.append(
                 f"Checksum mismatch for {entry.relative_path}: expected {entry.sha256}, got {actual_sha}"
@@ -168,10 +180,30 @@ def validate_manifest_and_files(
     return manifest, resolved_paths, []
 
 
+def _artifact_exists(uri: str | None, cfg: EngineConfig) -> bool:
+    if not uri:
+        return False
+    try:
+        output_root = Path(cfg.outputs_dir).resolve()
+        if uri.startswith("local://outputs/"):
+            path = output_root / uri[len("local://outputs/"):]
+        elif uri.startswith("local://"):
+            path = PROJECT_ROOT / uri[len("local://"):]
+        else:
+            path = Path(uri)
+        path = path.resolve()
+        path.relative_to(output_root)
+        return path.is_file()
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
 def run_public_evaluation(
     manifest_path: Path,
     pipeline: RadiLensPipeline | None = None,
     output_path: Path | None = None,
+    *,
+    reviewed_inputs: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     """Validate manifest, run configured pipeline evaluations, and return (exit_code, report)."""
     manifest, image_paths, validation_errors = validate_manifest_and_files(manifest_path)
@@ -199,7 +231,7 @@ def run_public_evaluation(
                 device_preference="cpu",
                 cache_models=True,
                 max_cached_models=4,
-                allow_uncertain_inputs=manifest.allow_uncertain_inputs,
+                allow_uncertain_inputs=manifest.allow_uncertain_inputs and reviewed_inputs is True,
                 max_explanation_combinations=max(4, min(16, max_combo)),
                 max_estimated_xai_workload_units=5000,
                 lime_num_samples=60,
@@ -228,6 +260,8 @@ def run_public_evaluation(
     failed_model_xai_combinations = 0
     missing_or_failed_artifacts: list[str] = []
     image_reports: list[dict[str, Any]] = []
+    missing_or_failed_operations: list[str] = []
+    prepared = []
 
     for entry_cfg, img_path in zip(manifest.images, image_paths):
         eff_mode = entry_cfg.mode or manifest.default_mode
@@ -266,7 +300,7 @@ def run_public_evaluation(
                 explanations=eff_exps,
                 run_segmentation=eff_run_seg,
                 save_artifacts=eff_save_artifacts,
-                compute_attribution_proxy=eff_proxy and eff_mode != AnalysisMode.QUICK,
+                compute_attribution_proxy=eff_proxy,
                 attribution_proxy_threshold=0.5,
                 is_synthetic_test_input=False,
             )
@@ -279,8 +313,36 @@ def run_public_evaluation(
             }
             return 2, report
 
-        resp = active_pipeline.analyze(img_path, request=req)
+        if eff_proxy and (not eff_run_seg or not eff_exps):
+            return 2, {"status": "invalid_configuration", "exit_code": 2,
+                       "errors": [f"Attribution proxy requires segmentation and XAI: {entry_cfg.relative_path}"]}
+        prepared.append((entry_cfg, img_path, req, eff_models, eff_exps, eff_save_artifacts, img_expected_combos))
+
+    for entry_cfg, img_path, req, eff_models, eff_exps, eff_save_artifacts, img_expected_combos in prepared:
         processed_images += 1
+        try:
+            resp = active_pipeline.analyze(img_path, request=req, trusted_reviewed_input=reviewed_inputs)
+        except Exception as exc:
+            failed_analyses += 1
+            failed_model_xai_combinations += img_expected_combos
+            missing_or_failed_operations.append(f"{entry_cfg.relative_path}:analysis_exception")
+            image_reports.append({"relative_path": entry_cfg.relative_path, "status": "failed",
+                                  "errors": [sanitize_error_message(exc, "public_evaluation")],
+                                  "expected_model_xai_combinations": img_expected_combos,
+                                  "completed_model_xai_combinations": 0,
+                                  "failed_model_xai_combinations": img_expected_combos})
+            continue
+
+        image_missing = []
+        if req.run_segmentation and (resp.segmentation is None or resp.segmentation.status != "success"):
+            image_missing.append("segmentation")
+        if req.compute_attribution_proxy and (
+            resp.severity is None or resp.severity.attribution_proxy is None
+            or "attribution_proxy" not in resp.operations_summary.get("executed", [])
+        ):
+            image_missing.append("attribution_proxy")
+        missing_or_failed_operations.extend(f"{entry_cfg.relative_path}:{op}" for op in image_missing)
+        artifacts_before = len(missing_or_failed_artifacts)
 
         exp_by_pair = {(e.model_id, e.technique): e for e in resp.explanations}
         img_completed_combos = 0
@@ -299,7 +361,7 @@ def run_public_evaluation(
                         required_paths = [exp.heatmap_path, exp.overlay_path, exp.raw_artifact_path]
                         if exp.attribution_type == "signed_contribution":
                             required_paths.extend([exp.positive_map_path, exp.negative_map_path])
-                        if any(not p or not Path(p).is_file() for p in required_paths):
+                        if any(not _artifact_exists(p, cfg) for p in required_paths):
                             missing_or_failed_artifacts.append(
                                 f"{entry_cfg.relative_path}:{m.value}:{tech.value}:missing_file"
                             )
@@ -315,6 +377,8 @@ def run_public_evaluation(
             resp.status == "success"
             and all_preds_ok
             and img_completed_combos == img_expected_combos
+            and not image_missing
+            and len(missing_or_failed_artifacts) == artifacts_before
         )
         if image_ok:
             successful_analyses += 1
@@ -355,8 +419,8 @@ def run_public_evaluation(
                         "mean_abs_score": e.mean_abs_score,
                         "surrogate_fidelity": e.surrogate_fidelity,
                         "quality_metrics": e.quality_metrics,
-                        "overlay_exists": bool(e.overlay_path and Path(e.overlay_path).is_file()),
-                        "raw_npz_exists": bool(e.raw_artifact_path and Path(e.raw_artifact_path).is_file()),
+                        "overlay_exists": _artifact_exists(e.overlay_path, cfg),
+                        "raw_npz_exists": _artifact_exists(e.raw_artifact_path, cfg),
                     }
                     for e in resp.explanations
                 ],
@@ -367,6 +431,7 @@ def run_public_evaluation(
                 "total_latency_ms": resp.total_latency_ms,
                 "errors": resp.errors,
                 "warnings": resp.warnings,
+                "missing_or_failed_operations": image_missing,
             }
         )
 
@@ -376,6 +441,7 @@ def run_public_evaluation(
         or skipped_analyses > 0
         or completed_model_xai_combinations < expected_model_xai_combinations
         or len(missing_or_failed_artifacts) > 0
+        or bool(missing_or_failed_operations)
     )
     exit_code = 1 if has_failures else 0
     overall_status = "failed_or_partial" if has_failures else "success"
@@ -400,6 +466,7 @@ def run_public_evaluation(
             "completed_model_xai_combinations": completed_model_xai_combinations,
             "failed_model_xai_combinations": failed_model_xai_combinations,
             "missing_or_failed_artifacts": missing_or_failed_artifacts,
+            "missing_or_failed_operations": missing_or_failed_operations,
         },
         "limitations": [
             "Convenience evaluation sample only; sample size and class balance cannot establish clinical accuracy or population generalization.",
@@ -430,8 +497,9 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional path to write the JSON evaluation report.",
     )
+    parser.add_argument("--confirm-reviewed-frontal-cohort", action="store_true", help="Trusted operator reviewed all inputs as frontal CXRs for research.")
     args = parser.parse_args(argv)
-    exit_code, report = run_public_evaluation(manifest_path=args.manifest, output_path=args.output)
+    exit_code, report = run_public_evaluation(manifest_path=args.manifest, output_path=args.output, reviewed_inputs=args.confirm_reviewed_frontal_cohort)
     print(json.dumps(report, indent=2))
     return exit_code
 

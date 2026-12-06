@@ -208,7 +208,7 @@ def test_sci002_unauthorized_preprocessing_override_rejected_before_model_load(
         save_artifacts=False,
         is_synthetic_test_input=True,
     )
-    resp = pipeline.analyze(synthetic_png_bytes, req)
+    resp = pipeline.analyze(synthetic_png_bytes, req, trusted_reviewed_input=True)
     assert resp.status == "failed"
     assert resp.predictions == {}
     assert "request_validation" in resp.operations_summary["failed"]
@@ -245,6 +245,7 @@ def test_sci002_authorized_trusted_override_executes_and_records_provenance(
             save_artifacts=False,
             is_synthetic_test_input=True,
         ),
+    trusted_reviewed_input=True,
     )
 
     assert resp.status == "success"
@@ -308,6 +309,7 @@ def test_sci002_invalid_normalization_dimensions_and_false_provenance_rejected(
                 run_segmentation=False,
                 save_artifacts=False,
             ),
+        trusted_reviewed_input=True,
         )
         assert resp.status == "failed"
         assert "request_validation" in resp.operations_summary["failed"]

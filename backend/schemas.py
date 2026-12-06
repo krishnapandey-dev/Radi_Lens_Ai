@@ -421,6 +421,8 @@ class AnalysisRequest(BaseModel):
             )
 
         if self.mode == AnalysisMode.QUICK:
+            if self.compute_attribution_proxy:
+                raise ValueError("Quick mode does not support compute_attribution_proxy.")
             if self.model_ids is not None and len(self.model_ids) != 1:
                 raise ValueError(
                     "Quick mode executes a single classifier; provide at most one model in model_ids or use comparative mode."

@@ -302,7 +302,7 @@ class _MockEvalPipeline:
         self.fail_on_filename = fail_on_filename
         self.drop_artifact = drop_artifact
 
-    def analyze(self, image_source: Path, request=None) -> AnalysisResponse:
+    def analyze(self, image_source: Path, request=None, *, trusted_reviewed_input=False) -> AnalysisResponse:
         name = Path(image_source).name
         failed = self.fail_on_filename == name
         exps: list[ExplanationResult] = []
@@ -449,3 +449,35 @@ def test_sci008_valid_and_failing_mock_evaluations_report_accurate_summaries_and
     code_art, rep_art = run_public_evaluation(manifest_path, pipeline=missing_art_pipe, output_path=out_report)  # type: ignore[arg-type]
     assert code_art == 1
     assert len(rep_art["summary"]["missing_or_failed_artifacts"]) == 6
+
+
+def test_final_evaluation_rejects_missing_required_operations_and_exceptions(tmp_path):
+    sha = _write_test_png(tmp_path / "x.png")
+    manifest = tmp_path / "manifest.json"
+    obj = {"dataset_name": "unit", "source": "unit", "license": "CC0",
+           "expected_models": ["resnet18"], "default_mode": "detailed",
+           "default_explanations": ["gradcam"], "default_run_segmentation": True,
+           "default_compute_attribution_proxy": True, "default_save_artifacts": False,
+           "images": [{"relative_path": "x.png", "sha256": sha,
+                       "potential_training_overlap": "none"}]}
+    manifest.write_text(json.dumps(obj))
+    cfg = EngineConfig(outputs_dir=tmp_path / "outputs")
+    pipe = _MockEvalPipeline(cfg)
+    code, rep = run_public_evaluation(manifest, pipeline=pipe, output_path=tmp_path / "result.json")
+    assert code == 1
+    assert rep["summary"]["failed_analyses"] == 1
+    assert rep["summary"]["missing_or_failed_operations"] == ["x.png:segmentation", "x.png:attribution_proxy"]
+    class Broken(_MockEvalPipeline):
+        def analyze(self, *args, **kwargs):
+            raise RuntimeError("mock crash")
+    code, rep = run_public_evaluation(manifest, pipeline=Broken(cfg), output_path=tmp_path / "result.json")
+    assert code == 1 and rep["summary"]["failed_analyses"] == 1
+    assert rep["summary"]["processed_images"] == 1
+    assert rep["summary"]["failed_model_xai_combinations"] == 1
+    obj["default_mode"] = "quick"
+    manifest.write_text(json.dumps(obj))
+    code, _ = run_public_evaluation(manifest, pipeline=pipe)
+    assert code == 2
+    obj["images"].append(dict(obj["images"][0]))
+    manifest.write_text(json.dumps(obj))
+    assert validate_manifest_and_files(manifest)[0] is None

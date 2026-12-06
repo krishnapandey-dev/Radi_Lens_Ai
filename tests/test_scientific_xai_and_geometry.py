@@ -268,6 +268,7 @@ def test_attribution_coverage_proxy_remains_separate_from_clinical_severity(
             attribution_proxy_threshold=0.5,
             is_synthetic_test_input=True,
         ),
+    trusted_reviewed_input=True,
     )
     assert resp.status == "success"
     assert resp.severity is not None
