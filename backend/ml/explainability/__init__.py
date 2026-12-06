@@ -320,6 +320,7 @@ def run_cam_explanation(
                     with cam_cls(model=entry.model, target_layers=entry.target_layers) as cam:
                         grayscale_cam = cam(input_tensor=tensor, targets=targets)[0]
                 entry.model.zero_grad(set_to_none=True)
+                del cam, tensor, targets
 
         raw_map = np.asarray(grayscale_cam, dtype=np.float32)
         if not np.isfinite(raw_map).all():

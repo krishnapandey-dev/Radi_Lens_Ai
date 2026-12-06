@@ -135,6 +135,166 @@ class RadiLensPipeline:
             )
         raise ValueError(f"Unsupported XAI technique: {technique}")
 
+    def _execute_single_model(
+        self,
+        model_id: str,
+        classifier_pil,
+        original_img,
+        validation: ValidationResult,
+        used_lung_focused: bool,
+        actual_input_used: str,
+        techniques: list[XAITechnique],
+        req: AnalysisRequest,
+        budget: dict[str, int],
+        req_id: str,
+        capture_proxy_candidate: bool,
+    ) -> tuple[
+        ModelPrediction,
+        list[ExplanationResult],
+        tuple[ExplanationResult, np.ndarray, SpatialTransform] | None,
+        list[str],
+        list[str],
+        list[str],
+        list[str],
+        list[str],
+    ]:
+        """Execute one classifier and its explanations in an isolated stack frame.
+
+        Ensures all strong references to `entry`, `entry.model`, intermediate tensors, and
+        exception tracebacks are released upon return before the next checkpoint is loaded.
+        """
+        model_explanations: list[ExplanationResult] = []
+        model_errors: list[str] = []
+        model_warnings: list[str] = []
+        executed_ops: list[str] = []
+        failed_ops: list[str] = []
+        skipped_ops: list[str] = []
+        proxy_candidate: tuple[ExplanationResult, np.ndarray, SpatialTransform] | None = None
+
+        entry: LoadedModelEntry | None = None
+        tensor = None
+        rgb_224 = None
+        pred: ModelPrediction | None = None
+
+        try:
+            with self.registry.acquire_model(model_id) as acquired:
+                entry = acquired
+                spec = entry.registration.preprocessing
+                if req.preprocessing_override:
+                    override = req.preprocessing_override.get(ModelId(model_id))
+                    if override is not None:
+                        spec = override
+
+                tensor, rgb_224, spatial_transform = prepare_classifier_inputs(
+                    classifier_pil,
+                    spec,
+                    encoded_width=validation.encoded_width,
+                    encoded_height=validation.encoded_height,
+                    exif_transposed=validation.exif_transposed,
+                )
+                pred = predict_single(
+                    entry=entry,
+                    input_tensor=tensor,
+                    used_lung_focused_input=used_lung_focused,
+                    actual_input_used=actual_input_used,
+                    preprocessing_spec=spec,
+                )
+
+                if pred.status == "success":
+                    executed_ops.append(f"classification:{model_id}")
+                    if req.target_class_index is not None:
+                        target_idx = req.target_class_index
+                    else:
+                        target_idx = entry.metadata.class_to_index.get(
+                            pred.predicted_class or "PNEUMONIA",
+                            1,
+                        )
+
+                    for tech in techniques:
+                        try:
+                            exp = self._run_explanation(
+                                technique=tech,
+                                entry=entry,
+                                input_tensor=tensor,
+                                rgb_224=rgb_224,
+                                original_image=original_img,
+                                target_class_index=target_idx,
+                                spatial_transform=spatial_transform,
+                                preprocessing_spec=spec,
+                                request=req,
+                                budget=budget,
+                                request_id=req_id,
+                            )
+                        except Exception as xai_exc:
+                            exp = ExplanationResult(
+                                model_id=model_id,
+                                technique=tech,
+                                status="failed",
+                                explained_target_class=entry.metadata.class_names[target_idx],
+                                target_class_index=target_idx,
+                                error=sanitize_error_message(xai_exc, f"xai_{model_id}_{tech.value}"),
+                            )
+                        model_explanations.append(exp)
+                        if exp.status == "success":
+                            executed_ops.append(f"xai:{model_id}:{tech.value}")
+                            if "artifact_save_error" in exp.configuration:
+                                model_warnings.append(
+                                    f"xai[{model_id}:{tech.value}] artifact save skipped: "
+                                    f"{exp.configuration['artifact_save_error']}"
+                                )
+                            if (
+                                capture_proxy_candidate
+                                and proxy_candidate is None
+                                and exp.raw_artifact_path is not None
+                            ):
+                                try:
+                                    with np.load(exp.raw_artifact_path) as data:
+                                        proxy_candidate = (
+                                            exp,
+                                            np.array(data["raw_map_classifier_space"], copy=True),
+                                            spatial_transform,
+                                        )
+                                except Exception:
+                                    pass
+                        else:
+                            failed_ops.append(f"xai:{model_id}:{tech.value}")
+                            model_errors.append(f"xai[{model_id}:{tech.value}]: {exp.error}")
+                else:
+                    failed_ops.append(f"classification:{model_id}")
+                    model_errors.append(f"classification[{model_id}]: {pred.error}")
+                    for tech in techniques:
+                        skipped_ops.append(f"xai:{model_id}:{tech.value}")
+        except Exception as exc:
+            err_msg = sanitize_error_message(exc, f"model_execution_{model_id}")
+            model_errors.append(f"classification[{model_id}]: {err_msg}")
+            failed_ops.append(f"classification:{model_id}")
+            pred = ModelPrediction(
+                model_id=model_id,
+                architecture=model_id,
+                status="failed",
+                used_lung_focused_input=used_lung_focused,
+                actual_input_used=actual_input_used,
+                error=err_msg,
+            )
+            for tech in techniques:
+                skipped_ops.append(f"xai:{model_id}:{tech.value}")
+        finally:
+            entry = None
+            tensor = None
+            rgb_224 = None
+
+        assert pred is not None
+        return (
+            pred,
+            model_explanations,
+            proxy_candidate,
+            model_errors,
+            model_warnings,
+            executed_ops,
+            failed_ops,
+            skipped_ops,
+        )
+
     def analyze(
         self,
         image_source: Path | str | bytes,
@@ -322,110 +482,37 @@ class RadiLensPipeline:
         first_proxy_candidate: tuple[ExplanationResult, np.ndarray, SpatialTransform] | None = None
 
         for model_id in requested_models:
-            try:
-                with self.registry.acquire_model(model_id) as entry:
-                    spec = entry.registration.preprocessing
-                    if req.preprocessing_override:
-                        override = req.preprocessing_override.get(ModelId(model_id))
-                        if override is not None:
-                            spec = override
-
-                    tensor, rgb_224, spatial_transform = prepare_classifier_inputs(
-                        classifier_pil,
-                        spec,
-                        encoded_width=validation.encoded_width,
-                        encoded_height=validation.encoded_height,
-                        exif_transposed=validation.exif_transposed,
-                    )
-                    pred = predict_single(
-                        entry=entry,
-                        input_tensor=tensor,
-                        used_lung_focused_input=used_lung_focused,
-                        actual_input_used=actual_input_used,
-                        preprocessing_spec=spec,
-                    )
-                    predictions[model_id] = pred
-
-                    if pred.status == "success":
-                        ops["executed"].append(f"classification:{model_id}")
-                        if req.target_class_index is not None:
-                            target_idx = req.target_class_index
-                        else:
-                            target_idx = entry.metadata.class_to_index.get(
-                                pred.predicted_class or "PNEUMONIA",
-                                1,
-                            )
-
-                        for tech in techniques:
-                            try:
-                                exp = self._run_explanation(
-                                    technique=tech,
-                                    entry=entry,
-                                    input_tensor=tensor,
-                                    rgb_224=rgb_224,
-                                    original_image=original_img,
-                                    target_class_index=target_idx,
-                                    spatial_transform=spatial_transform,
-                                    preprocessing_spec=spec,
-                                    request=req,
-                                    budget=budget,
-                                    request_id=req_id,
-                                )
-                            except Exception as xai_exc:
-                                exp = ExplanationResult(
-                                    model_id=model_id,
-                                    technique=tech,
-                                    status="failed",
-                                    explained_target_class=entry.metadata.class_names[target_idx],
-                                    target_class_index=target_idx,
-                                    error=sanitize_error_message(xai_exc, f"xai_{model_id}_{tech.value}"),
-                                )
-                            explanations.append(exp)
-                            if exp.status == "success":
-                                ops["executed"].append(f"xai:{model_id}:{tech.value}")
-                                if "artifact_save_error" in exp.configuration:
-                                    warnings.append(
-                                        f"xai[{model_id}:{tech.value}] artifact save skipped: "
-                                        f"{exp.configuration['artifact_save_error']}"
-                                    )
-                                if (
-                                    req.compute_attribution_proxy
-                                    and first_proxy_candidate is None
-                                    and exp.raw_artifact_path is not None
-                                ):
-                                    try:
-                                        with np.load(exp.raw_artifact_path) as data:
-                                            first_proxy_candidate = (
-                                                exp,
-                                                data["raw_map_classifier_space"],
-                                                spatial_transform,
-                                            )
-                                    except Exception:
-                                        pass
-                            else:
-                                ops["failed"].append(f"xai:{model_id}:{tech.value}")
-                                errors.append(f"xai[{model_id}:{tech.value}]: {exp.error}")
-                    else:
-                        ops["failed"].append(f"classification:{model_id}")
-                        errors.append(f"classification[{model_id}]: {pred.error}")
-                        for tech in techniques:
-                            ops["skipped"].append(f"xai:{model_id}:{tech.value}")
-
-                    del tensor, rgb_224
-            except Exception as exc:
-                err_msg = sanitize_error_message(exc, f"model_execution_{model_id}")
-                errors.append(f"classification[{model_id}]: {err_msg}")
-                ops["failed"].append(f"classification:{model_id}")
-                predictions[model_id] = ModelPrediction(
-                    model_id=model_id,
-                    architecture=model_id,
-                    status="failed",
-                    used_lung_focused_input=used_lung_focused,
-                    actual_input_used=actual_input_used,
-                    error=err_msg,
-                )
-                for tech in techniques:
-                    ops["skipped"].append(f"xai:{model_id}:{tech.value}")
+            (
+                pred,
+                model_exps,
+                proxy_cand,
+                m_errs,
+                m_warns,
+                m_exec,
+                m_fail,
+                m_skip,
+            ) = self._execute_single_model(
+                model_id=model_id,
+                classifier_pil=classifier_pil,
+                original_img=original_img,
+                validation=validation,
+                used_lung_focused=used_lung_focused,
+                actual_input_used=actual_input_used,
+                techniques=techniques,
+                req=req,
+                budget=budget,
+                req_id=req_id,
+                capture_proxy_candidate=(req.compute_attribution_proxy and first_proxy_candidate is None),
+            )
+            predictions[model_id] = pred
+            explanations.extend(model_exps)
+            if first_proxy_candidate is None and proxy_cand is not None:
+                first_proxy_candidate = proxy_cand
+            errors.extend(m_errs)
+            warnings.extend(m_warns)
+            ops["executed"].extend(m_exec)
+            ops["failed"].extend(m_fail)
+            ops["skipped"].extend(m_skip)
 
             if not self.config.cache_models or self.config.max_cached_models == 0:
                 gc.collect()

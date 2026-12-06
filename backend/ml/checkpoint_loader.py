@@ -116,7 +116,6 @@ def inspect_checkpoint(
     if instantiated_model is not None:
         total_params, trainable_params, buffer_elements = count_model_parameters(instantiated_model)
     else:
-        # Fallback estimate excluding tracked integer counters when no model is passed
         total_params = sd_elements
         trainable_params = None
         buffer_elements = None
@@ -148,6 +147,7 @@ def inspect_checkpoint(
         tensor_count=len(state_dict),
         all_tensors_finite=all_finite,
     )
+    del raw_obj
     return metadata, state_dict
 
 

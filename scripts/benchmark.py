@@ -10,7 +10,10 @@ import platform
 import resource
 import subprocess
 import sys
+import threading
 import time
+import weakref
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -128,10 +131,139 @@ def _run_isolated_comparative_worker(cache_models: bool) -> dict:
     }
 
 
+def _run_uncached_transition_worker() -> dict:
+    """Measure uncached model transition RSS, weakref releases, and repeated-run memory."""
+    synth_img = build_synthetic_xray(512, 512)
+    buf = io.BytesIO()
+    synth_img.save(buf, format="PNG")
+    synth_bytes = buf.getvalue()
+
+    cfg = EngineConfig(
+        device_preference="cpu",
+        cache_models=False,
+        max_cached_models=0,
+        allow_uncertain_inputs=True,
+    )
+    registry = ModelRegistry(config=cfg)
+    orig_load = registry._load_fresh_entry
+    proc = psutil.Process(os.getpid())
+
+    prior_refs: list[tuple[str, weakref.ref]] = []
+    transitions: list[dict] = []
+
+    def _spy_load(model_id: str, device_override: str | None = None):
+        gc.collect()
+        alive_before = [pid for pid, ref in prior_refs if ref() is not None]
+        rss_before = rss_mb(proc)
+        entry, key = orig_load(model_id, device_override=device_override)
+        prior_refs.append((model_id, weakref.ref(entry.model)))
+        transitions.append(
+            {
+                "loading_model": model_id,
+                "previous_models_alive": alive_before,
+                "rss_before_load_mb": rss_before,
+                "rss_after_load_mb": rss_mb(proc),
+            }
+        )
+        return entry, key
+
+    registry._load_fresh_entry = _spy_load  # type: ignore[method-assign]
+    pipeline = RadiLensPipeline(config=cfg, registry=registry)
+    req = AnalysisRequest(
+        mode=AnalysisMode.COMPARATIVE,
+        model_ids=[ModelId.RESNET18, ModelId.DENSENET121, ModelId.VGG16, ModelId.DAVIT_TINY],
+        explanations=[XAITechnique.GRADCAM],
+        run_segmentation=False,
+        save_artifacts=False,
+        is_synthetic_test_input=True,
+    )
+
+    t0 = time.perf_counter()
+    resp1 = pipeline.analyze(synth_bytes, req)
+    run1_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    gc.collect()
+    run1_end_rss = rss_mb(proc)
+
+    t1 = time.perf_counter()
+    resp2 = pipeline.analyze(synth_bytes, req)
+    run2_ms = round((time.perf_counter() - t1) * 1000.0, 2)
+    gc.collect()
+    run2_end_rss = rss_mb(proc)
+
+    alive_after = [pid for pid, ref in prior_refs if ref() is not None]
+    return {
+        "run1_status": resp1.status,
+        "run2_status": resp2.status,
+        "run1_ms": run1_ms,
+        "run2_ms": run2_ms,
+        "run1_end_rss_mb": run1_end_rss,
+        "run2_end_rss_mb": run2_end_rss,
+        "peak_rss_mb": child_peak_rss_mb(),
+        "models_alive_at_end": alive_after,
+        "transitions": transitions,
+    }
+
+
+def _run_concurrent_singleflight_worker() -> dict:
+    """Measure concurrent cold-start single-flight loading for the same model key."""
+    cfg = EngineConfig(
+        device_preference="cpu",
+        cache_models=True,
+        max_cached_models=2,
+        cache_wait_timeout_seconds=15.0,
+    )
+    registry = ModelRegistry(config=cfg)
+    orig_load = registry._load_fresh_entry
+    load_count = {"resnet18": 0}
+    count_lock = threading.Lock()
+    observed_cache_sizes: list[int] = []
+
+    def _spy_load(model_id: str, device_override: str | None = None):
+        with count_lock:
+            load_count[model_id] = load_count.get(model_id, 0) + 1
+        return orig_load(model_id, device_override=device_override)
+
+    registry._load_fresh_entry = _spy_load  # type: ignore[method-assign]
+    num_threads = 6
+    barrier = threading.Barrier(num_threads)
+
+    def _worker(_idx: int) -> int:
+        barrier.wait(timeout=10.0)
+        with registry.acquire_model("resnet18") as entry:
+            observed_cache_sizes.append(len(registry.cached_model_ids()))
+            return id(entry.model)
+
+    proc = psutil.Process(os.getpid())
+    t0 = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=num_threads) as pool:
+        model_ids = list(pool.map(_worker, range(num_threads)))
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    return {
+        "concurrent_threads": num_threads,
+        "target_model": "resnet18",
+        "actual_checkpoint_loads": load_count["resnet18"],
+        "distinct_model_instances": len(set(model_ids)),
+        "max_observed_cache_size": max(observed_cache_sizes) if observed_cache_sizes else 0,
+        "final_cached_models": registry.cached_model_ids(),
+        "final_active_leases": registry.active_lease_count("resnet18"),
+        "final_inflight_keys": registry.inflight_load_keys(),
+        "elapsed_ms": elapsed_ms,
+        "end_rss_mb": rss_mb(proc),
+        "peak_rss_mb": child_peak_rss_mb(),
+    }
+
+
 def main() -> int:
     if len(sys.argv) == 3 and sys.argv[1] == "--worker-comparative":
         cache_flag = sys.argv[2].lower() == "true"
         print(json.dumps(_run_isolated_comparative_worker(cache_flag)))
+        return 0
+    if len(sys.argv) == 2 and sys.argv[1] == "--worker-uncached-transitions":
+        print(json.dumps(_run_uncached_transition_worker()))
+        return 0
+    if len(sys.argv) == 2 and sys.argv[1] == "--worker-concurrent-singleflight":
+        print(json.dumps(_run_concurrent_singleflight_worker()))
         return 0
 
     proc = psutil.Process(os.getpid())
@@ -276,6 +408,18 @@ def main() -> int:
     cached_comparative = json.loads(cached_proc_out)
     uncached_comparative = json.loads(uncached_proc_out)
 
+    # 4. Backlog 1.1.A lifecycle transition memory & single-flight concurrency benchmarks
+    uncached_transitions_out = subprocess.check_output(
+        [sys.executable, __file__, "--worker-uncached-transitions"],
+        text=True,
+    )
+    concurrent_singleflight_out = subprocess.check_output(
+        [sys.executable, __file__, "--worker-concurrent-singleflight"],
+        text=True,
+    )
+    uncached_transitions = json.loads(uncached_transitions_out)
+    concurrent_singleflight = json.loads(concurrent_singleflight_out)
+
     report = {
         "machine": get_machine_info(),
         "baseline_rss_mb": baseline_rss,
@@ -297,6 +441,10 @@ def main() -> int:
             "comparative_cached": cached_comparative,
             "comparative_uncached": uncached_comparative,
         },
+        "backlog_1_1_a": {
+            "uncached_transitions_and_repeated": uncached_transitions,
+            "concurrent_same_model_singleflight": concurrent_singleflight,
+        },
         "xai_budget_note": "LIME num_samples=60; SHAP PartitionExplainer max_evals=32, batch_size=8; XAI loop includes save_artifacts=True (.png overlays + compressed .npz).",
     }
 
@@ -304,6 +452,20 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / "phase1_2_cpu_benchmark.json"
     out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    backlog_out_path = out_dir / "backlog_1_1_a_benchmark.json"
+    backlog_out_path.write_text(
+        json.dumps(
+            {
+                "machine": report["machine"],
+                "comparative_cached": cached_comparative,
+                "comparative_uncached": uncached_comparative,
+                "uncached_transitions_and_repeated": uncached_transitions,
+                "concurrent_same_model_singleflight": concurrent_singleflight,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
     print(json.dumps(report, indent=2))
     return 0
 

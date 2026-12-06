@@ -1,12 +1,13 @@
-"""Centralized model registry with LRU bounds, lease protection, and serialized execution locks."""
+"""Thread-safe model registry with single-flight loading, strict LRU bounds, and lease protection."""
 
 from __future__ import annotations
 
+import time
 from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from threading import RLock
+from threading import Condition, Event, RLock
 from typing import Callable, Iterator
 
 import torch
@@ -20,6 +21,10 @@ from backend.ml.architectures import (
 )
 from backend.ml.checkpoint_loader import inspect_checkpoint, load_strict_model
 from backend.schemas import CheckpointMetadata, PreprocessingSpec
+
+
+class CacheCapacityError(RuntimeError):
+    """Raised when model cache capacity is exhausted by active execution leases."""
 
 
 @dataclass(frozen=True)
@@ -46,6 +51,16 @@ class LoadedModelEntry:
     device: torch.device
     target_layers: list[nn.Module] = field(default_factory=list)
     exec_lock: RLock = field(default_factory=RLock)
+
+
+@dataclass
+class _InFlightLoad:
+    """Synchronization primitive for single-flight checkpoint loading."""
+
+    event: Event = field(default_factory=Event)
+    entry: LoadedModelEntry | None = None
+    actual_key: str | None = None
+    error: BaseException | None = None
 
 
 DEFAULT_REGISTRATIONS: dict[str, ModelRegistration] = {
@@ -118,7 +133,16 @@ DEFAULT_REGISTRATIONS: dict[str, ModelRegistration] = {
 
 
 class ModelRegistry:
-    """Thread-safe model registry with single-instance caching, LRU eviction, and lease protection."""
+    """Thread-safe model registry with single-flight loading, strict LRU capacity, and active leases.
+
+    Ownership semantics:
+    - `acquire_model()` grants a protected execution lease preventing LRU eviction or immediate
+      unload while inference or XAI is running. Production inference must use `acquire_model()`.
+    - `get_model()` returns a direct cached reference without an active lease (intended for
+      single-threaded scripts/tests; cached entries remain subject to subsequent LRU eviction).
+    - When `cache_models=False` or `max_cached_models=0`, entries are uncached and owned solely by
+      the caller/lease context.
+    """
 
     def __init__(
         self,
@@ -129,11 +153,13 @@ class ModelRegistry:
         self.config = config or get_default_config()
         self._registrations = dict(registrations or DEFAULT_REGISTRATIONS)
         self._verify_checksum = verify_checksum
+        self._lock = RLock()
+        self._cond = Condition(self._lock)
         self._cache: OrderedDict[str, LoadedModelEntry] = OrderedDict()
         self._metadata_cache: dict[str, CheckpointMetadata] = {}
+        self._inflight: dict[str, _InFlightLoad] = {}
         self._active_leases: dict[str, int] = {}
         self._pending_eviction: set[str] = set()
-        self._lock = RLock()
 
     @property
     def supported_models(self) -> list[str]:
@@ -180,6 +206,8 @@ class ModelRegistry:
             self._metadata_cache[model_id] = meta
 
         model, actual_device = load_strict_model(arch, state_dict, target_device)
+        # Release temporary checkpoint state_dict immediately after strict weight copy
+        del state_dict
         target_layers = get_xai_target_layers(model_id, model)
         entry = LoadedModelEntry(
             registration=reg,
@@ -190,27 +218,51 @@ class ModelRegistry:
         )
         return entry, f"{model_id}:{actual_device.type}"
 
+    def _evict_one_idle_lru(self) -> bool:
+        """Evict the oldest unleased cache entry. Caller must hold self._lock."""
+        for k in list(self._cache.keys()):
+            if self._active_leases.get(k, 0) == 0:
+                del self._cache[k]
+                self._pending_eviction.discard(k)
+                return True
+        return False
+
     def _evict_lru_if_needed(self) -> None:
-        max_items = self.config.max_cached_models
+        """Trim idle entries down to max_cached_models. Caller must hold self._lock."""
+        max_items = self.config.max_cached_models if self.config.cache_models else 0
         if max_items <= 0:
-            # Cannot cache anything; drop unleased items
             for k in list(self._cache.keys()):
                 if self._active_leases.get(k, 0) == 0:
                     del self._cache[k]
+                    self._pending_eviction.discard(k)
                 else:
                     self._pending_eviction.add(k)
             return
 
         while len(self._cache) > max_items:
-            evicted = False
-            for k in list(self._cache.keys()):
-                if self._active_leases.get(k, 0) == 0:
-                    del self._cache[k]
-                    self._pending_eviction.discard(k)
-                    evicted = True
-                    break
-            if not evicted:
+            if not self._evict_one_idle_lru():
                 break
+
+    def _reserve_slot_or_wait(self, cache_key: str, deadline: float) -> None:
+        """Ensure a cache slot is available (evicting idle LRU or waiting boundedly for leases).
+
+        Caller must hold self._cond. Returns immediately if ``cache_key`` becomes cached
+        or in-flight while waiting.
+        """
+        max_items = self.config.max_cached_models
+        while (
+            cache_key not in self._cache
+            and cache_key not in self._inflight
+            and (len(self._cache) + len(self._inflight)) >= max_items
+        ):
+            if self._evict_one_idle_lru():
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise CacheCapacityError(
+                    f"Model cache capacity ({max_items}) is exhausted by active execution leases."
+                )
+            self._cond.wait(timeout=remaining)
 
     def inspect_model(self, model_id: str) -> CheckpointMetadata:
         """Inspect checkpoint metadata without keeping weights in memory."""
@@ -221,43 +273,151 @@ class ModelRegistry:
         ckpt_path = self.get_checkpoint_path(model_id)
         expected = reg.expected_sha256 if self._verify_checksum else None
         arch = self._build_architecture(reg)
-        meta, _ = inspect_checkpoint(
+        meta, state_dict = inspect_checkpoint(
             model_id=model_id,
             path=ckpt_path,
             default_threshold=reg.default_threshold,
             expected_sha256=expected,
             instantiated_model=arch,
         )
+        del arch, state_dict
         with self._lock:
             self._metadata_cache[model_id] = meta
         return meta
+
+    def _acquire_cached_entry(
+        self,
+        model_id: str,
+        device_override: str | None,
+        take_lease: bool,
+    ) -> tuple[LoadedModelEntry, str]:
+        """Single-flight cache lookup/load enforcing max_cached_models and optional lease."""
+        reg = self.get_registration(model_id)
+        target_device = resolve_device(device_override or self.config.device_preference)
+        cache_key = f"{reg.model_id}:{target_device.type}"
+        deadline = time.monotonic() + float(self.config.cache_wait_timeout_seconds)
+
+        while True:
+            inflight_to_wait: _InFlightLoad | None = None
+            my_inflight: _InFlightLoad | None = None
+
+            with self._cond:
+                # 1. Cache hit on requested key
+                if cache_key in self._cache:
+                    entry = self._cache[cache_key]
+                    self._pending_eviction.discard(cache_key)
+                    self._cache.move_to_end(cache_key)
+                    if take_lease:
+                        self._active_leases[cache_key] = self._active_leases.get(cache_key, 0) + 1
+                    return entry, cache_key
+
+                # 2. Join existing in-flight load for the same key
+                if cache_key in self._inflight:
+                    inflight_to_wait = self._inflight[cache_key]
+                else:
+                    # 3. Reserve slot (evict idle LRU or wait boundedly if all leased)
+                    self._reserve_slot_or_wait(cache_key, deadline)
+                    # Re-check cache/inflight after waking from any condition wait
+                    if cache_key in self._cache:
+                        entry = self._cache[cache_key]
+                        self._pending_eviction.discard(cache_key)
+                        self._cache.move_to_end(cache_key)
+                        if take_lease:
+                            self._active_leases[cache_key] = self._active_leases.get(cache_key, 0) + 1
+                        return entry, cache_key
+                    if cache_key in self._inflight:
+                        inflight_to_wait = self._inflight[cache_key]
+                    else:
+                        my_inflight = _InFlightLoad()
+                        self._inflight[cache_key] = my_inflight
+
+            # Wait outside self._lock on in-flight load started by another thread
+            if inflight_to_wait is not None:
+                inflight_to_wait.event.wait()
+                if inflight_to_wait.error is not None:
+                    raise inflight_to_wait.error
+                actual_k = inflight_to_wait.actual_key
+                if actual_k is not None:
+                    with self._cond:
+                        if actual_k in self._cache:
+                            entry = self._cache[actual_k]
+                            self._pending_eviction.discard(actual_k)
+                            self._cache.move_to_end(actual_k)
+                            if take_lease:
+                                self._active_leases[actual_k] = self._active_leases.get(actual_k, 0) + 1
+                            return entry, actual_k
+                continue
+
+            # Single-flight leader executes the checkpoint load outside self._lock
+            assert my_inflight is not None
+            try:
+                loaded_entry, actual_key = self._load_fresh_entry(
+                    model_id,
+                    device_override=device_override,
+                )
+            except BaseException as exc:
+                with self._cond:
+                    self._inflight.pop(cache_key, None)
+                    my_inflight.error = exc
+                    my_inflight.event.set()
+                    self._cond.notify_all()
+                raise
+
+            with self._cond:
+                self._inflight.pop(cache_key, None)
+                if actual_key in self._cache:
+                    # E.g., CPU fallback matched an already-cached CPU key
+                    del loaded_entry
+                    entry = self._cache[actual_key]
+                    self._pending_eviction.discard(actual_key)
+                    self._cache.move_to_end(actual_key)
+                else:
+                    self._cache[actual_key] = loaded_entry
+                    self._cache.move_to_end(actual_key)
+                    entry = loaded_entry
+                self._evict_lru_if_needed()
+                if take_lease:
+                    self._active_leases[actual_key] = self._active_leases.get(actual_key, 0) + 1
+                my_inflight.entry = entry
+                my_inflight.actual_key = actual_key
+                my_inflight.event.set()
+                self._cond.notify_all()
+                return entry, actual_key
+
+    def _release_lease(self, actual_key: str) -> None:
+        with self._cond:
+            remaining = max(0, self._active_leases.get(actual_key, 1) - 1)
+            if remaining == 0:
+                self._active_leases.pop(actual_key, None)
+                if actual_key in self._pending_eviction:
+                    self._pending_eviction.discard(actual_key)
+                    self._cache.pop(actual_key, None)
+            else:
+                self._active_leases[actual_key] = remaining
+            self._evict_lru_if_needed()
+            self._cond.notify_all()
 
     def get_model(
         self,
         model_id: str,
         device_override: str | None = None,
     ) -> LoadedModelEntry:
-        """Return a cached eval-mode model entry, enforcing LRU max_cached_models."""
-        reg = self.get_registration(model_id)
-        target_device = resolve_device(device_override or self.config.device_preference)
-        cache_key = f"{reg.model_id}:{target_device.type}"
+        """Return an eval-mode model entry (direct unleased reference when cached).
 
-        with self._lock:
-            if self.config.cache_models and self.config.max_cached_models > 0 and cache_key in self._cache:
-                self._pending_eviction.discard(cache_key)
-                self._cache.move_to_end(cache_key)
-                return self._cache[cache_key]
-
-        entry, actual_key = self._load_fresh_entry(model_id, device_override=device_override)
-        with self._lock:
-            if self.config.cache_models and self.config.max_cached_models > 0:
-                if actual_key in self._cache:
-                    self._cache.move_to_end(actual_key)
-                    return self._cache[actual_key]
-                self._cache[actual_key] = entry
-                self._cache.move_to_end(actual_key)
-                self._evict_lru_if_needed()
+        For concurrent or production inference, prefer `acquire_model()` so active execution
+        is protected from LRU eviction.
+        """
+        cache_enabled = self.config.cache_models and self.config.max_cached_models > 0
+        if not cache_enabled:
+            entry, _ = self._load_fresh_entry(model_id, device_override=device_override)
             return entry
+
+        entry, _ = self._acquire_cached_entry(
+            model_id=model_id,
+            device_override=device_override,
+            take_lease=False,
+        )
+        return entry
 
     @contextmanager
     def acquire_model(
@@ -265,60 +425,26 @@ class ModelRegistry:
         model_id: str,
         device_override: str | None = None,
     ) -> Iterator[LoadedModelEntry]:
-        """Lease a model safely so eviction cannot drop it mid-inference or mid-XAI.
-
-        When caching is disabled (`cache_models=False` or `max_cached_models=0`), the model
-        is loaded for the duration of the context and released upon exit.
-        """
+        """Acquire a lease-protected model entry (or ephemeral uncached entry when caching is off)."""
         cache_enabled = self.config.cache_models and self.config.max_cached_models > 0
         if not cache_enabled:
             entry, _ = self._load_fresh_entry(model_id, device_override=device_override)
             try:
                 yield entry
             finally:
-                del entry
+                entry = None  # type: ignore[assignment]
             return
 
-        reg = self.get_registration(model_id)
-        target_device = resolve_device(device_override or self.config.device_preference)
-        cache_key = f"{reg.model_id}:{target_device.type}"
-
-        with self._lock:
-            if cache_key in self._cache:
-                entry = self._cache[cache_key]
-                self._pending_eviction.discard(cache_key)
-                self._cache.move_to_end(cache_key)
-                actual_key = cache_key
-                self._active_leases[actual_key] = self._active_leases.get(actual_key, 0) + 1
-            else:
-                entry = None
-                actual_key = cache_key
-
-        if entry is None:
-            loaded_entry, actual_key = self._load_fresh_entry(model_id, device_override=device_override)
-            with self._lock:
-                if actual_key in self._cache:
-                    entry = self._cache[actual_key]
-                    self._cache.move_to_end(actual_key)
-                else:
-                    self._cache[actual_key] = loaded_entry
-                    self._cache.move_to_end(actual_key)
-                    entry = loaded_entry
-                self._active_leases[actual_key] = self._active_leases.get(actual_key, 0) + 1
-                self._evict_lru_if_needed()
-
+        entry, actual_key = self._acquire_cached_entry(
+            model_id=model_id,
+            device_override=device_override,
+            take_lease=True,
+        )
         try:
             yield entry
         finally:
-            with self._lock:
-                remaining = max(0, self._active_leases.get(actual_key, 1) - 1)
-                if remaining == 0:
-                    self._active_leases.pop(actual_key, None)
-                    if actual_key in self._pending_eviction:
-                        self._pending_eviction.discard(actual_key)
-                        self._cache.pop(actual_key, None)
-                else:
-                    self._active_leases[actual_key] = remaining
+            entry = None  # type: ignore[assignment]
+            self._release_lease(actual_key)
 
     def is_loaded(self, model_id: str) -> bool:
         """Check whether any device instance of model_id is currently cached."""
@@ -335,9 +461,14 @@ class ModelRegistry:
         with self._lock:
             return sum(v for k, v in self._active_leases.items() if k.startswith(f"{model_id}:"))
 
+    def inflight_load_keys(self) -> list[str]:
+        """Return cache keys currently undergoing single-flight loading."""
+        with self._lock:
+            return list(self._inflight.keys())
+
     def unload_model(self, model_id: str) -> bool:
         """Evict cached instances of model_id immediately if idle, else defer until lease exit."""
-        with self._lock:
+        with self._cond:
             keys = [k for k in self._cache if k.startswith(f"{model_id}:")]
             immediate = True
             for k in keys:
@@ -347,14 +478,16 @@ class ModelRegistry:
                 else:
                     self._pending_eviction.discard(k)
                     del self._cache[k]
+            self._cond.notify_all()
             return immediate
 
     def clear_cache(self) -> None:
         """Release all idle cached model weights; active models are deferred until lease exit."""
-        with self._lock:
+        with self._cond:
             for k in list(self._cache.keys()):
                 if self._active_leases.get(k, 0) > 0:
                     self._pending_eviction.add(k)
                 else:
                     self._pending_eviction.discard(k)
                     del self._cache[k]
+            self._cond.notify_all()
