@@ -1,4 +1,4 @@
-"""Benchmark classifiers, lung segmentation, XAI methods, and end-to-end latency/RAM on CPU."""
+"""Benchmark Phase 1.1 classifiers, validation, suitability, segmentation, XAI, and cached vs uncached memory."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import io
 import json
 import os
 import platform
+import resource
 import subprocess
 import sys
 import time
@@ -31,19 +32,19 @@ from backend.ml.pipeline import RadiLensPipeline
 from backend.ml.preprocessing import prepare_classifier_inputs
 from backend.ml.registry import ModelRegistry
 from backend.ml.segmentation import LungSegmenter
-from backend.schemas import AnalysisMode, AnalysisRequest, XAITechnique
+from backend.ml.suitability import ChestXRaySuitabilityAssessor
+from backend.ml.validation import validate_and_load_image
+from backend.schemas import AnalysisMode, AnalysisRequest, ModelId, XAITechnique
 
 
 def build_synthetic_xray(width: int = 512, height: int = 512) -> Image.Image:
     """Create a deterministic synthetic chest-like radiograph for technical benchmarking."""
     yy, xx = np.mgrid[0:height, 0:width]
     canvas = np.full((height, width), 175.0, dtype=np.float32)
-    # Dark elliptical lung fields inside brighter thorax
     left_lung = ((xx - width * 0.34) / (width * 0.14)) ** 2 + ((yy - height * 0.48) / (height * 0.28)) ** 2 <= 1.0
     right_lung = ((xx - width * 0.66) / (width * 0.14)) ** 2 + ((yy - height * 0.48) / (height * 0.28)) ** 2 <= 1.0
     canvas[left_lung] = 45.0
     canvas[right_lung] = 52.0
-    # Mild synthetic focal opacity inside right lung
     opacity = ((xx - width * 0.66) / (width * 0.06)) ** 2 + ((yy - height * 0.56) / (height * 0.07)) ** 2 <= 1.0
     canvas[opacity] = 110.0
     rng = np.random.default_rng(42)
@@ -53,6 +54,14 @@ def build_synthetic_xray(width: int = 512, height: int = 512) -> Image.Image:
 
 def rss_mb(proc: psutil.Process) -> float:
     return round(proc.memory_info().rss / (1024 * 1024), 2)
+
+
+def child_peak_rss_mb() -> float:
+    """Return process peak resident set size in MB (macOS ru_maxrss is in bytes)."""
+    ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    if sys.platform == "darwin":
+        return round(ru / (1024 * 1024), 2)
+    return round(ru / 1024, 2)
 
 
 def get_machine_info() -> dict:
@@ -76,9 +85,59 @@ def get_machine_info() -> dict:
     }
 
 
-def main() -> int:
+def _run_isolated_comparative_worker(cache_models: bool) -> dict:
+    """Run a clean isolated comparative inference benchmark inside its own OS process."""
+    synth_img = build_synthetic_xray(512, 512)
+    buf = io.BytesIO()
+    synth_img.save(buf, format="PNG")
+    synth_bytes = buf.getvalue()
+
+    cfg = EngineConfig(
+        device_preference="cpu",
+        cache_models=cache_models,
+        max_cached_models=4 if cache_models else 0,
+        allow_uncertain_inputs=True,
+    )
+    pipeline = RadiLensPipeline(config=cfg)
+    req = AnalysisRequest(
+        mode=AnalysisMode.COMPARATIVE,
+        explanations=[],
+        run_segmentation=True,
+        save_artifacts=False,
+        is_synthetic_test_input=True,
+    )
+    t0 = time.perf_counter()
+    resp = pipeline.analyze(synth_bytes, req)
+    cold_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    t1 = time.perf_counter()
+    resp2 = pipeline.analyze(synth_bytes, req)
+    warm_ms = round((time.perf_counter() - t1) * 1000.0, 2)
+
     proc = psutil.Process(os.getpid())
-    config = EngineConfig(device_preference="cpu", cache_models=True)
+    return {
+        "cache_models": cache_models,
+        "cold_comparative_ms": cold_ms,
+        "second_run_comparative_ms": warm_ms,
+        "cold_status": resp.status,
+        "second_status": resp2.status,
+        "end_rss_mb": rss_mb(proc),
+        "peak_rss_mb": child_peak_rss_mb(),
+    }
+
+
+def main() -> int:
+    if len(sys.argv) == 3 and sys.argv[1] == "--worker-comparative":
+        cache_flag = sys.argv[2].lower() == "true"
+        print(json.dumps(_run_isolated_comparative_worker(cache_flag)))
+        return 0
+
+    proc = psutil.Process(os.getpid())
+    config = EngineConfig(
+        device_preference="cpu",
+        cache_models=True,
+        allow_uncertain_inputs=True,
+    )
     registry = ModelRegistry(config=config)
     synth_img = build_synthetic_xray(512, 512)
 
@@ -96,10 +155,23 @@ def main() -> int:
             peak_rss = cur
         return cur
 
+    # 0. Image validation and suitability latency (mean of 10 runs)
+    val_times: list[float] = []
+    suit_times: list[float] = []
+    assessor = ChestXRaySuitabilityAssessor(config=config)
+    for _ in range(10):
+        tv0 = time.perf_counter()
+        v_res, dec_img = validate_and_load_image(synth_bytes, config=config)
+        val_times.append((time.perf_counter() - tv0) * 1000.0)
+        assert v_res.valid and dec_img is not None
+        ts0 = time.perf_counter()
+        _ = assessor.assess(dec_img, config=config)
+        suit_times.append((time.perf_counter() - ts0) * 1000.0)
+
     classifier_results: dict[str, dict] = {}
     xai_results: dict[str, dict[str, dict]] = {}
 
-    # 1. Benchmark each classifier independently (unloaded between models to measure isolated footprint)
+    # 1. Benchmark each classifier and its 4 XAI algorithms with Phase 1 equivalent budgets
     for model_id in registry.supported_models:
         gc.collect()
         rss_before = rss_mb(proc)
@@ -110,12 +182,9 @@ def main() -> int:
         rss_after_load = update_peak()
 
         tensor, rgb_224 = prepare_classifier_inputs(synth_img, entry.registration.preprocessing)
-
-        # Cold-start inference
         cold_pred = predict_single(entry, tensor)
         update_peak()
 
-        # Warmed-up inference (5 runs)
         warm_times: list[float] = []
         for _ in range(5):
             wp = predict_single(entry, tensor)
@@ -132,10 +201,8 @@ def main() -> int:
             "warm_inference_min_ms": round(float(np.min(warm_times)), 2),
             "rss_before_load_mb": rss_before,
             "rss_after_load_mb": rss_after_load,
-            "rss_delta_mb": round(rss_after_load - rss_before, 2),
         }
 
-        # XAI latency for this model (bounded CPU budgets)
         model_xai: dict[str, dict] = {}
         for tech, fn in [
             ("gradcam", lambda: explain_gradcam(entry, tensor, synth_img, target_class_index=1, save_artifacts=False, config=config)),
@@ -155,7 +222,7 @@ def main() -> int:
         registry.unload_model(model_id)
         gc.collect()
 
-    # 2. Benchmark Lung Segmentation
+    # 2. Segmentation & Quick end-to-end latency
     segmenter = LungSegmenter(config=config)
     seg_cold = segmenter.segment(synth_img, save_artifacts=False)
     update_peak()
@@ -166,20 +233,12 @@ def main() -> int:
             seg_warm_times.append(sw.result.latency_ms)
     update_peak()
 
-    segmentation_bench = {
-        "cold_status": seg_cold.result.status,
-        "cold_total_ms": seg_cold.result.latency_ms,
-        "warm_mean_ms": round(float(np.mean(seg_warm_times)), 2) if seg_warm_times else None,
-        "rss_after_seg_mb": rss_mb(proc),
-    }
-
-    # 3. End-to-end Pipeline latency (Quick & Comparative without XAI overhead)
     pipeline = RadiLensPipeline(config=config, registry=registry, segmenter=segmenter)
     quick_resp = pipeline.analyze(
         synth_bytes,
         AnalysisRequest(
             mode=AnalysisMode.QUICK,
-            primary_model_id="resnet18",
+            primary_model_id=ModelId.RESNET18,
             explanations=[XAITechnique.GRADCAM],
             run_segmentation=True,
             save_artifacts=False,
@@ -188,35 +247,43 @@ def main() -> int:
     )
     update_peak()
 
-    comp_resp = pipeline.analyze(
-        synth_bytes,
-        AnalysisRequest(
-            mode=AnalysisMode.COMPARATIVE,
-            explanations=[],
-            run_segmentation=True,
-            save_artifacts=False,
-            is_synthetic_test_input=True,
-        ),
+    # 3. Separate isolated subprocesses for Cached vs Uncached comparative memory & latency
+    cached_proc_out = subprocess.check_output(
+        [sys.executable, __file__, "--worker-comparative", "true"],
+        text=True,
     )
-    update_peak()
+    uncached_proc_out = subprocess.check_output(
+        [sys.executable, __file__, "--worker-comparative", "false"],
+        text=True,
+    )
+    cached_comparative = json.loads(cached_proc_out)
+    uncached_comparative = json.loads(uncached_proc_out)
 
     report = {
         "machine": get_machine_info(),
         "baseline_rss_mb": baseline_rss,
         "peak_rss_mb": peak_rss,
+        "validation_mean_ms": round(float(np.mean(val_times)), 2),
+        "suitability_mean_ms": round(float(np.mean(suit_times)), 2),
         "classifiers": classifier_results,
-        "segmentation": segmentation_bench,
+        "segmentation": {
+            "cold_status": seg_cold.result.status,
+            "cold_total_ms": seg_cold.result.latency_ms,
+            "warm_mean_ms": round(float(np.mean(seg_warm_times)), 2) if seg_warm_times else None,
+            "rss_after_seg_mb": rss_mb(proc),
+        },
         "xai": xai_results,
         "end_to_end": {
             "quick_resnet18_seg_gradcam_ms": quick_resp.total_latency_ms,
-            "comparative_all4_seg_ms": comp_resp.total_latency_ms,
+            "comparative_cached": cached_comparative,
+            "comparative_uncached": uncached_comparative,
         },
-        "xai_budget_note": "LIME benchmarked at num_samples=60; SHAP PartitionExplainer benchmarked at max_evals=32, batch_size=8.",
+        "xai_budget_note": "Equivalent to Phase 1: LIME num_samples=60; SHAP PartitionExplainer max_evals=32, batch_size=8.",
     }
 
     out_dir = config.outputs_dir / "benchmarks"
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / "phase1_cpu_benchmark.json"
+    out_path = out_dir / "phase1_1_cpu_benchmark.json"
     out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(json.dumps(report, indent=2))
     return 0

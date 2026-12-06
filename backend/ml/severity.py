@@ -13,7 +13,7 @@ DEFAULT_LIMITATIONS = [
     "Original training-time RALE quadrant/opacity methodology is not present in the workspace.",
     "Severity is never estimated from classifier softmax confidence.",
     "Post-hoc XAI heatmaps (Grad-CAM, LIME, SHAP) are model attributions, not confirmed pneumonia lesions.",
-    "Experimental affected-area percentages require a caller-supplied candidate region mask and valid lung mask.",
+    "Experimental affected-area percentages require a caller-supplied candidate region mask and validated high-quality lung mask.",
 ]
 
 
@@ -25,9 +25,10 @@ class SeverityMethodology(Protocol):
 
     def evaluate(
         self,
-        combined_lung_mask: np.ndarray,
-        candidate_region_mask: np.ndarray | None,
+        combined_lung_mask: np.ndarray | None,
+        candidate_region_mask: np.ndarray | None = None,
         candidate_mask_source: str | None = None,
+        segmentation_status: str = "success",
     ) -> SeverityResult:
         """Compute severity metrics from lung and candidate affected-region masks."""
 
@@ -43,9 +44,10 @@ class ExperimentalAffectedAreaAssessor:
         combined_lung_mask: np.ndarray | None,
         candidate_region_mask: np.ndarray | None = None,
         candidate_mask_source: str | None = None,
+        segmentation_status: str = "success",
     ) -> SeverityResult:
-        """Compute affected lung percentage when both lung and candidate masks are provided."""
-        if combined_lung_mask is None:
+        """Compute affected lung percentage only when segmentation succeeded and a candidate mask is supplied."""
+        if segmentation_status != "success" or combined_lung_mask is None:
             return SeverityResult(
                 status="unavailable",
                 experimental=True,
@@ -53,7 +55,9 @@ class ExperimentalAffectedAreaAssessor:
                 methodology_verified=False,
                 severity_category="UNAVAILABLE_EXPERIMENTAL",
                 limitations=DEFAULT_LIMITATIONS
-                + ["Valid lung segmentation mask was unavailable for this analysis."],
+                + [
+                    f"Valid high-quality lung segmentation mask is unavailable (segmentation_status='{segmentation_status}')."
+                ],
             )
 
         lung = np.asarray(combined_lung_mask)

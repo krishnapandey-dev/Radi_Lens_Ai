@@ -1,12 +1,14 @@
-"""Unified multi-stage inference orchestration pipeline for RadiLens V2."""
+"""Unified multi-stage inference orchestration pipeline with hardened gating and memory bounds."""
 
 from __future__ import annotations
 
+import gc
 import time
 import uuid
 from pathlib import Path
 
 import numpy as np
+from pydantic import ValidationError
 
 from backend.config import EngineConfig, get_default_config
 from backend.ml.architectures import resolve_device
@@ -17,8 +19,15 @@ from backend.ml.explainability.lime_explainer import explain_lime
 from backend.ml.explainability.shap_explainer import explain_shap
 from backend.ml.preprocessing import prepare_classifier_inputs
 from backend.ml.registry import LoadedModelEntry, ModelRegistry
+from backend.ml.security import (
+    ResourceBudgetError,
+    resolve_requested_models,
+    sanitize_error_message,
+    validate_request_budget,
+)
 from backend.ml.segmentation import LungSegmenter, SegmentationBundle
 from backend.ml.severity import ExperimentalAffectedAreaAssessor, SeverityMethodology
+from backend.ml.suitability import ChestXRaySuitabilityAssessor
 from backend.ml.validation import validate_and_load_image
 from backend.schemas import (
     AnalysisMode,
@@ -28,12 +37,14 @@ from backend.schemas import (
     ModelPrediction,
     SegmentationResult,
     SeverityResult,
+    SuitabilityOutcome,
+    ValidationResult,
     XAITechnique,
 )
 
 
 class RadiLensPipeline:
-    """Orchestrates validation, segmentation, classification, XAI, and experimental severity."""
+    """Orchestrates request validation, security, suitability, segmentation, classification, XAI, and severity."""
 
     def __init__(
         self,
@@ -41,24 +52,13 @@ class RadiLensPipeline:
         registry: ModelRegistry | None = None,
         segmenter: LungSegmenter | None = None,
         severity_assessor: SeverityMethodology | None = None,
+        suitability_assessor: ChestXRaySuitabilityAssessor | None = None,
     ) -> None:
         self.config = config or get_default_config()
         self.registry = registry or ModelRegistry(config=self.config)
         self.segmenter = segmenter or LungSegmenter(config=self.config)
         self.severity_assessor = severity_assessor or ExperimentalAffectedAreaAssessor()
-
-    def _resolve_requested_models(self, request: AnalysisRequest) -> list[str]:
-        if request.mode == AnalysisMode.COMPARATIVE:
-            return list(request.model_ids or self.registry.supported_models)
-        if request.model_ids:
-            return list(request.model_ids)
-        return [request.primary_model_id]
-
-    def _resolve_explanations(self, request: AnalysisRequest) -> list[XAITechnique]:
-        if request.mode == AnalysisMode.QUICK:
-            # Quick mode permits optional Grad-CAM only; never runs all 16 combinations automatically.
-            return [t for t in request.explanations if t == XAITechnique.GRADCAM]
-        return list(request.explanations)
+        self.suitability_assessor = suitability_assessor or ChestXRaySuitabilityAssessor(config=self.config)
 
     def _run_explanation(
         self,
@@ -69,6 +69,7 @@ class RadiLensPipeline:
         original_image,
         target_class_index: int,
         request: AnalysisRequest,
+        budget: dict[str, int],
         request_id: str,
     ) -> ExplanationResult:
         if technique == XAITechnique.GRADCAM:
@@ -97,7 +98,8 @@ class RadiLensPipeline:
                 rgb_224=rgb_224,
                 original_image=original_image,
                 target_class_index=target_class_index,
-                num_samples=request.lime_num_samples,
+                num_samples=budget["lime_num_samples"],
+                batch_size=budget["lime_batch_size"],
                 save_artifacts=request.save_artifacts,
                 artifact_prefix=request_id,
                 config=self.config,
@@ -108,7 +110,8 @@ class RadiLensPipeline:
                 rgb_224=rgb_224,
                 original_image=original_image,
                 target_class_index=target_class_index,
-                max_evals=request.shap_max_evals,
+                max_evals=budget["shap_max_evals"],
+                batch_size=budget["shap_batch_size"],
                 save_artifacts=request.save_artifacts,
                 artifact_prefix=request_id,
                 config=self.config,
@@ -118,20 +121,62 @@ class RadiLensPipeline:
     def analyze(
         self,
         image_source: Path | str | bytes,
-        request: AnalysisRequest | None = None,
+        request: AnalysisRequest | dict | None = None,
         candidate_region_mask: np.ndarray | None = None,
         candidate_mask_source: str | None = None,
     ) -> AnalysisResponse:
-        """Execute the configured inference pipeline end-to-end with isolated stage errors."""
+        """Execute the hardened inference pipeline with strict gating and failure isolation."""
         t0 = time.perf_counter()
-        req = request or AnalysisRequest()
         req_id = uuid.uuid4().hex[:12]
         device = resolve_device(self.config.device_preference)
         errors: list[str] = []
+        warnings: list[str] = []
+        ops: dict[str, list[str]] = {
+            "requested": [],
+            "executed": [],
+            "skipped": [],
+            "failed": [],
+        }
 
-        # 1. Validate and decode image content
+        # 0. Strict request & server resource-budget validation before loading models or images
+        try:
+            if request is None:
+                req = AnalysisRequest()
+            elif isinstance(request, dict):
+                req = AnalysisRequest.model_validate(request)
+            elif isinstance(request, AnalysisRequest):
+                req = request
+            else:
+                raise TypeError(f"Invalid request type: {type(request).__name__}")
+
+            requested_models = resolve_requested_models(req, self.registry.supported_models)
+            budget = validate_request_budget(req, self.config, self.registry.supported_models)
+        except (ValidationError, ResourceBudgetError, TypeError, ValueError) as exc:
+            err_msg = sanitize_error_message(exc, "request_validation")
+            return AnalysisResponse(
+                request_id=req_id,
+                mode=request.mode if isinstance(request, AnalysisRequest) else AnalysisMode.QUICK,
+                status="failed",
+                device_used=device.type,
+                validation=ValidationResult(valid=False, error="Skipped due to invalid request."),
+                operations_summary={"requested": ["request_validation"], "executed": [], "skipped": ["all"], "failed": ["request_validation"]},
+                total_latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                errors=[err_msg],
+            )
+
+        ops["requested"] = (
+            ["validation", "suitability"]
+            + (["segmentation"] if req.run_segmentation else [])
+            + [f"classification:{m}" for m in requested_models]
+            + [f"xai:{m}:{t.value}" for m in requested_models for t in req.explanations]
+            + (["severity"] if req.mode in (AnalysisMode.DETAILED, AnalysisMode.COMPARATIVE) else [])
+        )
+
+        # 1. Secure pre-decode image validation
         validation, original_img = validate_and_load_image(image_source, config=self.config)
         if not validation.valid or original_img is None:
+            ops["failed"].append("validation")
+            ops["skipped"].extend(op for op in ops["requested"] if op != "validation")
             return AnalysisResponse(
                 request_id=req_id,
                 mode=req.mode,
@@ -139,11 +184,43 @@ class RadiLensPipeline:
                 device_used=device.type,
                 is_synthetic_test_input=req.is_synthetic_test_input,
                 validation=validation,
+                operations_summary=ops,
                 total_latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 errors=[validation.error or "Image validation failed."],
             )
+        ops["executed"].append("validation")
 
-        # 2. Lung segmentation (optional, isolated from classifier failure)
+        # 2. Chest X-ray suitability and technical quality assessment
+        suitability = self.suitability_assessor.assess(original_img, config=self.config)
+        ops["executed"].append("suitability")
+        unvalidated_research = req.is_synthetic_test_input or (
+            suitability.outcome != SuitabilityOutcome.ACCEPTED
+        )
+
+        if not suitability.permitted_to_proceed:
+            ops["failed"].append("suitability_gate")
+            ops["skipped"].extend(op for op in ops["requested"] if op not in ("validation", "suitability"))
+            reason = "; ".join(suitability.reasons) or f"Input suitability outcome is {suitability.outcome.value}."
+            return AnalysisResponse(
+                request_id=req_id,
+                mode=req.mode,
+                status="failed",
+                device_used=device.type,
+                is_synthetic_test_input=req.is_synthetic_test_input,
+                unvalidated_research_output=True,
+                validation=validation,
+                suitability=suitability,
+                operations_summary=ops,
+                total_latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                errors=[f"Suitability gate blocked inference ({suitability.outcome.value}): {reason}"],
+            )
+
+        if suitability.outcome == SuitabilityOutcome.UNCERTAIN:
+            warnings.append(
+                "Input suitability is UNCERTAIN; executed under server-side research configuration (unvalidated output)."
+            )
+
+        # 3. Lung segmentation & quality gating
         seg_bundle: SegmentationBundle | None = None
         if req.run_segmentation:
             seg_bundle = self.segmenter.segment(
@@ -152,111 +229,193 @@ class RadiLensPipeline:
                 artifact_prefix=req_id,
             )
             seg_result = seg_bundle.result
-            if seg_result.status == "failed" and seg_result.error:
+            if seg_result.status == "success":
+                ops["executed"].append("segmentation")
+            elif seg_result.status == "degraded":
+                ops["failed"].append("segmentation_quality_gate")
+                warnings.append(f"Segmentation degraded: {seg_result.error}")
+            else:
+                ops["failed"].append("segmentation")
                 errors.append(f"segmentation: {seg_result.error}")
         else:
             seg_result = SegmentationResult(
                 status="skipped",
                 original_size=original_img.size,
             )
+            ops["skipped"].append("segmentation")
 
-        # Choose input image for classification (configurable; default is original image)
+        # Determine classification input according to strict segmentation gating
         classifier_pil = original_img
         used_lung_focused = False
-        if (
-            req.use_lung_focused_input
-            and seg_bundle is not None
-            and seg_bundle.result.status == "success"
-            and seg_bundle.lung_focused_image is not None
-        ):
-            classifier_pil = seg_bundle.lung_focused_image
-            used_lung_focused = True
+        actual_input_used = "original_image"
+        seg_fallback_applied = False
 
-        # 3. Classification across requested models
-        requested_models = self._resolve_requested_models(req)
+        if req.use_lung_focused_input:
+            if (
+                seg_bundle is not None
+                and seg_bundle.result.status == "success"
+                and seg_bundle.lung_focused_image is not None
+            ):
+                classifier_pil = seg_bundle.lung_focused_image
+                used_lung_focused = True
+                actual_input_used = "lung_focused_image"
+            elif self.config.segmentation_fallback_policy == "fallback_to_original":
+                seg_fallback_applied = True
+                actual_input_used = "original_image_fallback"
+                warnings.append(
+                    f"Lung-focused input was requested but segmentation status='{seg_result.status}'; "
+                    "explicitly fell back to original image per server policy."
+                )
+            else:
+                # Fail explicitly rather than silently substituting the original image
+                blocked_msg = (
+                    f"Lung-focused classification requires valid segmentation, but segmentation "
+                    f"status is '{seg_result.status}'."
+                )
+                errors.append(blocked_msg)
+                for m in requested_models:
+                    ops["failed"].append(f"classification:{m}")
+                    for t in req.explanations:
+                        ops["skipped"].append(f"xai:{m}:{t.value}")
+                return AnalysisResponse(
+                    request_id=req_id,
+                    mode=req.mode,
+                    status="failed",
+                    device_used=device.type,
+                    is_synthetic_test_input=req.is_synthetic_test_input,
+                    unvalidated_research_output=unvalidated_research,
+                    validation=validation,
+                    suitability=suitability,
+                    segmentation=seg_result,
+                    segmentation_fallback_applied=False,
+                    operations_summary=ops,
+                    total_latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                    errors=errors,
+                    warnings=warnings,
+                )
+
+        # 4. Sequential memory-efficient classification & per-model XAI execution
         predictions: dict[str, ModelPrediction] = {}
-        loaded_entries: dict[str, LoadedModelEntry] = {}
-        prepared_inputs: dict[str, tuple] = {}
+        explanations: list[ExplanationResult] = []
+        techniques = list(req.explanations)
 
         for model_id in requested_models:
             try:
-                entry = self.registry.get_model(model_id)
-                loaded_entries[model_id] = entry
-                tensor, rgb_224 = prepare_classifier_inputs(
-                    classifier_pil,
-                    entry.registration.preprocessing,
-                )
-                prepared_inputs[model_id] = (tensor, rgb_224)
-                pred = predict_single(
-                    entry,
-                    tensor,
-                    used_lung_focused_input=used_lung_focused,
-                )
-                predictions[model_id] = pred
-                if pred.status == "failed" and pred.error:
-                    errors.append(f"classification[{model_id}]: {pred.error}")
+                with self.registry.acquire_model(model_id) as entry:
+                    tensor, rgb_224 = prepare_classifier_inputs(
+                        classifier_pil,
+                        entry.registration.preprocessing,
+                    )
+                    pred = predict_single(
+                        entry=entry,
+                        input_tensor=tensor,
+                        used_lung_focused_input=used_lung_focused,
+                        actual_input_used=actual_input_used,
+                    )
+                    predictions[model_id] = pred
+
+                    if pred.status == "success":
+                        ops["executed"].append(f"classification:{model_id}")
+                        if req.target_class_index is not None:
+                            target_idx = req.target_class_index
+                        else:
+                            target_idx = entry.metadata.class_to_index.get(
+                                pred.predicted_class or "PNEUMONIA",
+                                1,
+                            )
+
+                        for tech in techniques:
+                            try:
+                                exp = self._run_explanation(
+                                    technique=tech,
+                                    entry=entry,
+                                    input_tensor=tensor,
+                                    rgb_224=rgb_224,
+                                    original_image=original_img,
+                                    target_class_index=target_idx,
+                                    request=req,
+                                    budget=budget,
+                                    request_id=req_id,
+                                )
+                            except Exception as xai_exc:
+                                exp = ExplanationResult(
+                                    model_id=model_id,
+                                    technique=tech,
+                                    status="failed",
+                                    explained_target_class=entry.metadata.class_names[target_idx],
+                                    target_class_index=target_idx,
+                                    error=sanitize_error_message(xai_exc, f"xai_{model_id}_{tech.value}"),
+                                )
+                            explanations.append(exp)
+                            if exp.status == "success":
+                                ops["executed"].append(f"xai:{model_id}:{tech.value}")
+                                if "artifact_save_error" in exp.configuration:
+                                    warnings.append(
+                                        f"xai[{model_id}:{tech.value}] artifact save skipped: "
+                                        f"{exp.configuration['artifact_save_error']}"
+                                    )
+                            else:
+                                ops["failed"].append(f"xai:{model_id}:{tech.value}")
+                                errors.append(f"xai[{model_id}:{tech.value}]: {exp.error}")
+                    else:
+                        ops["failed"].append(f"classification:{model_id}")
+                        errors.append(f"classification[{model_id}]: {pred.error}")
+                        for tech in techniques:
+                            ops["skipped"].append(f"xai:{model_id}:{tech.value}")
+
+                    # Explicitly drop local tensor references before leaving acquire_model scope
+                    del tensor, rgb_224
             except Exception as exc:
-                err_msg = str(exc)
+                err_msg = sanitize_error_message(exc, f"model_execution_{model_id}")
                 errors.append(f"classification[{model_id}]: {err_msg}")
+                ops["failed"].append(f"classification:{model_id}")
                 predictions[model_id] = ModelPrediction(
                     model_id=model_id,
                     architecture=model_id,
                     status="failed",
+                    used_lung_focused_input=used_lung_focused,
+                    actual_input_used=actual_input_used,
                     error=err_msg,
                 )
+                for tech in techniques:
+                    ops["skipped"].append(f"xai:{model_id}:{tech.value}")
 
-        # 4. Cross-model comparison
+            if not self.config.cache_models or self.config.max_cached_models == 0:
+                gc.collect()
+
+        # 5. Cross-model comparison
         comparison = None
         if req.mode == AnalysisMode.COMPARATIVE or len(requested_models) > 1:
             comparison = compare_predictions(requested_models, predictions)
 
-        # 5. On-demand Explainable AI
-        explanations: list[ExplanationResult] = []
-        techniques = self._resolve_explanations(req)
-        for model_id in requested_models:
-            entry = loaded_entries.get(model_id)
-            pred = predictions.get(model_id)
-            if entry is None or pred is None or pred.status != "success":
-                continue
-
-            if req.target_class_index is not None:
-                target_idx = req.target_class_index
-            else:
-                target_idx = entry.metadata.class_to_index.get(
-                    pred.predicted_class or "PNEUMONIA",
-                    1,
-                )
-
-            tensor, rgb_224 = prepared_inputs[model_id]
-            for tech in techniques:
-                exp = self._run_explanation(
-                    technique=tech,
-                    entry=entry,
-                    input_tensor=tensor,
-                    rgb_224=rgb_224,
-                    original_image=original_img,
-                    target_class_index=target_idx,
-                    request=req,
-                    request_id=req_id,
-                )
-                explanations.append(exp)
-                if exp.status == "failed" and exp.error:
-                    errors.append(f"xai[{model_id}:{tech.value}]: {exp.error}")
-
-        # 6. Experimental severity assessment (detailed & comparative modes)
+        # 6. Experimental severity assessment (gated by segmentation quality)
         severity: SeverityResult | None = None
         if req.mode in (AnalysisMode.DETAILED, AnalysisMode.COMPARATIVE):
-            combined_mask = seg_bundle.combined_mask if seg_bundle is not None else None
+            combined_mask = (
+                seg_bundle.combined_mask
+                if (seg_bundle is not None and seg_result.status == "success")
+                else None
+            )
             severity = self.severity_assessor.evaluate(
                 combined_lung_mask=combined_mask,
                 candidate_region_mask=candidate_region_mask,
                 candidate_mask_source=candidate_mask_source,
+                segmentation_status=seg_result.status,
             )
+            if severity.status == "failed":
+                ops["failed"].append("severity")
+                if severity.error:
+                    errors.append(f"severity: {severity.error}")
+            elif severity.status == "unavailable":
+                ops["skipped"].append("severity")
+            else:
+                ops["executed"].append("severity")
 
+        # 7. Overall response status
         success_count = sum(1 for p in predictions.values() if p.status == "success")
         if success_count == 0:
             overall_status = "failed"
-        elif errors:
+        elif errors or seg_result.status == "degraded":
             overall_status = "partial_success"
         else:
             overall_status = "success"
@@ -267,12 +426,17 @@ class RadiLensPipeline:
             status=overall_status,
             device_used=device.type,
             is_synthetic_test_input=req.is_synthetic_test_input,
+            unvalidated_research_output=unvalidated_research,
             validation=validation,
+            suitability=suitability,
             segmentation=seg_result,
+            segmentation_fallback_applied=seg_fallback_applied,
             predictions=predictions,
             comparison=comparison,
             explanations=explanations,
             severity=severity,
+            operations_summary=ops,
             total_latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
             errors=errors,
+            warnings=warnings,
         )
