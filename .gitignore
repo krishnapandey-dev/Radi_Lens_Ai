@@ -1,16 +1,34 @@
+# Models & checkpoints
 models/
 *.pth
 *.pt
 *.ckpt
 *.safetensors
+
+# Secrets & environment
 .env
 .env.*
 !.env.example
+
+# Python environments & caches
 .venv/
 venv/
 __pycache__/
 *.pyc
+*.pyo
+.pytest_cache/
+*.egg-info/
+
+# Local outputs, caches & datasets
+outputs/
+.torchxrayvision/
+data/private/
+datasets/
+
+# Frontend / Node artifacts
 node_modules/
 dist/
+
+# OS & Editor
 .DS_Store
 .vscode/
