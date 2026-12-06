@@ -132,6 +132,9 @@ class SuitabilityResult(BaseModel):
     outcome: SuitabilityOutcome
     permitted_to_proceed: bool
     assessment_method: str
+    original_dimensions: tuple[int, int] | None = None
+    assessment_dimensions: tuple[int, int] | None = None
+    downsampled_for_assessment: bool = False
     reasons: list[str] = Field(default_factory=list)
     technical_metrics: dict[str, float] = Field(default_factory=dict)
     radiographic_verification_status: str = "UNVERIFIED_TECHNICAL_HEURISTICS_ONLY"

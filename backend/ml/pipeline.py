@@ -45,6 +45,7 @@ from backend.schemas import (
     SeverityResult,
     SpatialTransform,
     SuitabilityOutcome,
+    SuitabilityResult,
     ValidationResult,
     XAITechnique,
 )
@@ -373,7 +374,35 @@ class RadiLensPipeline:
         ops["executed"].append("validation")
 
         # 2. Chest X-ray suitability and technical quality assessment
-        suitability = self.suitability_assessor.assess(original_img, config=self.config)
+        try:
+            suitability = self.suitability_assessor.assess(original_img, config=self.config)
+        except Exception as exc:
+            err_msg = sanitize_error_message(exc, "suitability_assessment")
+            ops["failed"].append("suitability")
+            ops["skipped"].extend(op for op in ops["requested"] if op not in ("validation", "suitability"))
+            return AnalysisResponse(
+                request_id=req_id,
+                mode=req.mode,
+                status="failed",
+                device_used=device.type,
+                is_synthetic_test_input=req.is_synthetic_test_input,
+                unvalidated_research_output=True,
+                validation=validation,
+                suitability=SuitabilityResult(
+                    outcome=SuitabilityOutcome.REJECTED,
+                    permitted_to_proceed=False,
+                    assessment_method=getattr(
+                        getattr(self.suitability_assessor, "content_verifier", None),
+                        "method_name",
+                        "suitability_assessment_error",
+                    ),
+                    reasons=[f"Suitability assessment failed: {err_msg}"],
+                    radiographic_verification_status="SUITABILITY_ASSESSMENT_ERROR",
+                ),
+                operations_summary=ops,
+                total_latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                errors=[f"suitability: {err_msg}"],
+            )
         ops["executed"].append("suitability")
         unvalidated_research = req.is_synthetic_test_input or (
             suitability.outcome != SuitabilityOutcome.ACCEPTED
@@ -533,30 +562,51 @@ class RadiLensPipeline:
             proxy_res = None
             if req.compute_attribution_proxy and combined_mask is not None and first_proxy_candidate is not None:
                 c_exp, c_raw, c_tf = first_proxy_candidate
-                proxy_res = compute_attribution_coverage_proxy(
-                    combined_lung_mask=combined_mask,
-                    raw_attribution_map=c_raw,
-                    transform=c_tf,
-                    model_id=c_exp.model_id,
-                    technique=c_exp.technique,
-                    target_class=c_exp.explained_target_class,
-                    threshold=req.attribution_proxy_threshold,
-                )
+                try:
+                    proxy_res = compute_attribution_coverage_proxy(
+                        combined_lung_mask=combined_mask,
+                        raw_attribution_map=c_raw,
+                        transform=c_tf,
+                        model_id=c_exp.model_id,
+                        technique=c_exp.technique,
+                        target_class=c_exp.explained_target_class,
+                        threshold=req.attribution_proxy_threshold,
+                    )
+                except Exception as proxy_exc:
+                    proxy_err = sanitize_error_message(proxy_exc, "attribution_proxy")
+                    ops["failed"].append("attribution_proxy")
+                    errors.append(f"attribution_proxy: {proxy_err}")
+                    warnings.append(
+                        "Experimental attribution coverage proxy failed and was omitted from severity output."
+                    )
 
-            if isinstance(self.severity_assessor, ExperimentalAffectedAreaAssessor):
-                severity = self.severity_assessor.evaluate(
-                    combined_lung_mask=combined_mask,
-                    candidate_region_mask=candidate_region_mask,
+            try:
+                if isinstance(self.severity_assessor, ExperimentalAffectedAreaAssessor):
+                    severity = self.severity_assessor.evaluate(
+                        combined_lung_mask=combined_mask,
+                        candidate_region_mask=candidate_region_mask,
+                        candidate_mask_source=candidate_mask_source,
+                        segmentation_status=seg_result.status,
+                        attribution_proxy=proxy_res,
+                    )
+                else:
+                    severity = self.severity_assessor.evaluate(
+                        combined_lung_mask=combined_mask,
+                        candidate_region_mask=candidate_region_mask,
+                        candidate_mask_source=candidate_mask_source,
+                        segmentation_status=seg_result.status,
+                    )
+            except Exception as sev_exc:
+                sev_err = sanitize_error_message(sev_exc, "severity_assessment")
+                severity = SeverityResult(
+                    status="failed",
+                    experimental=True,
+                    methodology=getattr(self.severity_assessor, "name", "experimental_lung_coverage_v1"),
+                    methodology_verified=bool(getattr(self.severity_assessor, "verified", False)),
+                    severity_category="UNAVAILABLE_EXPERIMENTAL",
                     candidate_mask_source=candidate_mask_source,
-                    segmentation_status=seg_result.status,
                     attribution_proxy=proxy_res,
-                )
-            else:
-                severity = self.severity_assessor.evaluate(
-                    combined_lung_mask=combined_mask,
-                    candidate_region_mask=candidate_region_mask,
-                    candidate_mask_source=candidate_mask_source,
-                    segmentation_status=seg_result.status,
+                    error=sev_err,
                 )
 
             if severity.status == "failed":
