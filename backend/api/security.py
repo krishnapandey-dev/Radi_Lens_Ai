@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import defaultdict, deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 import secrets
 from pathlib import Path
@@ -192,6 +192,18 @@ def require_authenticated_user(
     email = str(claims.get("email") or f"{user_id}@users.radilens.local")
 
     store.ensure_user_profile(user_id=user_id, email=email)
+    rate_limiter = getattr(request.app.state, "rate_limiter", None)
+    if settings.enable_rate_limit and rate_limiter is not None:
+        allowed, retry_after = rate_limiter.check_and_record(
+            f"user:{user_id}", settings.rate_limit_auth_per_min
+        )
+        if not allowed:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Rate limit exceeded. Please wait before retrying.",
+                headers={"Retry-After": str(retry_after)},
+            )
+
     is_reviewer = store.is_authorized_reviewer(user_id)
     return AuthenticatedUser(
         user_id=user_id,
@@ -220,11 +232,12 @@ def require_trusted_reviewer(
 
 
 class InMemoryRateLimiter:
-    """Thread-safe sliding-window per-key rate limiter (60-second window)."""
+    """Thread-safe bounded sliding-window per-key rate limiter (60-second window)."""
 
-    def __init__(self, window_seconds: float = 60.0) -> None:
+    def __init__(self, window_seconds: float = 60.0, max_keys: int = 4096) -> None:
         self._window = window_seconds
-        self._hits: dict[str, deque[float]] = defaultdict(deque)
+        self._max_keys = max(1, max_keys)
+        self._hits: OrderedDict[str, deque[float]] = OrderedDict()
         self._lock = Lock()
 
     def check_and_record(self, key: str, limit: int) -> tuple[bool, int]:
@@ -234,7 +247,20 @@ class InMemoryRateLimiter:
         now = time.monotonic()
         cutoff = now - self._window
         with self._lock:
-            q = self._hits[key]
+            q = self._hits.get(key)
+            if q is None:
+                if len(self._hits) >= self._max_keys:
+                    # Evict oldest/idle keys to bound memory strictly
+                    stale = [k for k, dq in self._hits.items() if not dq or dq[-1] <= cutoff]
+                    for k in stale[: max(1, len(stale))]:
+                        self._hits.pop(k, None)
+                    while len(self._hits) >= self._max_keys:
+                        self._hits.popitem(last=False)
+                q = deque()
+                self._hits[key] = q
+            else:
+                self._hits.move_to_end(key)
+
             while q and q[0] <= cutoff:
                 q.popleft()
             if len(q) >= limit:

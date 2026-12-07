@@ -204,6 +204,7 @@ def test_two_user_isolation_jwt_and_no_store_headers(tmp_path: Path):
 
         # 4. User A cannot access, modify, or delete User B's patient, upload, or export
         assert client.get(f"/api/v1/patients/{pid_b}", headers=hdr_a).status_code == 404
+        assert "no-store" in client.get("/api/v1/patients", headers=hdr_a).headers.get("cache-control", "")
         assert client.patch(f"/api/v1/patients/{pid_b}", headers=hdr_a, json={"notes": "hacked"}).status_code == 404
         assert client.delete(f"/api/v1/patients/{pid_b}", headers=hdr_a).status_code == 404
         assert client.get(f"/api/v1/uploads/{uid_b}", headers=hdr_a).status_code == 404
@@ -291,3 +292,14 @@ def test_supabase_rls_and_restart_persistence_verified():
     except Exception:
         store.close()
         raise
+
+
+def test_bounded_rate_limiter_eviction():
+    from backend.api.security import InMemoryRateLimiter
+
+    limiter = InMemoryRateLimiter(window_seconds=60.0, max_keys=3)
+    assert limiter.check_and_record("k1", 5)[0] is True
+    assert limiter.check_and_record("k2", 5)[0] is True
+    assert limiter.check_and_record("k3", 5)[0] is True
+    assert limiter.check_and_record("k4", 5)[0] is True
+    assert len(limiter._hits) <= 3
