@@ -22,6 +22,7 @@ import { useQuery } from '@tanstack/react-query';
 import { useState, type ReactNode } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
+import { usePatientNameMap } from '../../hooks/usePatientNameMap';
 import { listBackendNotifications } from '../../services/apiClient';
 import { LogoMark } from './LogoMark';
 
@@ -60,6 +61,7 @@ export function AppShell({
   const { pathname } = useLocation();
   const navigate = useNavigate();
   const { user, profile, signOut } = useAuth();
+  const { patients } = usePatientNameMap();
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -107,7 +109,17 @@ export function AppShell({
     } else if (q.startsWith('RPT-') || q.startsWith('RPT_')) {
       navigate(`/reports/${encodeURIComponent(raw)}/preview`);
     } else {
-      navigate(`/history?q=${encodeURIComponent(raw)}`);
+      const lower = raw.toLowerCase();
+      const matchedPatients = patients.filter(
+        (p) => (p.full_name ?? '').toLowerCase().includes(lower) || p.patient_id.toLowerCase().includes(lower),
+      );
+      if (matchedPatients.length === 1) {
+        navigate(`/patients/${encodeURIComponent(matchedPatients[0].patient_id)}`);
+      } else if (matchedPatients.length > 1) {
+        navigate(`/patients?q=${encodeURIComponent(raw)}`);
+      } else {
+        navigate(`/history?q=${encodeURIComponent(raw)}`);
+      }
     }
   };
 
@@ -293,7 +305,7 @@ export function AppShell({
                 type="search"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search analysis or patient ID…"
+                placeholder="Search analyses or patients…"
                 aria-label="Search analyses or patients"
                 className="w-full min-h-[36px] pl-xl pr-sm py-micro rounded-sm bg-surface text-on-surface border border-outline placeholder:text-text-muted focus:border-primary focus:ring-2 focus:ring-primary/20 focus:outline-none text-body-sm"
               />

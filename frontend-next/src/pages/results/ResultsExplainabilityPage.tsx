@@ -18,6 +18,7 @@ import { ResultsSubNav } from '../../components/ui/ResultsSubNav';
 import { StatusBadge } from '../../components/ui/StatusBadge';
 import { useAnalysisWithArtifacts } from '../../hooks/useAnalysisQuery';
 import { useAuthenticatedImage } from '../../hooks/useAuthenticatedImage';
+import { usePatientNameMap } from '../../hooks/usePatientNameMap';
 import { generateBackendReport } from '../../services/apiClient';
 import type { ModelId, XAITechnique } from '../../types/radiology';
 
@@ -41,6 +42,7 @@ export function ResultsExplainabilityPage() {
   const queryClient = useQueryClient();
   const { job, result, artifacts, isLoading, isArtifactsLoading, error } =
     useAnalysisWithArtifacts(analysisId);
+  const { getPatientDisplay } = usePatientNameMap();
 
   const modelKeys = (result ? Object.keys(result.predictions) : []) as ModelId[];
   const defaultModel: ModelId = modelKeys.includes('davit_tiny')
@@ -225,7 +227,7 @@ export function ResultsExplainabilityPage() {
       breadcrumbs={[
         { label: 'Workspace', to: '/dashboard' },
         { label: 'History', to: '/history' },
-        { label: job.patient_id ? `Patient ${job.patient_id}` : 'Standalone Analysis' },
+        { label: job.patient_id ? getPatientDisplay(job.patient_id) : 'Standalone Analysis' },
       ]}
     >
       {/* Primary Assessment Header */}
@@ -252,7 +254,7 @@ export function ResultsExplainabilityPage() {
           </div>
           <h1 className="font-headline text-headline-md text-on-surface">{headlineText}</h1>
           <p className="font-body text-body-sm text-text-muted">
-            {job.patient_id ? `Patient ID: ${job.patient_id}` : 'Standalone Analysis'} ·{' '}
+            {job.patient_id ? `${getPatientDisplay(job.patient_id)} (${job.patient_id})` : 'Standalone Analysis'} ·{' '}
             {result.timestamp_utc.slice(0, 16).replace('T', ' ')} UTC
           </p>
         </div>

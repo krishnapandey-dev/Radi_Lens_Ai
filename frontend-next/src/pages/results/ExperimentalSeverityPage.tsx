@@ -5,6 +5,7 @@ import { RecordNotFoundState } from '../../components/ui/RecordNotFoundState';
 import { ResultsSubNav } from '../../components/ui/ResultsSubNav';
 import { StatusBadge } from '../../components/ui/StatusBadge';
 import { useAnalysisWithArtifacts } from '../../hooks/useAnalysisQuery';
+import { usePatientNameMap } from '../../hooks/usePatientNameMap';
 
 const MODEL_DISPLAY: Record<string, string> = {
   davit_tiny: 'DaViT-Tiny',
@@ -16,6 +17,7 @@ const MODEL_DISPLAY: Record<string, string> = {
 export function ExperimentalSeverityPage() {
   const { analysisId = '' } = useParams();
   const { job, result, isLoading, error } = useAnalysisWithArtifacts(analysisId);
+  const { getPatientDisplay } = usePatientNameMap();
 
   if (isLoading) {
     return (
@@ -68,7 +70,7 @@ export function ExperimentalSeverityPage() {
     <AppShell
       breadcrumbs={[
         { label: 'Workspace', to: '/dashboard' },
-        { label: job.patient_id ? `Patient ${job.patient_id}` : 'Analysis', to: `/results/${job.analysis_id}` },
+        { label: job.patient_id ? getPatientDisplay(job.patient_id) : 'Analysis', to: `/results/${job.analysis_id}` },
         { label: 'Severity' },
       ]}
     >

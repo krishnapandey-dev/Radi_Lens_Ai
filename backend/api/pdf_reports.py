@@ -140,7 +140,7 @@ def generate_analysis_pdf_report(
         )
         story.append(p_table)
     else:
-        story.append(Paragraph("Scope: Standalone analysis (no pseudonymous patient linked).", body_style))
+        story.append(Paragraph("Scope: Standalone analysis (no patient linked).", body_style))
 
     result = job.result
     if result is None:
