@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from collections import defaultdict, deque
 from dataclasses import dataclass
 import secrets
 from pathlib import Path
+from threading import Lock
+import time
 from typing import Any, Literal
 
 from fastapi import Depends, Header, HTTPException, Request, status
@@ -200,14 +203,45 @@ def require_authenticated_user(
 
 def require_trusted_reviewer(
     user: AuthenticatedUser = Depends(require_authenticated_user),
+    settings: ApiSettings = Depends(get_api_settings),
 ) -> AuthenticatedUser:
     """Enforce server-assigned reviewer permission separately from ordinary researcher access."""
+    if settings.is_production and not settings.enable_operator_review_routes:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cross-user operator review endpoints are disabled in production.",
+        )
     if not user.is_reviewer:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Trusted reviewer authorization is required for image review decisions.",
         )
     return user
+
+
+class InMemoryRateLimiter:
+    """Thread-safe sliding-window per-key rate limiter (60-second window)."""
+
+    def __init__(self, window_seconds: float = 60.0) -> None:
+        self._window = window_seconds
+        self._hits: dict[str, deque[float]] = defaultdict(deque)
+        self._lock = Lock()
+
+    def check_and_record(self, key: str, limit: int) -> tuple[bool, int]:
+        """Return (allowed, retry_after_seconds)."""
+        if limit <= 0:
+            return True, 0
+        now = time.monotonic()
+        cutoff = now - self._window
+        with self._lock:
+            q = self._hits[key]
+            while q and q[0] <= cutoff:
+                q.popleft()
+            if len(q) >= limit:
+                retry_after = max(1, int(self._window - (now - q[0])) + 1)
+                return False, retry_after
+            q.append(now)
+            return True, 0
 
 
 # Backwards-compatible alias for legacy tests/imports

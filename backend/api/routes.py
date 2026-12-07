@@ -509,7 +509,11 @@ def get_upload_image(
         ) from exc
 
     media_type = "image/jpeg" if record.detected_format == "JPEG" else "image/png"
-    return StreamingResponse(stream, media_type=media_type)
+    return StreamingResponse(
+        stream,
+        media_type=media_type,
+        headers={"Cache-Control": "no-store, private", "Pragma": "no-cache"},
+    )
 
 
 @router.delete(
@@ -590,6 +594,7 @@ def get_pending_upload_image_for_review(
         return StreamingResponse(
             storage.iter_stream(str(record.stored_path)),
             media_type=media_type,
+            headers={"Cache-Control": "no-store, private", "Pragma": "no-cache"},
         )
     except ObjectNotFoundError as exc:
         raise HTTPException(
@@ -1050,7 +1055,11 @@ def get_analysis_artifact(
             detail=sanitize_error_message(exc, "artifact_stream"),
         ) from exc
 
-    return StreamingResponse(stream, media_type=record.item.media_type)
+    return StreamingResponse(
+        stream,
+        media_type=record.item.media_type,
+        headers={"Cache-Control": "no-store, private", "Pragma": "no-cache"},
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1361,7 +1370,11 @@ def download_report_pdf(
     return StreamingResponse(
         stream,
         media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="{report_id}.pdf"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="{report_id}.pdf"',
+            "Cache-Control": "no-store, private",
+            "Pragma": "no-cache",
+        },
     )
 
 
@@ -1636,5 +1649,9 @@ def export_research_bundle(
     return StreamingResponse(
         _stream_and_close(),
         media_type="application/zip",
-        headers={"Content-Disposition": 'attachment; filename="radilens_research_export.zip"'},
+        headers={
+            "Content-Disposition": 'attachment; filename="radilens_research_export.zip"',
+            "Cache-Control": "no-store, private",
+            "Pragma": "no-cache",
+        },
     )

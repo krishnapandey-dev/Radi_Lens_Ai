@@ -46,8 +46,26 @@ class ApiSettings:
 
     host: str = field(default_factory=lambda: os.getenv("RADILENS_API_HOST", "127.0.0.1"))
     port: int = field(default_factory=lambda: int(os.getenv("RADILENS_API_PORT", "8000")))
+    environment: Literal["development", "production"] = field(
+        default_factory=lambda: os.getenv("RADILENS_ENV", "development").strip().lower()  # type: ignore[arg-type]
+    )
     cors_origins: tuple[str, ...] = field(
         default_factory=lambda: _parse_origins(os.getenv("RADILENS_CORS_ORIGINS"))
+    )
+    enable_rate_limit: bool = field(
+        default_factory=lambda: _env_bool("RADILENS_ENABLE_RATE_LIMIT", True)
+    )
+    rate_limit_auth_per_min: int = field(
+        default_factory=lambda: int(os.getenv("RADILENS_RATE_LIMIT_AUTH_PER_MIN", "120"))
+    )
+    rate_limit_anon_per_min: int = field(
+        default_factory=lambda: int(os.getenv("RADILENS_RATE_LIMIT_ANON_PER_MIN", "60"))
+    )
+    enable_operator_review_routes: bool = field(
+        default_factory=lambda: _env_bool(
+            "RADILENS_ENABLE_OPERATOR_REVIEW_ROUTES",
+            os.getenv("RADILENS_ENV", "development").strip().lower() != "production",
+        )
     )
 
     # Authentication & database
@@ -132,6 +150,10 @@ class ApiSettings:
     service_version: str = "4.1.0"
 
     def __post_init__(self) -> None:
+        if self.environment not in ("development", "production"):
+            raise ValueError(
+                f"Unsupported RADILENS_ENV='{self.environment}'. Allowed values: 'development', 'production'."
+            )
         if self.auth_mode not in ("supabase", "local_dev"):
             raise ValueError(
                 f"Unsupported RADILENS_AUTH_MODE='{self.auth_mode}'. Allowed values: 'supabase', 'local_dev'."
@@ -140,6 +162,19 @@ class ApiSettings:
             raise ValueError(
                 f"Unsupported RADILENS_STORAGE_PROVIDER='{self.storage_provider}'. Allowed values: 'r2', 'local'."
             )
+        if self.environment == "production":
+            if self.auth_mode == "local_dev" or self.enable_local_operator_mode:
+                raise ValueError(
+                    "Local operator authentication must be disabled in production (RADILENS_ENV=production)."
+                )
+            if "*" in self.cors_origins:
+                raise ValueError(
+                    "Wildcard CORS origin '*' is prohibited in production (RADILENS_ENV=production)."
+                )
+
+    @property
+    def is_production(self) -> bool:
+        return self.environment == "production"
 
     @property
     def effective_r2_endpoint(self) -> str | None:
