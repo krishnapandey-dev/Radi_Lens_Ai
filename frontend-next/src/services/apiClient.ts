@@ -71,6 +71,25 @@ async function resolveAccessToken(explicitToken?: string): Promise<string | null
   return data.session?.access_token ?? null;
 }
 
+function formatUserFacingError(code: string, rawDetail: string, status: number): string {
+  if (code === 'validation_error' || /^body\./i.test(rawDetail)) {
+    if (rawDetail.includes('body.mode')) {
+      return 'The selected analysis type is unavailable on the server. Please refresh and try again.';
+    }
+    return 'Some submitted information is invalid. Please check your entries and try again.';
+  }
+  if (status === 401) {
+    return 'Your session has expired. Please sign in again.';
+  }
+  if (status === 413) {
+    return 'Storage limit reached or file is too large for this workspace.';
+  }
+  if (status === 429) {
+    return 'The analysis service is currently busy with other requests. Please wait a moment and try again.';
+  }
+  return rawDetail;
+}
+
 async function parseErrorResponse(resp: Response): Promise<ApiError> {
   let code = `http_${resp.status}`;
   let detail = `Request failed with HTTP ${resp.status}.`;
@@ -82,11 +101,12 @@ async function parseErrorResponse(resp: Response): Promise<ApiError> {
   } catch {
     // Keep generic HTTP error message if body is not JSON
   }
+  const friendlyDetail = formatUserFacingError(code, detail, resp.status);
   const isSessionExpired = resp.status === 401;
   if (isSessionExpired && sessionExpiredListener) {
     sessionExpiredListener();
   }
-  return new ApiError({ status: resp.status, code, detail, isSessionExpired });
+  return new ApiError({ status: resp.status, code, detail: friendlyDetail, isSessionExpired });
 }
 
 export async function apiJson<T>(
