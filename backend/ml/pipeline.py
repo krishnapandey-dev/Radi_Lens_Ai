@@ -19,6 +19,7 @@ from backend.ml.explainability.gradcam_plus import explain_gradcam_plus
 from backend.ml.explainability.lime_explainer import explain_lime
 from backend.ml.explainability.shap_explainer import explain_shap
 from backend.ml.preprocessing import prepare_classifier_inputs
+from backend.ml.regional_attribution import compute_regional_lung_attribution
 from backend.ml.registry import LoadedModelEntry, ModelRegistry
 from backend.ml.security import (
     ResourceBudgetError,
@@ -47,6 +48,7 @@ from backend.schemas import (
     SpatialTransform,
     SuitabilityOutcome,
     SuitabilityResult,
+    UploadValidationDecision,
     ValidationResult,
     XAITechnique,
 )
@@ -155,6 +157,7 @@ class RadiLensPipeline:
         budget: dict[str, int],
         req_id: str,
         capture_proxy_candidate: bool,
+        seg_bundle: SegmentationBundle | None = None,
         on_explanation_step: Callable[[bool], None] | None = None,
     ) -> tuple[
         ModelPrediction,
@@ -229,7 +232,13 @@ class RadiLensPipeline:
 
                     for tech in techniques:
                         need_raw_proxy = capture_proxy_candidate and proxy_candidate is None
-                        raw_sink: list[np.ndarray] | None = [] if need_raw_proxy else None
+                        has_seg_masks = (
+                            seg_bundle is not None
+                            and seg_bundle.result.status == "success"
+                            and seg_bundle.left_mask is not None
+                            and seg_bundle.right_mask is not None
+                        )
+                        raw_sink: list[np.ndarray] | None = [] if (need_raw_proxy or has_seg_masks) else None
                         try:
                             exp = self._run_explanation(
                                 technique=tech,
@@ -253,6 +262,19 @@ class RadiLensPipeline:
                                 explained_target_class=entry.metadata.class_names[target_idx],
                                 target_class_index=target_idx,
                                 error=sanitize_error_message(xai_exc, f"xai_{model_id}_{tech.value}"),
+                            )
+                        if exp.status == "success" and has_seg_masks and raw_sink:
+                            assert seg_bundle is not None
+                            exp.regional_attribution = compute_regional_lung_attribution(
+                                left_mask=seg_bundle.left_mask,
+                                right_mask=seg_bundle.right_mask,
+                                raw_attribution_map=raw_sink[0],
+                                transform=spatial_transform,
+                                model_id=model_id,
+                                technique=tech,
+                                explained_target_class=exp.explained_target_class,
+                                attribution_type=exp.attribution_type,
+                                attention_threshold=req.attribution_proxy_threshold,
                             )
                         model_explanations.append(exp)
                         if exp.status == "success":
@@ -313,6 +335,137 @@ class RadiLensPipeline:
             executed_ops,
             failed_ops,
             skipped_ops,
+        )
+
+    AUTO_VALIDATION_METHOD = "cxr_auto_validation_v1"
+    AUTO_VALIDATION_POLICY_VERSION = "2026-12-08.v1"
+
+    def validate_uploaded_image(
+        self,
+        image,
+        *,
+        sha256: str,
+    ) -> UploadValidationDecision:
+        """Run multi-gate server-side automatic upload validation bound to exact SHA-256 digest.
+
+        Gates:
+        1. Technical quality & chromatic check (rejects blank, over/underexposed, low-contrast, color images).
+        2. Pretrained frontal/lateral view screening (rejects lateral views and low frontal scores < 0.85).
+        3. Anatomical bilateral lung segmentation (PSPNet Left/Right lung presence, plausible coverage & geometry).
+        """
+        try:
+            suitability = self.suitability_assessor.assess(image, config=self.config)
+        except Exception as exc:
+            return UploadValidationDecision(
+                accepted=False,
+                review_status="auto_rejected",
+                method=self.AUTO_VALIDATION_METHOD,
+                policy_version=self.AUTO_VALIDATION_POLICY_VERSION,
+                validated_sha256=sha256,
+                user_message="Unable to verify image quality automatically. Please try uploading a clear frontal chest X-ray.",
+                reasons=[sanitize_error_message(exc, "auto_suitability")],
+            )
+
+        if (
+            suitability.outcome == SuitabilityOutcome.REJECTED
+            or suitability.radiographic_verification_status == "VERIFIER_UNAVAILABLE_FAIL_CLOSED"
+        ):
+            reasons = list(suitability.reasons)
+            joined = " ".join(reasons).lower()
+            if "color" in joined or "chromatic" in joined:
+                msg = "Color photographs are not supported. Please upload a grayscale frontal chest X-ray (JPEG or PNG)."
+            elif "lateral" in joined or "non-frontal" in joined:
+                msg = "Lateral or non-frontal views are not supported. Please upload a frontal (PA/AP) chest X-ray."
+            elif "blank" in joined or "underexposure" in joined or "overexposure" in joined or "contrast" in joined:
+                msg = "Image contrast or exposure is too poor for analysis. Please upload a clearer frontal chest X-ray."
+            elif "unavailable" in joined:
+                msg = "Automatic X-ray verification is currently unavailable. Please try again shortly."
+            else:
+                msg = "This image could not be accepted as a valid frontal chest X-ray."
+            return UploadValidationDecision(
+                accepted=False,
+                review_status="auto_rejected",
+                method=self.AUTO_VALIDATION_METHOD,
+                policy_version=self.AUTO_VALIDATION_POLICY_VERSION,
+                validated_sha256=sha256,
+                user_message=msg,
+                reasons=reasons,
+                checks={"suitability_status": suitability.radiographic_verification_status},
+            )
+
+        frontal_score = (
+            suitability.verifier_scores.get("uncalibrated_frontal_score")
+            if suitability.verifier_scores
+            else None
+        )
+        if frontal_score is None or frontal_score < 0.85:
+            return UploadValidationDecision(
+                accepted=False,
+                review_status="auto_rejected",
+                method=self.AUTO_VALIDATION_METHOD,
+                policy_version=self.AUTO_VALIDATION_POLICY_VERSION,
+                validated_sha256=sha256,
+                user_message="This image does not appear to be a standard frontal chest X-ray. Please upload a clear frontal (PA/AP) chest radiograph.",
+                reasons=list(suitability.reasons) + [f"Frontal view score ({frontal_score}) below automatic acceptance threshold (0.85)."],
+                checks={"frontal_score": frontal_score},
+            )
+
+        seg_bundle = self.segmenter.segment(image, save_artifacts=False)
+        q = seg_bundle.result.quality
+        if (
+            seg_bundle.result.status != "success"
+            or q is None
+            or not q.left_lung_present
+            or not q.right_lung_present
+            or not q.plausible_coverage
+            or not q.plausible_geometry
+            or seg_bundle.left_mask is None
+            or seg_bundle.right_mask is None
+        ):
+            return UploadValidationDecision(
+                accepted=False,
+                review_status="auto_rejected",
+                method=self.AUTO_VALIDATION_METHOD,
+                policy_version=self.AUTO_VALIDATION_POLICY_VERSION,
+                validated_sha256=sha256,
+                user_message="Unable to detect clear bilateral lung fields in this image. Please upload a valid frontal chest X-ray.",
+                reasons=list(q.warnings if q else []) + [f"Segmentation status={seg_bundle.result.status}"],
+                checks={
+                    "frontal_score": frontal_score,
+                    "segmentation_status": seg_bundle.result.status,
+                },
+            )
+
+        left_xs = np.where(seg_bundle.left_mask > 0)[1]
+        right_xs = np.where(seg_bundle.right_mask > 0)[1]
+        if left_xs.size == 0 or right_xs.size == 0 or float(np.mean(left_xs)) <= float(np.mean(right_xs)):
+            return UploadValidationDecision(
+                accepted=False,
+                review_status="auto_rejected",
+                method=self.AUTO_VALIDATION_METHOD,
+                policy_version=self.AUTO_VALIDATION_POLICY_VERSION,
+                validated_sha256=sha256,
+                user_message="Lung field orientation could not be verified as a standard frontal chest X-ray.",
+                reasons=["Anatomical left/right lung horizontal separation check failed."],
+                checks={"frontal_score": frontal_score, "segmentation_status": seg_bundle.result.status},
+            )
+
+        return UploadValidationDecision(
+            accepted=True,
+            review_status="auto_accepted",
+            method=self.AUTO_VALIDATION_METHOD,
+            policy_version=self.AUTO_VALIDATION_POLICY_VERSION,
+            validated_sha256=sha256,
+            user_message="Frontal chest X-ray validated automatically.",
+            reasons=[
+                "Passed technical quality, frontal view screening, and bilateral anatomical lung checks."
+            ],
+            checks={
+                "frontal_score": frontal_score,
+                "combined_lung_coverage": q.combined_lung_coverage,
+                "left_lung_coverage": q.left_lung_coverage,
+                "right_lung_coverage": q.right_lung_coverage,
+            },
         )
 
     def analyze(
@@ -602,6 +755,7 @@ class RadiLensPipeline:
                 budget=budget,
                 req_id=req_id,
                 capture_proxy_candidate=(req.compute_attribution_proxy and first_proxy_candidate is None),
+                seg_bundle=seg_bundle,
                 on_explanation_step=_on_xai_step,
             )
             predictions[model_id] = pred

@@ -52,6 +52,9 @@ class StoredUploadRecord:
     review_status: ReviewStatus = "pending_review"
     reviewed_sha256: str | None = None
     reviewer_note: str | None = None
+    validation_source: Literal["auto_policy", "human_reviewer", "pending"] = "pending"
+    validation_method: str | None = None
+    validation_policy_version: str | None = None
     created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
     @property
@@ -70,6 +73,9 @@ class StoredUploadRecord:
             review_status=self.review_status,
             reviewed_sha256=self.reviewed_sha256,
             reviewer_note=self.reviewer_note,
+            validation_source=self.validation_source,
+            validation_method=self.validation_method,
+            validation_policy_version=self.validation_policy_version,
             created_at=self.created_at,
             image_url=f"{api_prefix}/uploads/{self.upload_id}/image",
         )

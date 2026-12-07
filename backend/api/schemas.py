@@ -12,7 +12,8 @@ from backend.schemas import AnalysisMode, AnalysisResponse, ModelId, Preprocessi
 
 
 JobStatus = Literal["queued", "running", "completed", "partial_success", "failed"]
-ReviewStatus = Literal["pending_review", "approved", "rejected"]
+ReviewStatus = Literal["auto_accepted", "auto_rejected", "pending_review", "approved", "rejected"]
+ValidationSource = Literal["auto_policy", "human_reviewer", "pending"]
 PatientStatus = Literal["Active", "Archived"]
 PatientSex = Literal["F", "M", "Unspecified"]
 PatientGender = Literal["Female", "Male", "Other", "Unspecified"]
@@ -106,6 +107,9 @@ class PublicUploadResponse(BaseModel):
     review_status: ReviewStatus
     reviewed_sha256: str | None = None
     reviewer_note: str | None = None
+    validation_source: ValidationSource = "pending"
+    validation_method: str | None = None
+    validation_policy_version: str | None = None
     created_at: str
     image_url: str
 

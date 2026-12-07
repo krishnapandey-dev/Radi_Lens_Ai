@@ -122,6 +122,13 @@ export function AttributionOverlayGraphic({
   );
 }
 
+const MODEL_DISPLAY_NAMES: Record<ModelId, string> = {
+  davit_tiny: 'DaViT-Tiny',
+  densenet121: 'DenseNet121',
+  resnet18: 'ResNet18',
+  vgg16: 'VGG16',
+};
+
 export function XaiViewport({
   imagePreviewUrl,
   xaiOverlayUrl,
@@ -133,6 +140,7 @@ export function XaiViewport({
   selectedTechnique,
   onSelectTechnique,
   targetClass,
+  selectedModelPneumoniaScore = null,
 }: {
   imagePreviewUrl?: string | null;
   xaiOverlayUrl?: string | null;
@@ -144,13 +152,14 @@ export function XaiViewport({
   selectedTechnique: XAITechnique | null;
   onSelectTechnique: (t: XAITechnique) => void;
   targetClass: string;
+  selectedModelPneumoniaScore?: number | null;
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [scale, setScale] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [dragging, setDragging] = useState(false);
   const [dragOrigin, setDragOrigin] = useState({ x: 0, y: 0 });
-  const [opacity, setOpacity] = useState(85);
+  const [opacity, setOpacity] = useState(55);
   const [isFullscreen, setIsFullscreen] = useState(false);
 
   const activeTech: XAITechnique = selectedTechnique ?? 'gradcam';
@@ -215,7 +224,7 @@ export function XaiViewport({
           >
             {availableModels.map((m) => (
               <option key={m} value={m}>
-                {m}
+                {MODEL_DISPLAY_NAMES[m] ?? m}
               </option>
             ))}
           </select>
@@ -417,6 +426,17 @@ export function XaiViewport({
           />
           <span className="font-mono text-mono-sm text-on-viewer-canvas tabular-nums">{opacity}%</span>
         </label>
+
+        {selectedModelPneumoniaScore !== null && selectedModelPneumoniaScore !== undefined && (
+          <div className="inline-flex items-center gap-xs px-sm py-micro rounded-xs bg-on-surface border border-on-surface-variant/40">
+            <span className="font-label text-label-md text-outline-strong">
+              {MODEL_DISPLAY_NAMES[selectedModel] ?? selectedModel} Pneumonia Score:
+            </span>
+            <span className="font-mono text-mono-sm font-semibold text-on-viewer-canvas tabular-nums">
+              {(selectedModelPneumoniaScore * 100).toFixed(1)}%
+            </span>
+          </div>
+        )}
 
         {!isSigned ? (
           <div className="flex items-center gap-xs">

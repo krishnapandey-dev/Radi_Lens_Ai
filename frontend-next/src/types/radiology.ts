@@ -112,6 +112,36 @@ export interface SegmentationResult {
   error: string | null;
 }
 
+export interface RegionalLungAttribution {
+  status: 'success' | 'unavailable' | 'failed';
+  model_id: string;
+  technique: XAITechnique;
+  explained_target_class: string;
+  attribution_type: 'non_negative_activation' | 'signed_contribution';
+  anatomical_orientation: string;
+  left_lung_contribution_fraction: number | null;
+  right_lung_contribution_fraction: number | null;
+  left_upper_contribution_fraction: number | null;
+  left_lower_contribution_fraction: number | null;
+  right_upper_contribution_fraction: number | null;
+  right_lower_contribution_fraction: number | null;
+  highest_attribution_region: string | null;
+  inside_lung_fraction: number | null;
+  outside_lung_fraction: number | null;
+  combined_lung_attention_coverage: number | null;
+  left_lung_attention_coverage: number | null;
+  right_lung_attention_coverage: number | null;
+  left_upper_attention_coverage: number | null;
+  left_lower_attention_coverage: number | null;
+  right_upper_attention_coverage: number | null;
+  right_lower_attention_coverage: number | null;
+  has_negative_evidence: boolean;
+  left_lung_negative_fraction: number | null;
+  right_lung_negative_fraction: number | null;
+  unavailable_reason: string | null;
+  disclaimer: string;
+}
+
 export interface ExplanationResult {
   model_id: ModelId;
   technique: XAITechnique;
@@ -129,6 +159,7 @@ export interface ExplanationResult {
   observed_region_coverage: number | null;
   surrogate_fidelity: Record<string, number> | null;
   quality_metrics: Record<string, number | string> | null;
+  regional_attribution?: RegionalLungAttribution | null;
   scientific_limitations: string[];
   attribution_disclaimer: string;
   error: string | null;
@@ -288,7 +319,7 @@ export interface XAIMethodInfo {
 // ---------------------------------------------------------------------------
 
 export type JobStatus = 'queued' | 'running' | 'completed' | 'partial_success' | 'failed';
-export type ReviewStatus = 'pending_review' | 'approved' | 'rejected';
+export type ReviewStatus = 'auto_accepted' | 'auto_rejected' | 'pending_review' | 'approved' | 'rejected';
 
 export interface HealthResponse {
   status: 'ok' | 'degraded';
