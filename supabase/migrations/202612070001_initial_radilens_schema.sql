@@ -1,18 +1,5 @@
--- RadiLens V2 Phase 4.1 Initial PostgreSQL + RLS Schema
--- Target: Supabase PostgreSQL (compatible with local Postgres testing via custom current_setting claims)
-
--- Helper returning the authenticated subject ID from Supabase JWT claims.
--- Falls back to custom `app.current_user_id` only inside controlled test transactions.
-CREATE OR REPLACE FUNCTION public.radilens_current_user_id()
-RETURNS TEXT
-LANGUAGE sql
-STABLE
-AS $$
-  SELECT COALESCE(
-    NULLIF(current_setting('request.jwt.claim.sub', true), ''),
-    NULLIF(current_setting('app.current_user_id', true), '')
-  );
-$$;
+-- RadiLens V2 Phase 4.1 Production PostgreSQL + Supabase RLS Schema
+-- Uses Supabase `auth.uid()::text` exclusively (no test-only identity fallbacks).
 
 -- 1. User Profiles
 CREATE TABLE IF NOT EXISTS public.user_profiles (
@@ -39,9 +26,9 @@ CREATE TABLE IF NOT EXISTS public.user_preferences (
   CONSTRAINT chk_quick_mode_gradcam CHECK (default_mode <> 'quick' OR default_xai = 'gradcam')
 );
 
--- 3. Server-Assigned Authorized Reviewers (no self-service write access)
+-- 3. Server-Assigned Authorized Reviewers (protected by RESTRICT against profile cascade)
 CREATE TABLE IF NOT EXISTS public.authorized_reviewers (
-  user_id TEXT PRIMARY KEY REFERENCES public.user_profiles(user_id) ON DELETE CASCADE,
+  user_id TEXT PRIMARY KEY REFERENCES public.user_profiles(user_id) ON DELETE RESTRICT,
   granted_by TEXT NOT NULL,
   note TEXT,
   active BOOLEAN NOT NULL DEFAULT true,
@@ -64,10 +51,10 @@ CREATE TABLE IF NOT EXISTS public.patients (
 
 CREATE INDEX IF NOT EXISTS idx_patients_user_updated ON public.patients (user_id, updated_at DESC);
 
--- 5. Uploaded Image Metadata (binary object key ready for Phase 4.2 R2 storage)
+-- 5. Uploaded Image Metadata (protected by RESTRICT against profile cascade; R2-ready)
 CREATE TABLE IF NOT EXISTS public.uploads (
   upload_id TEXT PRIMARY KEY,
-  user_id TEXT NOT NULL REFERENCES public.user_profiles(user_id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES public.user_profiles(user_id) ON DELETE RESTRICT,
   original_filename TEXT NOT NULL,
   storage_provider TEXT NOT NULL DEFAULT 'local' CHECK (storage_provider IN ('local', 'r2')),
   storage_key TEXT NOT NULL,
@@ -92,15 +79,15 @@ CREATE TABLE IF NOT EXISTS public.image_reviews (
   expected_sha256 TEXT NOT NULL,
   note TEXT,
   reviewed_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  FOREIGN KEY (owner_user_id, upload_id) REFERENCES public.uploads(user_id, upload_id) ON DELETE CASCADE
+  FOREIGN KEY (owner_user_id, upload_id) REFERENCES public.uploads(user_id, upload_id) ON DELETE RESTRICT
 );
 
 CREATE INDEX IF NOT EXISTS idx_image_reviews_upload_time ON public.image_reviews (upload_id, reviewed_at DESC);
 
--- 7. Analysis Jobs & Preserved Request Configuration
+-- 7. Analysis Jobs & Preserved Request Configuration (protected by RESTRICT against profile cascade)
 CREATE TABLE IF NOT EXISTS public.analysis_jobs (
   analysis_id TEXT PRIMARY KEY,
-  user_id TEXT NOT NULL REFERENCES public.user_profiles(user_id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES public.user_profiles(user_id) ON DELETE RESTRICT,
   upload_id TEXT NOT NULL,
   patient_id TEXT,
   job_status TEXT NOT NULL CHECK (job_status IN ('queued', 'running', 'completed', 'partial_success', 'failed')),
@@ -193,7 +180,78 @@ CREATE TABLE IF NOT EXISTS public.activity_history (
 CREATE INDEX IF NOT EXISTS idx_activity_history_user_time ON public.activity_history (user_id, timestamp_utc DESC);
 
 -- ---------------------------------------------------------------------------
--- Row-Level Security (RLS)
+-- Explicit Database Grants (Least Privilege for PostgREST / Supabase Roles)
+-- ---------------------------------------------------------------------------
+
+REVOKE ALL ON
+  public.user_profiles,
+  public.user_preferences,
+  public.authorized_reviewers,
+  public.patients,
+  public.uploads,
+  public.image_reviews,
+  public.analysis_jobs,
+  public.analysis_results,
+  public.artifact_metadata,
+  public.pdf_reports,
+  public.notifications,
+  public.activity_history
+FROM PUBLIC;
+
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+    REVOKE ALL ON
+      public.user_profiles,
+      public.user_preferences,
+      public.authorized_reviewers,
+      public.patients,
+      public.uploads,
+      public.image_reviews,
+      public.analysis_jobs,
+      public.analysis_results,
+      public.artifact_metadata,
+      public.pdf_reports,
+      public.notifications,
+      public.activity_history
+    FROM anon;
+  END IF;
+
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+    REVOKE ALL ON
+      public.authorized_reviewers,
+      public.uploads,
+      public.image_reviews,
+      public.analysis_jobs,
+      public.analysis_results,
+      public.artifact_metadata,
+      public.pdf_reports,
+      public.notifications,
+      public.activity_history
+    FROM authenticated;
+
+    GRANT SELECT, INSERT, UPDATE, DELETE ON
+      public.user_profiles,
+      public.user_preferences,
+      public.patients
+    TO authenticated;
+
+    GRANT SELECT ON
+      public.authorized_reviewers,
+      public.uploads,
+      public.image_reviews,
+      public.analysis_jobs,
+      public.analysis_results,
+      public.artifact_metadata,
+      public.pdf_reports,
+      public.notifications,
+      public.activity_history
+    TO authenticated;
+  END IF;
+END $$;
+
+-- ---------------------------------------------------------------------------
+-- Row-Level Security (RLS) using Supabase `auth.uid()::text`
 -- ---------------------------------------------------------------------------
 
 ALTER TABLE public.user_profiles ENABLE ROW LEVEL SECURITY;
@@ -213,69 +271,67 @@ ALTER TABLE public.activity_history ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS profiles_owner_all ON public.user_profiles;
 CREATE POLICY profiles_owner_all ON public.user_profiles
   FOR ALL
-  USING (user_id = public.radilens_current_user_id())
-  WITH CHECK (user_id = public.radilens_current_user_id());
+  USING (user_id = auth.uid()::text)
+  WITH CHECK (user_id = auth.uid()::text);
 
 DROP POLICY IF EXISTS preferences_owner_all ON public.user_preferences;
 CREATE POLICY preferences_owner_all ON public.user_preferences
   FOR ALL
-  USING (user_id = public.radilens_current_user_id())
-  WITH CHECK (user_id = public.radilens_current_user_id());
+  USING (user_id = auth.uid()::text)
+  WITH CHECK (user_id = auth.uid()::text);
 
 -- Authorized reviewers: owner read-only; NO client insert/update/delete
 DROP POLICY IF EXISTS reviewers_read_own ON public.authorized_reviewers;
 CREATE POLICY reviewers_read_own ON public.authorized_reviewers
   FOR SELECT
-  USING (user_id = public.radilens_current_user_id());
+  USING (user_id = auth.uid()::text);
 
 -- Patients: owner isolated CRUD
 DROP POLICY IF EXISTS patients_owner_all ON public.patients;
 CREATE POLICY patients_owner_all ON public.patients
   FOR ALL
-  USING (user_id = public.radilens_current_user_id())
-  WITH CHECK (user_id = public.radilens_current_user_id());
+  USING (user_id = auth.uid()::text)
+  WITH CHECK (user_id = auth.uid()::text);
 
--- Uploads: owner read only via RLS (mutations via trusted backend)
+-- Uploads & trusted reviews: owner read only via RLS
 DROP POLICY IF EXISTS uploads_owner_select ON public.uploads;
 CREATE POLICY uploads_owner_select ON public.uploads
   FOR SELECT
-  USING (user_id = public.radilens_current_user_id());
+  USING (user_id = auth.uid()::text);
 
--- Image reviews: owner read only; ordinary clients CANNOT insert/update/delete approvals
 DROP POLICY IF EXISTS image_reviews_owner_select ON public.image_reviews;
 CREATE POLICY image_reviews_owner_select ON public.image_reviews
   FOR SELECT
-  USING (owner_user_id = public.radilens_current_user_id());
+  USING (owner_user_id = auth.uid()::text);
 
--- Analysis jobs & results & artifacts: owner read only; ordinary clients CANNOT forge job_status or results
+-- Analysis jobs, results & artifacts: owner read only
 DROP POLICY IF EXISTS analysis_jobs_owner_select ON public.analysis_jobs;
 CREATE POLICY analysis_jobs_owner_select ON public.analysis_jobs
   FOR SELECT
-  USING (user_id = public.radilens_current_user_id());
+  USING (user_id = auth.uid()::text);
 
 DROP POLICY IF EXISTS analysis_results_owner_select ON public.analysis_results;
 CREATE POLICY analysis_results_owner_select ON public.analysis_results
   FOR SELECT
-  USING (user_id = public.radilens_current_user_id());
+  USING (user_id = auth.uid()::text);
 
 DROP POLICY IF EXISTS artifact_metadata_owner_select ON public.artifact_metadata;
 CREATE POLICY artifact_metadata_owner_select ON public.artifact_metadata
   FOR SELECT
-  USING (user_id = public.radilens_current_user_id());
+  USING (user_id = auth.uid()::text);
 
--- Reports: owner read only (PDFs generated & managed by trusted FastAPI backend)
+-- Reports, notifications & activity: owner read only
 DROP POLICY IF EXISTS pdf_reports_owner_select ON public.pdf_reports;
 CREATE POLICY pdf_reports_owner_select ON public.pdf_reports
   FOR SELECT
-  USING (user_id = public.radilens_current_user_id());
+  USING (user_id = auth.uid()::text);
 
--- Notifications & activity: owner read only (server-generated records)
 DROP POLICY IF EXISTS notifications_owner_select ON public.notifications;
 CREATE POLICY notifications_owner_select ON public.notifications
   FOR SELECT
-  USING (user_id = public.radilens_current_user_id());
+  USING (user_id = auth.uid()::text);
 
 DROP POLICY IF EXISTS activity_history_owner_select ON public.activity_history;
 CREATE POLICY activity_history_owner_select ON public.activity_history
   FOR SELECT
-  USING (user_id = public.radilens_current_user_id());
+  USING (user_id = auth.uid()::text);

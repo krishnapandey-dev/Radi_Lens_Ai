@@ -196,6 +196,7 @@ class _SaaSTestPipeline:
 def _setup(tmp_path: Path, *, max_queued: int = 4, gate: threading.Event | None = None):
     cfg = EngineConfig(models_dir=tmp_path / "models", outputs_dir=tmp_path / "outputs")
     settings = ApiSettings(
+        auth_mode="local_dev",
         enable_local_operator_mode=True,
         operator_token="phase32-secret",
         uploads_dir=tmp_path / "outputs" / "private_uploads",

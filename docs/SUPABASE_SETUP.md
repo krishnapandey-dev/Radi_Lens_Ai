@@ -37,12 +37,17 @@ VALUES ('<SUPABASE_USER_UUID>', 'admin@radilens.org', 'Board-certified research 
 ON CONFLICT (user_id) DO UPDATE SET active = true, note = EXCLUDED.note;
 ```
 
-## 4. Public SMTP & Redirect Configuration
+## 4. Public SMTP, Redirects & Google OAuth Callbacks
 
 Supabase's built-in shared email service is rate-limited for development only. Before public deployment:
 1. Configure a custom SMTP provider in **Supabase Dashboard -> Project Settings -> Auth -> SMTP Settings** so sign-up confirmation and password reset links deliver reliably.
 2. Add local and deployed URLs to **Authentication -> URL Configuration -> Redirect URLs**:
    - `http://127.0.0.1:5173/auth/verify-email`
    - `http://127.0.0.1:5173/auth/password-recovery`
+   - `http://127.0.0.1:5173/dashboard`
    - `https://<your-cloudflare-pages-domain>/auth/verify-email`
    - `https://<your-cloudflare-pages-domain>/auth/password-recovery`
+   - `https://<your-cloudflare-pages-domain>/dashboard`
+3. When enabling **Google OAuth** in **Google Cloud Console -> Credentials -> OAuth 2.0 Client IDs -> Authorized redirect URIs**, register the Supabase Auth callback URL:
+   - `https://<YOUR_PROJECT_REF>.supabase.co/auth/v1/callback`
+   Then enable the Google provider in **Supabase Dashboard -> Authentication -> Providers -> Google** and set `VITE_ENABLE_GOOGLE_OAUTH=true` in `frontend-next/.env.local`.

@@ -1,5 +1,13 @@
 import type { Session, User } from '@supabase/supabase-js';
-import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react';
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import {
   API_BASE_URL,
   getAuthRedirectUrl,
@@ -19,6 +27,8 @@ export interface AuthenticatedProfile {
   auth_source: 'supabase_jwt' | 'local_operator';
 }
 
+export type ProfileStatus = 'idle' | 'loading' | 'ready' | 'error' | 'expired';
+
 interface AuthResult {
   error: string | null;
   requiresEmailConfirmation?: boolean;
@@ -31,6 +41,8 @@ interface AuthContextValue {
   session: Session | null;
   user: User | null;
   profile: AuthenticatedProfile | null;
+  profileStatus: ProfileStatus;
+  profileError: string | null;
   passwordRecoveryPending: boolean;
   clearPasswordRecovery: () => void;
   signInWithEmail: (email: string, password: string) => Promise<AuthResult>;
@@ -54,35 +66,78 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [loading, setLoading] = useState<boolean>(isSupabaseConfigured);
   const [session, setSession] = useState<Session | null>(null);
   const [profile, setProfile] = useState<AuthenticatedProfile | null>(null);
+  const [profileStatus, setProfileStatus] = useState<ProfileStatus>('idle');
+  const [profileError, setProfileError] = useState<string | null>(null);
   const [passwordRecoveryPending, setPasswordRecoveryPending] = useState(false);
 
-  const fetchBackendProfile = useCallback(async (accessToken: string, fallbackUser: User) => {
+  const requestSeqRef = useRef(0);
+  const activeUserIdRef = useRef<string | null>(null);
+
+  const clearProfileState = useCallback(() => {
+    requestSeqRef.current += 1;
+    activeUserIdRef.current = null;
+    setProfile(null);
+    setProfileStatus('idle');
+    setProfileError(null);
+  }, []);
+
+  const fetchBackendProfile = useCallback(async (accessToken: string, expectedUserId: string) => {
+    const seq = ++requestSeqRef.current;
+    activeUserIdRef.current = expectedUserId;
+    setProfileStatus('loading');
+    setProfileError(null);
+
     try {
       const resp = await fetch(`${API_BASE_URL}/api/v1/auth/me`, {
         headers: { Authorization: `Bearer ${accessToken}` },
       });
-      if (resp.ok) {
-        const data = (await resp.json()) as AuthenticatedProfile;
-        setProfile(data);
+
+      // Discard stale responses if user logged out or switched accounts while request was in flight
+      if (seq !== requestSeqRef.current || activeUserIdRef.current !== expectedUserId) {
         return;
       }
+
+      if (resp.status === 401) {
+        setProfile(null);
+        setProfileStatus('expired');
+        setProfileError('Your authentication session expired or was rejected by the server.');
+        return;
+      }
+
+      if (!resp.ok) {
+        const body = (await resp.json().catch(() => null)) as { detail?: string } | null;
+        setProfile(null);
+        setProfileStatus('error');
+        setProfileError(
+          body?.detail ?? `Failed to load authoritative workspace profile (HTTP ${resp.status}).`,
+        );
+        return;
+      }
+
+      const data = (await resp.json()) as AuthenticatedProfile;
+      if (seq !== requestSeqRef.current || activeUserIdRef.current !== expectedUserId) {
+        return;
+      }
+      if (data.user_id !== expectedUserId) {
+        setProfile(null);
+        setProfileStatus('error');
+        setProfileError('Authenticated profile identity mismatch.');
+        return;
+      }
+
+      setProfile(data);
+      setProfileStatus('ready');
+      setProfileError(null);
     } catch {
-      // Fallback to Supabase user metadata if FastAPI backend is temporarily unreachable
+      if (seq !== requestSeqRef.current || activeUserIdRef.current !== expectedUserId) {
+        return;
+      }
+      setProfile(null);
+      setProfileStatus('error');
+      setProfileError(
+        'Unable to reach the RadiLens API server to verify your authoritative workspace profile.',
+      );
     }
-    const meta = (fallbackUser.user_metadata || {}) as Record<string, unknown>;
-    setProfile({
-      user_id: fallbackUser.id,
-      email: fallbackUser.email ?? '',
-      display_name:
-        typeof meta.display_name === 'string' && meta.display_name
-          ? meta.display_name
-          : (fallbackUser.email?.split('@')[0] ?? 'Researcher'),
-      institution: typeof meta.institution === 'string' ? meta.institution : '',
-      research_role: typeof meta.research_role === 'string' ? meta.research_role : '',
-      is_reviewer: false,
-      onboarded_at: typeof meta.onboarded_at === 'string' ? meta.onboarded_at : null,
-      auth_source: 'supabase_jwt',
-    });
   }, []);
 
   useEffect(() => {
@@ -96,7 +151,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (!mounted) return;
       setSession(data.session);
       if (data.session?.access_token && data.session.user) {
-        await fetchBackendProfile(data.session.access_token, data.session.user);
+        await fetchBackendProfile(data.session.access_token, data.session.user.id);
+      } else {
+        clearProfileState();
       }
       if (mounted) setLoading(false);
     });
@@ -108,9 +165,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setPasswordRecoveryPending(true);
       }
       if (nextSession?.access_token && nextSession.user) {
-        void fetchBackendProfile(nextSession.access_token, nextSession.user);
+        void fetchBackendProfile(nextSession.access_token, nextSession.user.id);
       } else {
-        setProfile(null);
+        clearProfileState();
       }
       setLoading(false);
     });
@@ -119,7 +176,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       mounted = false;
       sub.subscription.unsubscribe();
     };
-  }, [fetchBackendProfile]);
+  }, [clearProfileState, fetchBackendProfile]);
 
   const signInWithEmail = async (email: string, password: string): Promise<AuthResult> => {
     if (!supabase) {
@@ -130,7 +187,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const { data, error } = await supabase.auth.signInWithPassword({ email, password });
     if (error) return { error: error.message };
     if (data.session?.access_token && data.user) {
-      await fetchBackendProfile(data.session.access_token, data.user);
+      await fetchBackendProfile(data.session.access_token, data.user.id);
     }
     return { error: null };
   };
@@ -189,7 +246,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const signInWithGoogle = async (): Promise<AuthResult> => {
     if (!supabase || !isGoogleOAuthEnabled) {
       return {
-        error: 'Google OAuth is unavailable until configured in Supabase Dashboard and enabled via VITE_ENABLE_GOOGLE_OAUTH=true.',
+        error:
+          'Google OAuth is unavailable until configured in Supabase Dashboard and enabled via VITE_ENABLE_GOOGLE_OAUTH=true.',
       };
     }
     const { error } = await supabase.auth.signInWithOAuth({
@@ -204,9 +262,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     institution,
     researchRole,
   }) => {
-    if (!supabase || !session?.access_token) {
+    if (!supabase || !session?.access_token || !session.user) {
       return { error: 'An active authenticated session is required to complete onboarding.' };
     }
+    const expectedUid = session.user.id;
     try {
       const resp = await fetch(`${API_BASE_URL}/api/v1/auth/onboarding`, {
         method: 'POST',
@@ -220,20 +279,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           research_role: researchRole,
         }),
       });
+      if (resp.status === 401) {
+        setProfile(null);
+        setProfileStatus('expired');
+        return { error: 'Session expired. Please sign in again.' };
+      }
       if (!resp.ok) {
         const body = (await resp.json().catch(() => null)) as { detail?: string } | null;
         return { error: body?.detail ?? `Failed to save onboarding profile (HTTP ${resp.status}).` };
       }
       const savedProfile = (await resp.json()) as AuthenticatedProfile;
-      setProfile(savedProfile);
-      await supabase.auth.updateUser({
-        data: {
-          display_name: savedProfile.display_name,
-          institution: savedProfile.institution,
-          research_role: savedProfile.research_role,
-          onboarded_at: savedProfile.onboarded_at,
-        },
-      });
+      if (activeUserIdRef.current === expectedUid) {
+        setProfile(savedProfile);
+        setProfileStatus('ready');
+        setProfileError(null);
+      }
       return { error: null };
     } catch {
       return {
@@ -243,8 +303,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   };
 
   const signOut = async () => {
+    clearProfileState();
     setSession(null);
-    setProfile(null);
     if (supabase) {
       await supabase.auth.signOut();
     }
@@ -254,7 +314,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const token = accessToken ?? session?.access_token;
     const u = session?.user;
     if (token && u) {
-      await fetchBackendProfile(token, u);
+      await fetchBackendProfile(token, u.id);
     }
   };
 
@@ -267,6 +327,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         session,
         user: session?.user ?? null,
         profile,
+        profileStatus,
+        profileError,
         passwordRecoveryPending,
         clearPasswordRecovery: () => setPasswordRecoveryPending(false),
         signInWithEmail,

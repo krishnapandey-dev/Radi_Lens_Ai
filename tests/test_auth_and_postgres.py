@@ -16,7 +16,7 @@ import jwt
 from jwt import algorithms
 from PIL import Image
 import psycopg
-from psycopg.errors import InsufficientPrivilege
+from psycopg.errors import ForeignKeyViolation, InsufficientPrivilege
 import pytest
 
 from backend.api.config import ApiSettings
@@ -149,12 +149,36 @@ def _wait_job(client: TestClient, analysis_id: str, headers: dict[str, str]):
     raise AssertionError("Timed out waiting for job")
 
 
+def test_startup_requires_database_in_supabase_mode_and_validates_auth_mode(tmp_path: Path, monkeypatch):
+    with pytest.raises(ValueError, match="Unsupported RADILENS_AUTH_MODE"):
+        ApiSettings(auth_mode="invalid_mode")  # type: ignore[arg-type]
+
+    cfg = EngineConfig(models_dir=tmp_path / "models", outputs_dir=tmp_path / "outputs")
+    app = create_app(
+        pipeline=_DeterministicPipeline(cfg),
+        api_settings=ApiSettings(auth_mode="supabase", supabase_url="https://demo.supabase.co", database_url=None),
+        engine_config=cfg,
+    )
+    with pytest.raises(RuntimeError, match="DATABASE_URL is required"):
+        with TestClient(app):
+            pass
+
+    # Verify .env loading preserves pre-existing ML/shell env vars
+    monkeypatch.setenv("RADILENS_TEST_KEEP", "from_shell")
+    env_file = tmp_path / ".env"
+    env_file.write_text("RADILENS_TEST_KEEP=from_file\nRADILENS_TEST_NEW=loaded_from_env\n", encoding="utf-8")
+    from dotenv import load_dotenv
+    load_dotenv(dotenv_path=env_file, override=False)
+    assert os.getenv("RADILENS_TEST_KEEP") == "from_shell"
+    assert os.getenv("RADILENS_TEST_NEW") == "loaded_from_env"
+
+
 def test_supabase_jwt_validation_and_disabled_operator_token(tmp_path: Path):
     priv, pub = _make_rsa_pair()
     cfg = EngineConfig(models_dir=tmp_path / "models", outputs_dir=tmp_path / "outputs")
     settings = ApiSettings(
         auth_mode="supabase",
-        enable_local_operator_mode=False,
+        enable_local_operator_mode=True,  # Even if True, auth_mode='supabase' MUST reject operator token
         operator_token="should-be-ignored",
         supabase_url="https://demo.supabase.co",
         supabase_jwt_audience="authenticated",
@@ -324,10 +348,24 @@ def test_postgres_persistence_restart_reconciliation_and_rls(tmp_path: Path):
     try:
         sql_text = MIGRATION_SQL.read_text(encoding="utf-8")
         with psycopg.connect(test_dsn, autocommit=True) as dconn:
+            # Test-only `auth.uid()` shim & `authenticated` role isolated to ephemeral test DB
+            dconn.execute("CREATE SCHEMA IF NOT EXISTS auth")
+            dconn.execute(
+                """
+                CREATE OR REPLACE FUNCTION auth.uid()
+                RETURNS TEXT
+                LANGUAGE sql
+                STABLE
+                AS $$
+                  SELECT NULLIF(current_setting('app.test_auth_uid', true), '');
+                $$;
+                """
+            )
+            dconn.execute("DO $$ BEGIN CREATE ROLE authenticated NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$;")
+            dconn.execute("GRANT USAGE ON SCHEMA auth TO authenticated, PUBLIC")
             dconn.execute(sql_text)
-            dconn.execute(f"DO $$ BEGIN CREATE ROLE {test_role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE; EXCEPTION WHEN duplicate_object THEN NULL; END $$;")
+            dconn.execute(f"DO $$ BEGIN CREATE ROLE {test_role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE IN ROLE authenticated; EXCEPTION WHEN duplicate_object THEN NULL; END $$;")
             dconn.execute(f"GRANT USAGE ON SCHEMA public TO {test_role}")
-            dconn.execute(f"GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {test_role}")
 
         alice_hdr = {"Authorization": f"Bearer {_mint_rs256_token(priv, kid='k1', sub='pg-alice', email='alice@pg.edu')}"}
         bob_hdr = {"Authorization": f"Bearer {_mint_rs256_token(priv, kid='k1', sub='pg-bob', email='bob@pg.edu')}"}
@@ -376,11 +414,18 @@ def test_postgres_persistence_restart_reconciliation_and_rls(tmp_path: Path):
             assert c2.get("/api/v1/analyses/anl_interrupted", headers=alice_hdr).json()["job_status"] == "failed"
             assert c2.get(f"/api/v1/reports/{rep_id}", headers=alice_hdr).status_code == 200
 
-        # Real PostgreSQL RLS enforcement check under non-superuser client role
+        # Verify profile deletion CANNOT cascade into trusted records (ON DELETE RESTRICT)
+        with psycopg.connect(test_dsn, autocommit=True) as dconn:
+            with pytest.raises(ForeignKeyViolation):
+                dconn.execute("DELETE FROM public.user_profiles WHERE user_id = 'pg-rev'")
+            with pytest.raises(ForeignKeyViolation):
+                dconn.execute("DELETE FROM public.user_profiles WHERE user_id = 'pg-alice'")
+
+        # Real PostgreSQL RLS enforcement check under non-superuser `authenticated` role
         rls_dsn = f"{base_no_db.replace('postgres@', f'{test_role}@')}/{db_name}"
         with psycopg.connect(rls_dsn) as rconn:
             with rconn.transaction():
-                rconn.execute("SELECT set_config('app.current_user_id', 'pg-bob', true)")
+                rconn.execute("SELECT set_config('app.test_auth_uid', 'pg-bob', true)")
                 # Cross-user SELECT returns 0 rows
                 rows = rconn.execute("SELECT patient_id FROM public.patients").fetchall()
                 assert rows == []
@@ -388,7 +433,7 @@ def test_postgres_persistence_restart_reconciliation_and_rls(tmp_path: Path):
                 with pytest.raises(InsufficientPrivilege):
                     rconn.execute("INSERT INTO public.authorized_reviewers (user_id, granted_by) VALUES ('pg-bob', 'self')")
             with rconn.transaction():
-                rconn.execute("SELECT set_config('app.current_user_id', 'pg-alice', true)")
+                rconn.execute("SELECT set_config('app.test_auth_uid', 'pg-alice', true)")
                 with pytest.raises(InsufficientPrivilege):
                     rconn.execute(
                         "INSERT INTO public.image_reviews (review_id, upload_id, owner_user_id, reviewer_user_id, decision, expected_sha256) "
@@ -396,19 +441,19 @@ def test_postgres_persistence_restart_reconciliation_and_rls(tmp_path: Path):
                         (up["upload_id"], up["sha256"]),
                     )
             with rconn.transaction():
-                rconn.execute("SELECT set_config('app.current_user_id', 'pg-alice', true)")
+                rconn.execute("SELECT set_config('app.test_auth_uid', 'pg-alice', true)")
                 with pytest.raises(InsufficientPrivilege):
                     rconn.execute(
                         "INSERT INTO public.analysis_results (analysis_id, user_id, status, result_payload) "
                         "VALUES ('forged-anl', 'pg-alice', 'success', '{}'::jsonb)"
                     )
             with rconn.transaction():
-                rconn.execute("SELECT set_config('app.current_user_id', 'pg-alice', true)")
-                upd = rconn.execute(
-                    "UPDATE public.analysis_results SET status = 'failed' WHERE analysis_id = %s",
-                    (anl_id,),
-                )
-                assert upd.rowcount == 0
+                rconn.execute("SELECT set_config('app.test_auth_uid', 'pg-alice', true)")
+                with pytest.raises(InsufficientPrivilege):
+                    rconn.execute(
+                        "UPDATE public.analysis_results SET status = 'failed' WHERE analysis_id = %s",
+                        (anl_id,),
+                    )
     finally:
         with psycopg.connect(LOCAL_PG_SUPER_DSN, autocommit=True) as sconn:
             sconn.execute(f'DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)')
