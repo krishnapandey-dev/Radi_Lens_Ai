@@ -11,7 +11,6 @@ import {
   updateBackendPatient,
 } from '../../services/apiClient';
 
-const AGE_BANDS = ['18–29', '30–39', '40–49', '50–59', '60–69', '70+', 'Unspecified'];
 
 export function PatientFormPage() {
   const { patientId } = useParams();
@@ -26,27 +25,37 @@ export function PatientFormPage() {
     enabled: Boolean(user?.id && isEdit && patientId),
   });
 
-  const [idValue, setIdValue] = useState(patientId ?? 'PT-0501');
-  const [ageBand, setAgeBand] = useState('40–49');
-  const [sex, setSex] = useState<'F' | 'M' | 'Unspecified'>('Unspecified');
-  const [cohort, setCohort] = useState('Thoracic-Eval-A');
+  const [fullName, setFullName] = useState('');
+  const [ageYears, setAgeYears] = useState('');
+  const [gender, setGender] = useState<'Female' | 'Male' | 'Other' | 'Unspecified'>('Unspecified');
+  const [cohort, setCohort] = useState('');
   const [notes, setNotes] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
 
   useEffect(() => {
     if (patientQuery.data) {
-      setIdValue(patientQuery.data.patient_id);
-      setAgeBand(patientQuery.data.age_band);
-      setSex(patientQuery.data.sex);
+      setFullName(patientQuery.data.full_name ?? '');
+      setAgeYears(
+        patientQuery.data.age_years !== null && patientQuery.data.age_years !== undefined
+          ? String(patientQuery.data.age_years)
+          : '',
+      );
+      setGender(patientQuery.data.gender ?? 'Unspecified');
       setCohort(patientQuery.data.cohort ?? '');
       setNotes(patientQuery.data.notes);
     }
   }, [patientQuery.data]);
 
   const saveMutation = useMutation({
-    mutationFn: async (normalizedId: string) => {
+    mutationFn: async () => {
+      const parsedAge = ageYears.trim() ? Number(ageYears.trim()) : null;
+      const ageBand = parsedAge !== null && !Number.isNaN(parsedAge) ? `${parsedAge} yrs` : 'Unspecified';
+      const sex = gender === 'Female' ? 'F' : gender === 'Male' ? 'M' : 'Unspecified';
       if (isEdit && patientId) {
         return updateBackendPatient(patientId, {
+          full_name: fullName.trim() || null,
+          age_years: parsedAge !== null && !Number.isNaN(parsedAge) ? parsedAge : null,
+          gender,
           age_band: ageBand,
           sex,
           cohort: cohort.trim() || null,
@@ -54,7 +63,9 @@ export function PatientFormPage() {
         });
       }
       return createBackendPatient({
-        patient_id: normalizedId,
+        full_name: fullName.trim() || null,
+        age_years: parsedAge !== null && !Number.isNaN(parsedAge) ? parsedAge : null,
+        gender,
         age_band: ageBand,
         sex,
         cohort: cohort.trim() || null,
@@ -116,29 +127,28 @@ export function PatientFormPage() {
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const normalizedId = idValue.trim().toUpperCase();
-    if (!/^[A-Z]{2,4}-\d{3,6}$/.test(normalizedId)) {
-      setFormError('Use a pseudonymous identifier such as PT-0501 (2–4 uppercase letters, hyphen, 3–6 digits).');
+    if (!fullName.trim()) {
+      setFormError('Please enter the patient name.');
       return;
     }
     setFormError(null);
-    saveMutation.mutate(normalizedId);
+    saveMutation.mutate();
   };
 
   return (
     <AppShell
       breadcrumbs={[
-        { label: 'Dashboard', to: '/dashboard' },
-        { label: 'Patient Records', to: '/patients' },
-        { label: isEdit ? `Edit ${patientId}` : 'New Patient Record' },
+        { label: 'Workspace', to: '/dashboard' },
+        { label: 'Patients', to: '/patients' },
+        { label: isEdit ? `Edit ${fullName || patientId}` : 'New Patient' },
       ]}
     >
       <div>
         <h1 className="font-headline text-headline-lg text-on-surface">
-          {isEdit ? `Edit Patient ${patientId}` : 'New Pseudonymous Patient Record'}
+          {isEdit ? `Edit Patient ${fullName || patientId}` : 'New Patient'}
         </h1>
         <p className="font-body text-body-sm text-on-surface-variant">
-          Store only de-identified research metadata. Never enter real names, dates of birth, or medical record numbers.
+          A unique Patient ID is generated automatically.
         </p>
       </div>
 
@@ -154,43 +164,41 @@ export function PatientFormPage() {
         )}
 
         <label className="flex flex-col gap-micro">
-          <span className="font-label text-label-md text-on-surface">Pseudonymous Patient ID</span>
+          <span className="font-label text-label-md text-on-surface">Patient Name</span>
           <input
             type="text"
-            value={idValue}
-            disabled={isEdit}
-            onChange={(e) => setIdValue(e.target.value)}
-            placeholder="PT-0501"
-            className="w-full min-h-10 px-sm py-xs rounded-sm border border-outline bg-surface font-mono text-body-sm disabled:opacity-60"
+            value={fullName}
+            onChange={(e) => setFullName(e.target.value)}
+            placeholder="e.g., Rohan Sharma"
+            className="w-full min-h-10 px-sm py-xs rounded-sm border border-outline bg-surface text-body-sm"
           />
         </label>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-md">
           <label className="flex flex-col gap-micro">
-            <span className="font-label text-label-md text-on-surface">Age Band</span>
-            <select
-              value={ageBand}
-              onChange={(e) => setAgeBand(e.target.value)}
+            <span className="font-label text-label-md text-on-surface">Age (years)</span>
+            <input
+              type="number"
+              min={0}
+              max={130}
+              value={ageYears}
+              onChange={(e) => setAgeYears(e.target.value)}
+              placeholder="45"
               className="w-full min-h-10 px-sm py-xs rounded-sm border border-outline bg-surface text-body-sm"
-            >
-              {AGE_BANDS.map((band) => (
-                <option key={band} value={band}>
-                  {band}
-                </option>
-              ))}
-            </select>
+            />
           </label>
 
           <label className="flex flex-col gap-micro">
-            <span className="font-label text-label-md text-on-surface">Sex</span>
+            <span className="font-label text-label-md text-on-surface">Gender</span>
             <select
-              value={sex}
-              onChange={(e) => setSex(e.target.value as 'F' | 'M' | 'Unspecified')}
+              value={gender}
+              onChange={(e) => setGender(e.target.value as 'Female' | 'Male' | 'Other' | 'Unspecified')}
               className="w-full min-h-10 px-sm py-xs rounded-sm border border-outline bg-surface text-body-sm"
             >
               <option value="Unspecified">Unspecified</option>
-              <option value="F">F</option>
-              <option value="M">M</option>
+              <option value="Female">Female</option>
+              <option value="Male">Male</option>
+              <option value="Other">Other</option>
             </select>
           </label>
         </div>

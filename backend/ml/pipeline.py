@@ -376,8 +376,8 @@ class RadiLensPipeline:
             + (["segmentation"] if req.run_segmentation else [])
             + [f"classification:{m}" for m in requested_models]
             + [f"xai:{m}:{t.value}" for m in requested_models for t in req.explanations]
-            + (["attribution_proxy"] if (req.mode in (AnalysisMode.DETAILED, AnalysisMode.COMPARATIVE) and req.compute_attribution_proxy) else [])
-            + (["severity"] if req.mode in (AnalysisMode.DETAILED, AnalysisMode.COMPARATIVE) else [])
+            + (["attribution_proxy"] if (req.mode in (AnalysisMode.DETAILED, AnalysisMode.COMPARATIVE, AnalysisMode.DEEP) and req.compute_attribution_proxy) else [])
+            + (["severity"] if req.mode in (AnalysisMode.DETAILED, AnalysisMode.COMPARATIVE, AnalysisMode.DEEP) else [])
         )
 
         # 1. Secure pre-decode image validation
@@ -586,12 +586,12 @@ class RadiLensPipeline:
 
         # 5. Cross-model comparison
         comparison = None
-        if req.mode == AnalysisMode.COMPARATIVE or len(requested_models) > 1:
+        if req.mode in (AnalysisMode.COMPARATIVE, AnalysisMode.DEEP) or len(requested_models) > 1:
             comparison = compare_predictions(requested_models, predictions)
 
         # 6. Experimental severity assessment (gated by segmentation quality)
         severity: SeverityResult | None = None
-        if req.mode in (AnalysisMode.DETAILED, AnalysisMode.COMPARATIVE):
+        if req.mode in (AnalysisMode.DETAILED, AnalysisMode.COMPARATIVE, AnalysisMode.DEEP):
             combined_mask = (
                 seg_bundle.combined_mask
                 if (seg_bundle is not None and seg_result.status == "success")

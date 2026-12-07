@@ -154,6 +154,12 @@ class StateRepository(Protocol):
         completed_at: str | None = None,
         error: str | None = None,
         result: AnalysisResponse | None = None,
+        progress_pct: int | None = None,
+        progress_stage: str | None = None,
+        models_completed: int | None = None,
+        models_total: int | None = None,
+        explanations_completed: int | None = None,
+        explanations_total: int | None = None,
     ) -> AnalysisJobResponse | None: ...
     def reconcile_interrupted_jobs(self) -> int: ...
 
@@ -447,12 +453,30 @@ class InMemoryStateStore:
         completed_at: str | None = None,
         error: str | None = None,
         result: AnalysisResponse | None = None,
+        progress_pct: int | None = None,
+        progress_stage: str | None = None,
+        models_completed: int | None = None,
+        models_total: int | None = None,
+        explanations_completed: int | None = None,
+        explanations_total: int | None = None,
     ) -> AnalysisJobResponse | None:
         with self._lock:
             entry = self._jobs.get(analysis_id)
             if entry is None or entry[0] != user_id:
                 return None
             job = entry[1]
+            if progress_pct is not None:
+                job.progress_pct = progress_pct
+            if progress_stage is not None:
+                job.progress_stage = progress_stage
+            if models_completed is not None:
+                job.models_completed = models_completed
+            if models_total is not None:
+                job.models_total = models_total
+            if explanations_completed is not None:
+                job.explanations_completed = explanations_completed
+            if explanations_total is not None:
+                job.explanations_total = explanations_total
             if job_status is not None:
                 job.job_status = job_status
             if started_at is not None:
@@ -499,15 +523,16 @@ class InMemoryStateStore:
 
     def create_patient(self, user_id: str, payload: PatientCreateRequest) -> PatientRecord:
         with self._lock:
-            key = (user_id, payload.patient_id)
+            pid = payload.patient_id or f"PT-{int(uuid.uuid4().int % 900000) + 100000}"
+            key = (user_id, pid)
             if key in self._patients:
                 raise PatientConflictError(
-                    f"Patient identifier '{payload.patient_id}' already exists in your workspace."
+                    f"Patient identifier '{pid}' already exists in your workspace."
                 )
             now = datetime.now(timezone.utc).isoformat()
             raw = _StoredPatient(
                 user_id=user_id,
-                patient_id=payload.patient_id,
+                patient_id=pid,
                 age_band=payload.age_band,
                 sex=payload.sex,
                 cohort=payload.cohort,

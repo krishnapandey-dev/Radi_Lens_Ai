@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from contextlib import ExitStack
 from datetime import datetime, timezone
 import hashlib
@@ -844,30 +845,58 @@ def submit_analysis(
         normalized_patient_id = patient.patient_id
 
     try:
-        engine_req = AnalysisRequest(
-            mode=payload.mode,
-            model_ids=payload.model_ids,
-            primary_model_id=payload.primary_model_id,
-            explanations=payload.explanations,
-            run_segmentation=payload.run_segmentation,
-            use_lung_focused_input=payload.use_lung_focused_input,
-            target_class_index=payload.target_class_index,
-            save_artifacts=payload.save_artifacts,
-            compute_attribution_proxy=payload.compute_attribution_proxy,
-            attribution_proxy_threshold=payload.attribution_proxy_threshold,
-            lime_num_samples=payload.lime_num_samples,
-            lime_batch_size=payload.lime_batch_size,
-            shap_max_evals=payload.shap_max_evals,
-            shap_batch_size=payload.shap_batch_size,
-        )
+        if payload.mode == AnalysisMode.DEEP:
+            engine_req = AnalysisRequest(
+                mode=AnalysisMode.DEEP,
+                model_ids=[ModelId.RESNET18, ModelId.DENSENET121, ModelId.VGG16, ModelId.DAVIT_TINY],
+                primary_model_id=ModelId.DAVIT_TINY,
+                explanations=[
+                    XAITechnique.GRADCAM,
+                    XAITechnique.GRADCAM_PLUS,
+                    XAITechnique.LIME,
+                    XAITechnique.SHAP,
+                ],
+                run_segmentation=True,
+                use_lung_focused_input=payload.use_lung_focused_input,
+                target_class_index=payload.target_class_index,
+                save_artifacts=True,
+                compute_attribution_proxy=True,
+                attribution_proxy_threshold=payload.attribution_proxy_threshold,
+                lime_num_samples=payload.lime_num_samples,
+                lime_batch_size=payload.lime_batch_size,
+                shap_max_evals=payload.shap_max_evals,
+                shap_batch_size=payload.shap_batch_size,
+            )
+        else:
+            engine_req = AnalysisRequest(
+                mode=payload.mode,
+                model_ids=payload.model_ids,
+                primary_model_id=payload.primary_model_id,
+                explanations=payload.explanations,
+                run_segmentation=payload.run_segmentation,
+                use_lung_focused_input=payload.use_lung_focused_input,
+                target_class_index=payload.target_class_index,
+                save_artifacts=payload.save_artifacts,
+                compute_attribution_proxy=payload.compute_attribution_proxy,
+                attribution_proxy_threshold=payload.attribution_proxy_threshold,
+                lime_num_samples=payload.lime_num_samples,
+                lime_batch_size=payload.lime_batch_size,
+                shap_max_evals=payload.shap_max_evals,
+                shap_batch_size=payload.shap_batch_size,
+            )
         requested_models = resolve_requested_models(engine_req, pipeline.registry.supported_models)
         expected_sizes = {
             mid: pipeline.registry.get_registration(mid).preprocessing.input_size
             for mid in requested_models
         }
+        budget_cfg = (
+            replace(pipeline.config, max_explanation_combinations=16)
+            if engine_req.mode == AnalysisMode.DEEP
+            else pipeline.config
+        )
         validate_request_budget(
             engine_req,
-            pipeline.config,
+            budget_cfg,
             pipeline.registry.supported_models,
             expected_input_sizes=expected_sizes,
         )

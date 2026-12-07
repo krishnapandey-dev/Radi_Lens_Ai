@@ -1,4 +1,5 @@
 import { FlaskConical, Loader2 } from 'lucide-react';
+import { useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { AppShell } from '../../components/ui/AppShell';
 import { RecordNotFoundState } from '../../components/ui/RecordNotFoundState';
@@ -6,16 +7,35 @@ import { ResultsSubNav } from '../../components/ui/ResultsSubNav';
 import { StatusBadge } from '../../components/ui/StatusBadge';
 import { useAnalysisWithArtifacts } from '../../hooks/useAnalysisQuery';
 
+interface QuadrantInput {
+  extent: number;
+  density: number;
+}
+
+const QUADRANTS = [
+  { key: 'ru', label: 'Right Upper Quadrant' },
+  { key: 'rl', label: 'Right Lower Quadrant' },
+  { key: 'lu', label: 'Left Upper Quadrant' },
+  { key: 'll', label: 'Left Lower Quadrant' },
+] as const;
+
 export function ExperimentalSeverityPage() {
   const { analysisId = '' } = useParams();
   const { job, result, isLoading, error } = useAnalysisWithArtifacts(analysisId);
 
+  const [quadrants, setQuadrants] = useState<Record<string, QuadrantInput>>({
+    ru: { extent: 0, density: 1 },
+    rl: { extent: 0, density: 1 },
+    lu: { extent: 0, density: 1 },
+    ll: { extent: 0, density: 1 },
+  });
+
   if (isLoading) {
     return (
-      <AppShell breadcrumbs={[{ label: 'RadiLens', to: '/dashboard' }, { label: 'Experimental Severity' }]}>
+      <AppShell breadcrumbs={[{ label: 'Workspace', to: '/dashboard' }, { label: 'Lung Assessment' }]}>
         <div className="bg-surface-card border border-outline rounded-md p-xl flex items-center justify-center gap-sm text-on-surface-variant">
           <Loader2 className="w-5 h-5 animate-spin text-primary" aria-hidden="true" />
-          <span>Loading severity/attribution data for {analysisId}...</span>
+          <span>Loading lung assessment...</span>
         </div>
       </AppShell>
     );
@@ -32,125 +52,118 @@ export function ExperimentalSeverityPage() {
     );
   }
 
-  const severity = result.severity;
-  const proxy = severity?.attribution_proxy ?? null;
+  const proxy = result.severity?.attribution_proxy ?? null;
+  const raleTotal = QUADRANTS.reduce((sum, q) => {
+    const val = quadrants[q.key];
+    return sum + val.extent * val.density;
+  }, 0);
 
   return (
     <AppShell
       breadcrumbs={[
-        { label: 'RadiLens', to: '/dashboard' },
-        { label: job.analysis_id, to: `/results/${job.analysis_id}` },
-        { label: 'Experimental Severity' },
+        { label: 'Workspace', to: '/dashboard' },
+        { label: job.patient_id ? `Patient ${job.patient_id}` : 'Analysis', to: `/results/${job.analysis_id}` },
+        { label: 'Lung Assessment' },
       ]}
     >
       <div>
         <div className="flex flex-wrap items-center gap-xs mb-micro">
-          <h1 className="font-headline text-headline-lg text-on-surface">Experimental Severity Panel</h1>
-          <StatusBadge tone="warning" label="Experimental · Not Validated" icon={FlaskConical} />
+          <h1 className="font-headline text-headline-lg text-on-surface">Lung Assessment</h1>
+          <StatusBadge tone="warning" label="AI-Assisted · Not Validated" icon={FlaskConical} />
         </div>
         <p className="font-body text-body-sm text-on-surface-variant">
-          Displays only severity or attribution proxy measurements returned by the backend. Never derived from classifier confidence and never a clinical severity score.
+          AI attention coverage and optional clinician-entered RALE scoring. Automated disease severity scoring is not clinically validated.
         </p>
       </div>
 
       <ResultsSubNav analysisId={job.analysis_id} />
 
-      <div className="p-md rounded-md bg-warning-container/60 border border-warning/30 flex items-start gap-sm" role="note">
-        <FlaskConical className="w-5 h-5 text-on-warning-container mt-micro shrink-0" aria-hidden="true" />
-        <div className="font-body text-body-sm text-on-warning-container">
-          <span className="font-semibold block">Scientific Limitation Notice</span>
-          The attribution coverage proxy measures the fraction of segmented lung pixels exceeding the attribution threshold. It is <strong>not</strong> affected-lung percentage, disease extent, or a clinical RALE score.
-        </div>
-      </div>
-
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-md">
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-md">
+        {/* AI Attention Coverage */}
         <article className="bg-surface-card border border-outline rounded-md p-lg shadow-sm flex flex-col gap-md">
-          <h2 className="font-title text-title-lg text-on-surface">Attribution Lung Coverage Proxy</h2>
+          <h2 className="font-title text-title-lg text-on-surface">AI Attention Coverage</h2>
           {proxy ? (
             <>
               <div className="flex items-baseline gap-xs">
                 <span className="font-headline text-headline-lg text-on-surface tabular-nums">
                   {(proxy.attribution_lung_coverage_fraction * 100).toFixed(1)}%
                 </span>
-                <span className="font-label text-label-md text-text-muted">of segmented lung mask</span>
+                <span className="font-label text-label-md text-text-muted">
+                  of segmented lung area highlighted by {proxy.technique}
+                </span>
               </div>
-              <dl className="space-y-xs font-body text-body-sm pt-sm border-t border-outline">
-                <div className="flex justify-between">
-                  <dt className="text-text-muted">Source Model</dt>
-                  <dd className="font-mono text-mono-sm text-on-surface">{proxy.model_id}</dd>
-                </div>
-                <div className="flex justify-between">
-                  <dt className="text-text-muted">XAI Technique</dt>
-                  <dd className="font-mono text-mono-sm text-on-surface">{proxy.technique}</dd>
-                </div>
-                <div className="flex justify-between">
-                  <dt className="text-text-muted">Attribution Threshold</dt>
-                  <dd className="tabular-nums text-on-surface">{proxy.threshold.toFixed(2)}</dd>
-                </div>
-                <div className="flex justify-between">
-                  <dt className="text-text-muted">Normalization Method</dt>
-                  <dd className="text-on-surface">{proxy.normalization}</dd>
-                </div>
-                <div className="flex justify-between">
-                  <dt className="text-text-muted">Methodology Verified</dt>
-                  <dd className="text-on-surface">{proxy.methodology_verified ? 'Yes' : 'No (Research Proxy)'}</dd>
-                </div>
-              </dl>
-              <p className="font-body text-body-sm text-text-muted">{proxy.disclaimer}</p>
+              <p className="font-body text-body-sm text-on-surface-variant">
+                This measures how much of the anatomical lung region influenced the AI prediction. It is <strong>not</strong> a percentage of lung affected by pneumonia.
+              </p>
             </>
           ) : (
-            <div className="p-md rounded-sm bg-surface border border-outline">
-              <span className="font-title text-title-md text-on-surface block mb-micro">
-                Proxy Not Computed
-              </span>
-              <p className="font-body text-body-sm text-on-surface-variant">
-                Attribution coverage proxy was not computed for this run (requires non-Quick mode with segmentation and at least one XAI explanation enabled).
-              </p>
-            </div>
+            <p className="font-body text-body-sm text-on-surface-variant">
+              AI attention coverage is computed during Deep Analysis when both lung segmentation and visual explanations are enabled.
+            </p>
           )}
         </article>
 
-        <article className="bg-surface-card border border-outline rounded-md p-lg shadow-sm flex flex-col justify-between gap-md">
-          <div className="space-y-sm">
-            <h2 className="font-title text-title-lg text-on-surface">Validated Clinical Severity</h2>
-            <div className="flex items-center justify-between p-sm rounded-sm bg-surface border border-outline">
-              <span className="font-body text-body-sm text-text-muted">Status</span>
-              <StatusBadge
-                tone={severity?.status === 'success' ? 'warning' : 'neutral'}
-                label={severity?.status ? severity.status.toUpperCase() : 'UNAVAILABLE'}
-              />
-            </div>
-            <dl className="space-y-xs font-body text-body-sm">
-              <div className="flex justify-between">
-                <dt className="text-text-muted">Affected Lung %</dt>
-                <dd className="text-on-surface">
-                  {severity?.affected_lung_percentage !== null &&
-                  severity?.affected_lung_percentage !== undefined
-                    ? `${severity.affected_lung_percentage.toFixed(1)}%`
-                    : 'Unavailable (no validated lesion mask)'}
-                </dd>
-              </div>
-              <div className="flex justify-between">
-                <dt className="text-text-muted">RALE-Inspired Score</dt>
-                <dd className="text-on-surface">
-                  {severity?.rale_inspired_score_out_of_16 !== null &&
-                  severity?.rale_inspired_score_out_of_16 !== undefined
-                    ? `${severity.rale_inspired_score_out_of_16} / 16`
-                    : 'Unavailable'}
-                </dd>
-              </div>
-              <div className="flex justify-between">
-                <dt className="text-text-muted">Severity Category</dt>
-                <dd className="text-on-surface">{severity?.severity_category ?? 'Unavailable'}</dd>
-              </div>
-            </dl>
-            {severity?.limitations && severity.limitations.length > 0 && (
-              <ul className="list-disc pl-md text-xs text-text-muted space-y-micro pt-xs border-t border-outline">
-                {severity.limitations.map((lim, i) => (
-                  <li key={i}>{lim}</li>
-                ))}
-              </ul>
-            )}
+        {/* Clinician-Entered RALE Assessment */}
+        <article className="bg-surface-card border border-outline rounded-md p-lg shadow-sm flex flex-col gap-md">
+          <div className="flex items-center justify-between gap-xs">
+            <h2 className="font-title text-title-lg text-on-surface">Clinician-Assessed RALE Score</h2>
+            <span className="font-headline text-headline-md text-primary tabular-nums">
+              {raleTotal} / 48
+            </span>
+          </div>
+          <p className="font-body text-body-sm text-text-muted">
+            Optional manual RALE entry (4 quadrants × extent 0–4 × density 1–3). Calculated strictly from clinician-entered values.
+          </p>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-sm">
+            {QUADRANTS.map((q) => {
+              const cur = quadrants[q.key];
+              const qScore = cur.extent * cur.density;
+              return (
+                <div key={q.key} className="p-sm rounded-sm bg-surface border border-outline space-y-xs">
+                  <div className="flex justify-between text-body-sm font-medium">
+                    <span>{q.label}</span>
+                    <span className="tabular-nums text-primary">{qScore} / 12</span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-xs text-xs">
+                    <label className="flex flex-col gap-micro">
+                      <span className="text-text-muted">Extent (0–4)</span>
+                      <select
+                        value={cur.extent}
+                        onChange={(e) =>
+                          setQuadrants((prev) => ({
+                            ...prev,
+                            [q.key]: { ...prev[q.key], extent: Number(e.target.value) },
+                          }))
+                        }
+                        className="min-h-8 px-xs rounded-xs border border-outline bg-surface-card"
+                      >
+                        {[0, 1, 2, 3, 4].map((v) => (
+                          <option key={v} value={v}>{v}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="flex flex-col gap-micro">
+                      <span className="text-text-muted">Density (1–3)</span>
+                      <select
+                        value={cur.density}
+                        onChange={(e) =>
+                          setQuadrants((prev) => ({
+                            ...prev,
+                            [q.key]: { ...prev[q.key], density: Number(e.target.value) },
+                          }))
+                        }
+                        className="min-h-8 px-xs rounded-xs border border-outline bg-surface-card"
+                      >
+                        {[1, 2, 3].map((v) => (
+                          <option key={v} value={v}>{v}</option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         </article>
       </div>
