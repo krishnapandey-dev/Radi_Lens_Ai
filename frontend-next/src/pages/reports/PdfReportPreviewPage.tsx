@@ -5,6 +5,7 @@ import { Link, useParams } from 'react-router-dom';
 import { AppShell } from '../../components/ui/AppShell';
 import { RecordNotFoundState } from '../../components/ui/RecordNotFoundState';
 import { useAuth } from '../../context/AuthContext';
+import { usePatientNameMap } from '../../hooks/usePatientNameMap';
 import { useAuthenticatedImage } from '../../hooks/useAuthenticatedImage';
 import {
   ApiError,
@@ -16,6 +17,7 @@ import {
 export function PdfReportPreviewPage() {
   const { reportId = '' } = useParams();
   const { user } = useAuth();
+  const { getPatientDisplay } = usePatientNameMap();
   const queryClient = useQueryClient();
   const [downloadError, setDownloadError] = useState<string | null>(null);
 
@@ -98,7 +100,7 @@ export function PdfReportPreviewPage() {
           </Link>
           <span className="font-mono text-mono-sm text-on-surface-variant">
             {report.report_id} · Analysis {report.analysis_id}
-            {report.patient_id ? ` · Patient ${report.patient_id}` : ''}
+            {report.patient_id ? ` · ${getPatientDisplay(report.patient_id)} (${report.patient_id})` : ''}
           </span>
         </div>
 

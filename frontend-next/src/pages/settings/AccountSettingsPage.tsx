@@ -80,7 +80,7 @@ export function AccountSettingsPage() {
     mutationFn: (patch: BackendSettingsUpdateRequest) => updateBackendSettings(patch),
     onSuccess: async () => {
       setErrorMsg(null);
-      setToastMsg('Settings saved to PostgreSQL.');
+      setToastMsg('Settings saved.');
       await refreshProfile();
       void queryClient.invalidateQueries({ queryKey: ['settings'] });
     },

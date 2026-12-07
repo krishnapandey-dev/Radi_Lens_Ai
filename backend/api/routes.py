@@ -661,7 +661,7 @@ def list_patients(
         if status_filter != "All" and p.status != status_filter:
             continue
         if query_lc:
-            haystack = f"{p.patient_id} {p.cohort or ''} {p.notes}".lower()
+            haystack = f"{p.full_name or ''} {p.patient_id} {p.notes}".lower()
             if query_lc not in haystack:
                 continue
         items.append(p)

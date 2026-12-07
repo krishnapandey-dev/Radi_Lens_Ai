@@ -5,6 +5,7 @@ import { Link } from 'react-router-dom';
 import { AppShell } from '../../components/ui/AppShell';
 import { StatusBadge } from '../../components/ui/StatusBadge';
 import { useAuth } from '../../context/AuthContext';
+import { usePatientNameMap } from '../../hooks/usePatientNameMap';
 import {
   ApiError,
   apiBlob,
@@ -17,6 +18,7 @@ import {
 
 export function ReportCenterPage() {
   const { user } = useAuth();
+  const { getPatientDisplay } = usePatientNameMap();
   const queryClient = useQueryClient();
   const [selectedAnalysisId, setSelectedAnalysisId] = useState('');
   const [bannerMessage, setBannerMessage] = useState<string | null>(null);
@@ -74,7 +76,7 @@ export function ReportCenterPage() {
     mutationFn: (reportId: string) => deleteBackendReport(reportId),
     onSuccess: () => {
       setErrorMsg(null);
-      setBannerMessage('Report deleted from PostgreSQL and private storage.');
+      setBannerMessage('Report removed from your workspace.');
       void queryClient.invalidateQueries({ queryKey: ['reports'] });
       void queryClient.invalidateQueries({ queryKey: ['dashboard'] });
     },
@@ -125,7 +127,7 @@ export function ReportCenterPage() {
             ) : (
               eligibleAnalyses.map((a) => (
                 <option key={a.analysis_id} value={a.analysis_id}>
-                  {a.analysis_id} {a.patient_id ? `(${a.patient_id})` : '(Standalone)'}
+                  {a.analysis_id} {a.patient_id ? `(${getPatientDisplay(a.patient_id)} · ${a.patient_id})` : '(Standalone)'}
                 </option>
               ))
             )}
@@ -200,10 +202,11 @@ export function ReportCenterPage() {
                       {report.analysis_id}
                     </Link>
                   </td>
-                  <td className="py-sm px-md font-mono text-mono-sm text-on-surface-variant">
+                  <td className="py-sm px-md text-on-surface-variant">
                     {report.patient_id ? (
                       <Link to={`/patients/${report.patient_id}`} className="hover:underline">
-                        {report.patient_id}
+                        <span className="font-medium text-on-surface block">{getPatientDisplay(report.patient_id)}</span>
+                        <span className="font-mono text-xs text-text-muted">{report.patient_id}</span>
                       </Link>
                     ) : (
                       'Standalone'

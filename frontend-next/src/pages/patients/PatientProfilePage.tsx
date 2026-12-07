@@ -75,14 +75,14 @@ export function PatientProfilePage() {
             Patient record {patientId} was not found
           </h1>
           <p className="font-body text-body-sm text-on-surface-variant">
-            The pseudonymous identifier may have been deleted or does not belong to this workspace.
+            This patient record may have been deleted or does not belong to your workspace.
           </p>
           <Link
             to="/patients"
             className="inline-flex items-center gap-xs min-h-10 px-md py-xs rounded-sm bg-primary text-on-primary hover:bg-primary-hover font-label text-label-lg"
           >
             <ArrowLeft className="w-4 h-4" aria-hidden="true" />
-            Return to Patient Registry
+            Return to Patients
           </Link>
         </section>
       </AppShell>
@@ -97,24 +97,40 @@ export function PatientProfilePage() {
     navigate('/studio/upload');
   };
 
+  const displayName = patient.full_name?.trim() || 'Name not recorded';
+  const ageDisplay =
+    patient.age_years !== null && patient.age_years !== undefined
+      ? `${patient.age_years} yrs`
+      : patient.age_band && patient.age_band !== 'Unspecified'
+        ? patient.age_band
+        : 'Not recorded';
+  const genderDisplay =
+    patient.gender && patient.gender !== 'Unspecified'
+      ? patient.gender
+      : patient.sex === 'F'
+        ? 'Female'
+        : patient.sex === 'M'
+          ? 'Male'
+          : 'Unspecified';
+
   return (
     <AppShell
       breadcrumbs={[
-        { label: 'Dashboard', to: '/dashboard' },
-        { label: 'Patient Records', to: '/patients' },
-        { label: patient.patient_id },
+        { label: 'Workspace', to: '/dashboard' },
+        { label: 'Patients', to: '/patients' },
+        { label: patient.full_name?.trim() || patient.patient_id },
       ]}
     >
       {/* Header */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-md">
         <div className="flex flex-wrap items-center gap-sm">
-          <h1 className="font-headline text-headline-lg font-mono text-on-surface">{patient.patient_id}</h1>
+          <h1 className="font-headline text-headline-lg text-on-surface">{displayName}</h1>
           <StatusBadge
             tone={patient.status === 'Active' ? 'success' : 'neutral'}
             label={patient.status}
           />
-          <span className="px-xs py-micro rounded-full bg-surface-muted text-on-surface-variant font-label text-label-md">
-            Pseudonymous Research Profile
+          <span className="px-xs py-micro rounded-full bg-surface-muted text-on-surface-variant font-mono text-xs">
+            ID: {patient.patient_id}
           </span>
         </div>
 
@@ -151,12 +167,12 @@ export function PatientProfilePage() {
       {/* Metadata Cards */}
       <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-md">
         <article className="bg-surface-card border border-outline rounded-md p-md shadow-sm">
-          <span className="font-label text-label-md text-text-muted block">Age Band</span>
-          <span className="font-title text-title-lg text-on-surface">{patient.age_band}</span>
+          <span className="font-label text-label-md text-text-muted block">Age</span>
+          <span className="font-title text-title-lg text-on-surface tabular-nums">{ageDisplay}</span>
         </article>
         <article className="bg-surface-card border border-outline rounded-md p-md shadow-sm">
-          <span className="font-label text-label-md text-text-muted block">Sex</span>
-          <span className="font-title text-title-lg text-on-surface">{patient.sex}</span>
+          <span className="font-label text-label-md text-text-muted block">Gender</span>
+          <span className="font-title text-title-lg text-on-surface">{genderDisplay}</span>
         </article>
         <article className="bg-surface-card border border-outline rounded-md p-md shadow-sm">
           <span className="font-label text-label-md text-text-muted block">Cohort</span>

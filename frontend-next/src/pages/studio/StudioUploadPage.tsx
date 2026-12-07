@@ -525,7 +525,7 @@ export function StudioUploadPage() {
                         >
                           <div>
                             <span className="font-medium text-body-sm text-on-surface block">
-                              {pt.full_name || pt.patient_id}
+                              {pt.full_name?.trim() || 'Name not recorded'}
                             </span>
                             <span className="text-xs text-text-muted">
                               {pt.patient_id}

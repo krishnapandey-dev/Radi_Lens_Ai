@@ -16,10 +16,12 @@ import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxi
 import { AppShell } from '../components/ui/AppShell';
 import { StatusBadge } from '../components/ui/StatusBadge';
 import { useAuth } from '../context/AuthContext';
+import { usePatientNameMap } from '../hooks/usePatientNameMap';
 import { fetchDashboard, fetchModels } from '../services/apiClient';
 
 export function OverviewDashboardPage() {
   const { user, profile } = useAuth();
+  const { getPatientDisplay } = usePatientNameMap();
 
   const dashboardQuery = useQuery({
     queryKey: ['dashboard', user?.id],
@@ -151,7 +153,7 @@ export function OverviewDashboardPage() {
                   {data.active_patients} active
                 </span>
               </div>
-              <span className="font-body text-body-sm text-text-muted">Pseudonymous cohorts</span>
+              <span className="font-body text-body-sm text-text-muted">Registered patients</span>
             </article>
 
             <article className="bg-surface-card border border-outline rounded-md p-md shadow-sm flex flex-col gap-micro">
@@ -253,7 +255,7 @@ export function OverviewDashboardPage() {
                         />
                       </div>
                       <p className="text-xs text-text-muted">
-                        {run.patient_id ? `Patient ${run.patient_id}` : 'Standalone'} ·{' '}
+                        {run.patient_id ? `${getPatientDisplay(run.patient_id)} (${run.patient_id})` : 'Standalone'} ·{' '}
                         {run.submitted_at.slice(0, 16).replace('T', ' ')} UTC
                       </p>
                     </div>
