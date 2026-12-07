@@ -1,44 +1,31 @@
-import { ArrowRight, Clock, Info, Play } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { AlertCircle, ArrowRight, Ban, CheckCircle2, Clock, Info, Loader2, Play } from 'lucide-react';
 import { Link, useNavigate } from 'react-router-dom';
-import { ChestRadiographGraphic } from '../../components/imaging/XaiViewport';
 import { AppShell } from '../../components/ui/AppShell';
 import { StatusBadge } from '../../components/ui/StatusBadge';
 import { StudioStepper } from '../../components/ui/StudioStepper';
+import { useAuth } from '../../context/AuthContext';
 import { useStudio } from '../../context/StudioContext';
-import {
-  buildSimulatedAnalysisResponse,
-  validateAnalysisRequest,
-  validateStudioPrerequisites,
-} from '../../services/analysisService';
-
-const PIPELINE_STAGES = [
-  '1. Upload & input validation',
-  '2. Suitability screening',
-  '3. Lung segmentation',
-  '4. Multi-model classification',
-  '5. Explainability generation',
-  '6. Experimental severity proxy',
-  '7. Artifact saving',
-  '8. Results ready',
-];
+import { useAuthenticatedImage } from '../../hooks/useAuthenticatedImage';
+import { validateAnalysisRequest, validateStudioPrerequisites } from '../../services/analysisService';
+import { ApiError, fetchAnalysisJob, submitAnalysis } from '../../services/apiClient';
+import type { AnalysisJobResponse } from '../../types/radiology';
 
 export function StudioReviewPage() {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  const { user } = useAuth();
   const {
     upload,
+    activeJobId,
+    setActiveJobId,
     linkageMode,
     selectedPatientId,
     newPatientAlias,
-    patients,
     config,
-    saveAnalysisRun,
   } = useStudio();
 
-  const [stepView, setStepView] = useState<'review' | 'processing'>('review');
-  const [simulatePartial, setSimulatePartial] = useState(false);
-  const [completedStageIndex, setCompletedStageIndex] = useState(-1);
-  const [latestRunId, setLatestRunId] = useState<string | null>(null);
+  const authPreview = useAuthenticatedImage(upload.imageUrl);
 
   const validation = validateAnalysisRequest(config);
   const prereqs = validateStudioPrerequisites({
@@ -46,182 +33,177 @@ export function StudioReviewPage() {
     linkageMode,
     selectedPatientId,
     newPatientAlias,
-    patients,
+    patients: selectedPatientId ? [{ id: selectedPatientId }] : [],
     config,
   });
+
+  const isApproved =
+    upload.reviewStatus === 'approved' &&
+    Boolean(upload.sha256) &&
+    upload.reviewedSha256 === upload.sha256;
+
+  const canSubmit = prereqs.valid && isApproved;
+
   const patientScope =
     linkageMode === 'standalone'
       ? 'Standalone (no patient linked)'
       : linkageMode === 'existing'
         ? selectedPatientId
-        : `${newPatientAlias} (new demo ID)`;
+        : newPatientAlias;
 
-  useEffect(() => {
-    if (stepView !== 'processing') return;
-    if (completedStageIndex >= PIPELINE_STAGES.length - 1) return;
+  const submitMutation = useMutation({
+    mutationFn: () =>
+      submitAnalysis({
+        upload_id: upload.uploadId as string,
+        patient_id:
+          linkageMode === 'standalone'
+            ? null
+            : linkageMode === 'existing'
+              ? selectedPatientId
+              : newPatientAlias.trim().toUpperCase(),
+        mode: config.mode,
+        model_ids: config.model_ids,
+        primary_model_id: config.primary_model_id,
+        explanations: config.explanations,
+        run_segmentation: config.run_segmentation,
+        use_lung_focused_input: config.use_lung_focused_input,
+        target_class_index: config.target_class_index,
+        save_artifacts: config.save_artifacts,
+        compute_attribution_proxy: config.compute_attribution_proxy,
+        attribution_proxy_threshold: config.attribution_proxy_threshold,
+      }),
+    onSuccess: (job: AnalysisJobResponse) => {
+      setActiveJobId(job.analysis_id);
+      queryClient.setQueryData(['analysis', user?.id, job.analysis_id], job);
+      void queryClient.invalidateQueries({ queryKey: ['analyses', user?.id] });
+    },
+  });
 
-    const timer = window.setTimeout(() => {
-      setCompletedStageIndex((idx) => idx + 1);
-    }, 180);
-    return () => window.clearTimeout(timer);
-  }, [stepView, completedStageIndex]);
+  const jobQuery = useQuery({
+    queryKey: ['analysis', user?.id, activeJobId],
+    queryFn: ({ signal }) => fetchAnalysisJob(activeJobId as string, signal),
+    enabled: Boolean(user?.id && activeJobId),
+    refetchInterval: (query) => {
+      const status = query.state.data?.job_status;
+      if (!status || status === 'queued' || status === 'running') {
+        return 1500;
+      }
+      return false;
+    },
+  });
 
-  const handleRunSimulated = () => {
-    if (!prereqs.valid) return;
-    const res = buildSimulatedAnalysisResponse({
-      request: config,
-      patientId:
-        linkageMode === 'standalone'
-          ? null
-          : linkageMode === 'existing'
-            ? selectedPatientId
-            : newPatientAlias,
-      imageMeta: {
-        width: upload.width || 2048,
-        height: upload.height || 2048,
-        sizeBytes: upload.sizeBytes || 5_054_464,
-        format: upload.format === 'JPEG' ? 'JPEG' : 'PNG',
-        previewUrl: upload.previewUrl ?? undefined,
-      },
-      simulatePartialSuccess: simulatePartial,
-    });
-    saveAnalysisRun(res);
-    setLatestRunId(res.request_id);
-    setCompletedStageIndex(0);
-    setStepView('processing');
-  };
-
-  const isFinished = stepView === 'processing' && completedStageIndex >= PIPELINE_STAGES.length - 1;
+  const activeJob = jobQuery.data ?? submitMutation.data ?? null;
+  const jobStatus = activeJob?.job_status ?? null;
+  const isTerminalSuccess = jobStatus === 'completed' || jobStatus === 'partial_success';
+  const isTerminalFailure = jobStatus === 'failed';
+  const isRunningOrQueued = jobStatus === 'queued' || jobStatus === 'running';
 
   return (
     <AppShell
       breadcrumbs={[
         { label: 'RadiLens', to: '/dashboard' },
         { label: 'AI Diagnostic Studio', to: '/studio/upload' },
-        { label: 'Review & Processing' },
+        { label: 'Review & Execute' },
       ]}
     >
       <div className="flex flex-col gap-md">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-sm">
-          <div>
-            <h1 className="font-headline text-headline-lg text-on-surface">Review &amp; Pipeline Execution</h1>
-            <p className="font-body text-body-sm text-on-surface-variant">
-              Step 3 &amp; 4: Confirm configuration parameters and monitor simulated frontend pipeline progress.
-            </p>
-          </div>
-          <div className="inline-flex rounded-sm border border-outline bg-surface-card p-micro self-start" role="tablist" aria-label="Step view">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={stepView === 'review'}
-              onClick={() => setStepView('review')}
-              className={`px-sm py-micro rounded-xs font-label text-label-md ${
-                stepView === 'review'
-                  ? 'bg-primary text-on-primary'
-                  : 'text-on-surface-variant hover:bg-surface-muted'
-              }`}
-            >
-              Step 3: Review
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={stepView === 'processing'}
-              disabled={latestRunId === null}
-              onClick={() => {
-                if (latestRunId !== null) setStepView('processing');
-              }}
-              className={`px-sm py-micro rounded-xs font-label text-label-md disabled:opacity-50 disabled:cursor-not-allowed ${
-                stepView === 'processing'
-                  ? 'bg-primary text-on-primary'
-                  : 'text-on-surface-variant hover:bg-surface-muted'
-              }`}
-            >
-              Step 4: Processing
-            </button>
-          </div>
+        <div>
+          <h1 className="font-headline text-headline-lg text-on-surface">
+            Review &amp; Real Inference Execution
+          </h1>
+          <p className="font-body text-body-sm text-on-surface-variant">
+            Step 3 of 4: Verify the uploaded radiograph, trusted review status, and model parameters before submitting to the FastAPI inference worker.
+          </p>
         </div>
         <StudioStepper currentStep={3} />
       </div>
 
-      {stepView === 'review' ? (
-        <section className="bg-surface-card border border-outline rounded-md p-lg shadow-sm flex flex-col gap-lg">
-          <div className="grid grid-cols-1 md:grid-cols-12 gap-lg items-start">
-            <div className="md:col-span-4 flex flex-col gap-xs">
-              <div className="aspect-square rounded-sm bg-viewer-canvas border border-outline overflow-hidden">
-                {upload.previewUrl ? (
-                  <img
-                    src={upload.previewUrl}
-                    alt={upload.fileName}
-                    className="w-full h-full object-contain"
-                  />
-                ) : (
-                  <ChestRadiographGraphic />
-                )}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-lg">
+        {/* Left: Configuration Summary */}
+        <article className="lg:col-span-7 bg-surface-card border border-outline rounded-md p-lg shadow-sm flex flex-col gap-md">
+          <h2 className="font-title text-title-lg text-on-surface">Submitted Configuration</h2>
+
+          <div className="flex flex-col sm:flex-row gap-md p-sm rounded-sm bg-surface border border-outline">
+            <div className="w-24 h-24 rounded-sm bg-viewer-canvas border border-outline overflow-hidden shrink-0 flex items-center justify-center">
+              {authPreview.loading ? (
+                <Loader2 className="w-5 h-5 animate-spin text-text-muted" aria-hidden="true" />
+              ) : authPreview.objectUrl ? (
+                <img
+                  src={authPreview.objectUrl}
+                  alt={upload.fileName || 'Uploaded radiograph'}
+                  className="w-full h-full object-contain"
+                />
+              ) : (
+                <span className="text-xs text-text-muted text-center px-xs">No image</span>
+              )}
+            </div>
+            <div className="flex-1 min-w-0 space-y-micro font-body text-body-sm">
+              <div className="flex items-center justify-between gap-xs">
+                <span className="font-mono text-mono-sm text-on-surface truncate">
+                  {upload.fileName || 'No radiograph uploaded'}
+                </span>
+                <StatusBadge
+                  tone={isApproved ? 'success' : upload.reviewStatus === 'rejected' ? 'error' : 'warning'}
+                  label={
+                    isApproved
+                      ? 'Approved'
+                      : upload.reviewStatus === 'rejected'
+                        ? 'Rejected'
+                        : 'Pending Review'
+                  }
+                  icon={isApproved ? CheckCircle2 : upload.reviewStatus === 'rejected' ? Ban : Clock}
+                />
               </div>
-              <span className="font-mono text-mono-sm text-text-muted truncate">
-                {upload.fileName || 'cxr_frontal_pa_demo.png'} · {patientScope}
+              <div className="text-text-muted">
+                Upload ID: <span className="font-mono text-on-surface">{upload.uploadId ?? '—'}</span> · Patient:{' '}
+                <span className="font-mono text-on-surface">{patientScope}</span>
+              </div>
+              <div className="text-xs font-mono text-text-muted break-all">
+                SHA-256: {upload.sha256 ?? '—'}
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-sm font-body text-body-sm">
+            <div className="p-sm rounded-sm bg-surface border border-outline">
+              <span className="text-text-muted block">Mode &amp; Models</span>
+              <span className="font-medium text-on-surface">
+                {config.mode.toUpperCase()} · {validation.selectedModels.join(', ')}
               </span>
             </div>
-
-            <div className="md:col-span-8 grid grid-cols-1 sm:grid-cols-2 gap-sm">
-              <div className="p-sm rounded-sm bg-surface border border-outline">
-                <span className="font-label text-label-md text-text-muted block">Analysis Mode</span>
-                <span className="font-title text-title-md text-on-surface capitalize">{config.mode} Analysis</span>
-              </div>
-              <div className="p-sm rounded-sm bg-surface border border-outline">
-                <span className="font-label text-label-md text-text-muted block">Workload Validation</span>
-                <span
-                  className={`font-mono text-mono-sm tabular-nums ${
-                    validation.valid ? 'text-on-success-container' : 'text-error'
-                  }`}
-                >
-                  {validation.combinationCount} / 4 combinations
-                </span>
-              </div>
-              <div className="p-sm rounded-sm bg-surface border border-outline sm:col-span-2">
-                <span className="font-label text-label-md text-text-muted block">Selected Models &amp; XAI</span>
-                <span className="font-mono text-mono-sm text-on-surface">
-                  {validation.selectedModels.join(', ')} ×{' '}
-                  {config.explanations.length > 0 ? config.explanations.join(', ') : 'none'}
-                </span>
-              </div>
-              <div className="p-sm rounded-sm bg-surface border border-outline sm:col-span-2">
-                <span className="font-label text-label-md text-text-muted block">Segmentation &amp; Artifacts</span>
-                <span className="font-body text-body-sm text-on-surface">
-                  {config.run_segmentation ? 'Lung segmentation enabled' : 'Segmentation disabled'} ·{' '}
-                  {config.use_lung_focused_input ? 'Lung-focused input' : 'Original input'} ·{' '}
-                  {config.save_artifacts ? 'Save artifacts' : 'No artifact persistence'} ·{' '}
-                  {config.compute_attribution_proxy
-                    ? `Experimental coverage proxy (threshold ${config.attribution_proxy_threshold.toFixed(2)})`
-                    : 'Coverage proxy disabled'}
-                </span>
-              </div>
+            <div className="p-sm rounded-sm bg-surface border border-outline">
+              <span className="text-text-muted block">Explainability &amp; Segmentation</span>
+              <span className="font-medium text-on-surface">
+                {config.explanations.length > 0 ? config.explanations.join(', ') : 'None'} · Seg:{' '}
+                {config.run_segmentation ? 'On' : 'Off'}
+              </span>
+            </div>
+            <div className="p-sm rounded-sm bg-surface border border-outline">
+              <span className="text-text-muted block">Classification Input</span>
+              <span className="font-medium text-on-surface">
+                {config.use_lung_focused_input ? 'Lung-focused' : 'Original frontal CXR'}
+              </span>
+            </div>
+            <div className="p-sm rounded-sm bg-surface border border-outline">
+              <span className="text-text-muted block">Artifacts &amp; Attribution Proxy</span>
+              <span className="font-medium text-on-surface">
+                Artifacts: {config.save_artifacts ? 'Saved to R2' : 'Off'} · Proxy:{' '}
+                {config.compute_attribution_proxy ? `On (${config.attribution_proxy_threshold})` : 'Off'}
+              </span>
             </div>
           </div>
 
-          <label className="flex items-center gap-xs cursor-pointer">
-            <input
-              type="checkbox"
-              checked={simulatePartial}
-              onChange={(e) => setSimulatePartial(e.target.checked)}
-              className="rounded-xs border-outline-strong text-primary focus:ring-primary"
-            />
-            <span className="font-body text-body-sm text-on-surface-variant">
-              Simulate partial-success state (degraded segmentation mask) for UI verification
-            </span>
-          </label>
-
-          <div className="p-sm rounded-sm bg-warning-container/60 border border-warning/30 flex items-start gap-xs">
-            <Info className="w-[18px] h-[18px] text-on-warning-container mt-micro shrink-0" aria-hidden="true" />
-            <p className="font-body text-body-sm text-on-warning-container">
-              Research Use Only (Simulated Demonstration): Outputs generated in this frontend preview are illustrative demonstration data, not real model inference or clinical diagnoses.
-            </p>
-          </div>
+          {!isApproved && (
+            <div className="p-sm rounded-sm bg-warning-container/40 border border-warning/40 text-on-surface text-body-sm flex items-start gap-xs">
+              <AlertCircle className="w-4 h-4 mt-micro shrink-0 text-warning" aria-hidden="true" />
+              <span>
+                This upload cannot be submitted for inference until an authorized reviewer approves its SHA-256 digest in Step 1.
+              </span>
+            </div>
+          )}
 
           {!prereqs.valid && (
-            <div role="alert" className="p-sm rounded-sm bg-error-container text-on-error-container font-body text-body-sm">
-              <p className="font-semibold mb-micro">Execution blocked until workflow prerequisites are satisfied:</p>
+            <div className="p-sm rounded-sm bg-error-container text-on-error-container font-body text-body-sm">
               <ul className="list-disc pl-md space-y-micro">
                 {prereqs.issues.map((issue) => (
                   <li key={issue}>{issue}</li>
@@ -230,136 +212,142 @@ export function StudioReviewPage() {
             </div>
           )}
 
-          <div className="flex flex-wrap items-center justify-between gap-sm pt-sm border-t border-outline">
-            <div className="flex flex-wrap gap-sm">
-              <Link
-                to="/studio/upload"
-                className="inline-flex items-center justify-center min-h-10 px-md py-xs rounded-sm border border-outline bg-surface-card text-on-surface font-label text-label-lg hover:bg-surface-muted"
-              >
-                Edit Upload &amp; Screening
-              </Link>
-              <Link
-                to="/studio/configure"
-                className="inline-flex items-center justify-center min-h-10 px-md py-xs rounded-sm border border-outline bg-surface-card text-on-surface font-label text-label-lg hover:bg-surface-muted"
-              >
-                Edit Configuration
-              </Link>
+          {submitMutation.isError && (
+            <div className="p-sm rounded-sm bg-error-container text-on-error-container font-body text-body-sm flex items-start gap-xs">
+              <AlertCircle className="w-4 h-4 mt-micro shrink-0" aria-hidden="true" />
+              <span>
+                {submitMutation.error instanceof ApiError
+                  ? submitMutation.error.detail
+                  : 'Failed to submit analysis job.'}
+              </span>
             </div>
-            <button
-              type="button"
-              disabled={!prereqs.valid}
-              onClick={handleRunSimulated}
-              className="inline-flex items-center justify-center gap-xs min-h-10 px-lg py-xs rounded-sm bg-primary text-on-primary font-label text-label-lg hover:bg-primary-hover disabled:opacity-50 disabled:cursor-not-allowed"
-            >
-              <Play className="w-[18px] h-[18px]" aria-hidden="true" />
-              <span>Run Simulated Analysis</span>
-            </button>
-          </div>
-        </section>
-      ) : !latestRunId ? (
-        <section className="bg-surface-card border border-outline rounded-md p-lg shadow-sm flex flex-col items-start gap-md">
-          <h2 className="font-title text-title-lg text-on-surface">No Simulated Analysis Started</h2>
-          <p className="font-body text-body-sm text-on-surface-variant">
-            Start a simulated analysis from Step 3 (Review) before inspecting pipeline execution progress.
-          </p>
-          <button
-            type="button"
-            onClick={() => setStepView('review')}
-            className="min-h-10 px-md py-xs rounded-sm bg-primary text-on-primary hover:bg-primary-hover font-label text-label-lg"
-          >
-            Return to Step 3: Review
-          </button>
-        </section>
-      ) : (
-        <section className="bg-surface-card border border-outline rounded-md p-lg shadow-sm flex flex-col gap-lg">
-          <div className="flex flex-wrap items-center justify-between gap-sm">
-            <div>
-              <div className="flex items-center gap-xs">
-                <h2 className="font-title text-title-lg text-on-surface">Simulated Analysis Pipeline</h2>
-                <span className="font-mono text-mono-sm text-text-muted">{latestRunId}</span>
-              </div>
-              <p className="font-body text-body-sm text-on-surface-variant">
-                Indeterminate execution indicator (demonstration mode)—no fabricated completion percentages or time estimates.
-              </p>
-            </div>
-            <StatusBadge
-              tone={isFinished ? (simulatePartial ? 'warning' : 'success') : 'warning'}
-              label={
-                isFinished
-                  ? simulatePartial
-                    ? 'Partial Success (Demo)'
-                    : 'Completed (Demo)'
-                  : 'Running (Simulated)'
-              }
-              icon={Clock}
-            />
-          </div>
+          )}
 
-          <div className="w-full h-2 bg-surface-muted rounded-full overflow-hidden">
-            <div
-              className={`h-full rounded-full transition-all duration-surface-enter ${
-                isFinished ? 'bg-success w-full' : 'bg-primary w-2/5'
-              }`}
-            />
-          </div>
-
-          <ol className="grid grid-cols-1 sm:grid-cols-2 gap-sm">
-            {PIPELINE_STAGES.map((stage, idx) => {
-              const done = idx <= completedStageIndex;
-              const running = idx === completedStageIndex + 1 && !isFinished;
-              return (
-                <li
-                  key={stage}
-                  className={`p-sm rounded-sm border flex items-center justify-between ${
-                    running
-                      ? 'bg-primary-container/30 border-primary/40'
-                      : 'bg-surface border-outline'
-                  }`}
-                >
-                  <span
-                    className={`font-label text-label-md ${
-                      done || running ? 'text-on-surface' : 'text-text-muted'
-                    }`}
-                  >
-                    {stage}
-                  </span>
-                  <span
-                    className={`font-label text-label-md ${
-                      done
-                        ? 'text-on-success-container'
-                        : running
-                          ? 'text-primary'
-                          : 'text-text-muted'
-                    }`}
-                  >
-                    {done ? 'Completed' : running ? 'Running' : 'Queued'}
-                  </span>
-                </li>
-              );
-            })}
-          </ol>
-
-          <div className="flex flex-wrap items-center justify-between gap-sm pt-sm border-t border-outline">
+          <div className="flex items-center justify-between gap-sm pt-xs border-t border-outline">
             <Link
-              to="/dashboard"
+              to="/studio/configure"
               className="inline-flex items-center justify-center min-h-10 px-md py-xs rounded-sm border border-outline bg-surface-card text-on-surface font-label text-label-lg hover:bg-surface-muted"
             >
-              Leave &amp; Return via Dashboard
+              Back to Configure
             </Link>
             <button
               type="button"
-              disabled={!isFinished || !latestRunId}
-              onClick={() => {
-                if (isFinished && latestRunId) navigate(`/results/${latestRunId}`);
-              }}
-              className="inline-flex items-center justify-center gap-xs min-h-10 px-lg py-xs rounded-sm bg-primary text-on-primary font-label text-label-lg hover:bg-primary-hover disabled:opacity-50 disabled:cursor-not-allowed"
+              disabled={!canSubmit || submitMutation.isPending || isRunningOrQueued}
+              onClick={() => submitMutation.mutate()}
+              className={`inline-flex items-center justify-center gap-xs min-h-10 px-lg py-xs rounded-sm font-label text-label-lg transition-colors ${
+                canSubmit && !submitMutation.isPending && !isRunningOrQueued
+                  ? 'bg-primary text-on-primary hover:bg-primary-hover'
+                  : 'bg-surface-muted text-text-muted cursor-not-allowed'
+              }`}
             >
-              <span>View Completed Results</span>
-              <ArrowRight className="w-[18px] h-[18px]" aria-hidden="true" />
+              {submitMutation.isPending || isRunningOrQueued ? (
+                <Loader2 className="w-[18px] h-[18px] animate-spin" aria-hidden="true" />
+              ) : (
+                <Play className="w-[18px] h-[18px]" aria-hidden="true" />
+              )}
+              <span>
+                {submitMutation.isPending
+                  ? 'Submitting...'
+                  : isRunningOrQueued
+                    ? 'Inference Running...'
+                    : 'Submit Real Analysis'}
+              </span>
             </button>
           </div>
-        </section>
-      )}
+        </article>
+
+        {/* Right: Real Job Lifecycle & Polling Status */}
+        <article className="lg:col-span-5 bg-surface-card border border-outline rounded-md p-lg shadow-sm flex flex-col gap-md">
+          <div className="flex items-center justify-between gap-xs">
+            <h2 className="font-title text-title-lg text-on-surface">Execution Status</h2>
+            {jobStatus && (
+              <StatusBadge
+                tone={
+                  jobStatus === 'completed'
+                    ? 'success'
+                    : jobStatus === 'partial_success'
+                      ? 'warning'
+                      : jobStatus === 'failed'
+                        ? 'error'
+                        : 'neutral'
+                }
+                label={jobStatus.replace('_', ' ')}
+                icon={isRunningOrQueued ? Loader2 : isTerminalFailure ? Ban : CheckCircle2}
+              />
+            )}
+          </div>
+
+          {!activeJob ? (
+            <div className="p-md rounded-sm bg-surface border border-outline text-body-sm text-text-muted flex items-start gap-xs">
+              <Info className="w-4 h-4 mt-micro shrink-0" aria-hidden="true" />
+              <span>
+                Submit the approved radiograph to queue real PyTorch classification, lung segmentation, and XAI artifact generation.
+              </span>
+            </div>
+          ) : (
+            <div className="space-y-sm font-body text-body-sm">
+              <div className="p-sm rounded-sm bg-surface border border-outline space-y-micro">
+                <div className="flex justify-between">
+                  <span className="text-text-muted">Analysis ID</span>
+                  <span className="font-mono text-mono-sm text-on-surface">{activeJob.analysis_id}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-text-muted">Submitted</span>
+                  <span className="text-on-surface">{activeJob.submitted_at}</span>
+                </div>
+                {activeJob.started_at && (
+                  <div className="flex justify-between">
+                    <span className="text-text-muted">Started</span>
+                    <span className="text-on-surface">{activeJob.started_at}</span>
+                  </div>
+                )}
+                {activeJob.completed_at && (
+                  <div className="flex justify-between">
+                    <span className="text-text-muted">Completed</span>
+                    <span className="text-on-surface">{activeJob.completed_at}</span>
+                  </div>
+                )}
+              </div>
+
+              {isRunningOrQueued && (
+                <div className="p-sm rounded-sm bg-primary-container/25 border border-primary/30 text-on-surface flex items-center gap-xs">
+                  <Loader2 className="w-4 h-4 animate-spin text-primary shrink-0" aria-hidden="true" />
+                  <span>
+                    Polling backend job status ({jobStatus}) — progress is reported directly by the inference worker without simulated timers.
+                  </span>
+                </div>
+              )}
+
+              {isTerminalFailure && (
+                <div className="p-sm rounded-sm bg-error-container text-on-error-container">
+                  <p className="font-semibold">Analysis Failed</p>
+                  <p className="mt-micro">
+                    {activeJob.error || activeJob.result?.errors?.[0] || 'Inference failed.'}
+                  </p>
+                </div>
+              )}
+
+              {isTerminalSuccess && (
+                <div className="flex flex-col gap-sm">
+                  <div className="p-sm rounded-sm bg-success-container/40 border border-success/30 text-on-surface">
+                    {jobStatus === 'partial_success'
+                      ? 'Analysis completed with partial warnings. Inspect results and warnings below.'
+                      : 'Analysis completed and artifacts persisted to private storage.'}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => navigate(`/results/${activeJob.analysis_id}`)}
+                    className="w-full inline-flex items-center justify-center gap-xs min-h-10 px-lg py-xs rounded-sm bg-primary text-on-primary font-label text-label-lg hover:bg-primary-hover"
+                  >
+                    <span>Open Results &amp; Explainability</span>
+                    <ArrowRight className="w-[18px] h-[18px]" aria-hidden="true" />
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </article>
+      </div>
     </AppShell>
   );
 }

@@ -47,6 +47,7 @@ class StoredUploadRecord:
     height: int
     size_bytes: int
     sha256: str
+    content_type: str = "application/octet-stream"
     storage_provider: Literal["local", "r2"] = "local"
     review_status: ReviewStatus = "pending_review"
     reviewed_sha256: str | None = None
@@ -127,6 +128,8 @@ class StateRepository(Protocol):
     def get_upload(self, user_id: str, upload_id: str) -> StoredUploadRecord | None: ...
     def list_uploads(self, user_id: str) -> list[StoredUploadRecord]: ...
     def delete_upload(self, user_id: str, upload_id: str) -> StoredUploadRecord | None: ...
+    def list_pending_uploads_for_review(self, *, limit: int = 50) -> list[StoredUploadRecord]: ...
+    def get_pending_upload_for_review(self, upload_id: str) -> StoredUploadRecord | None: ...
     def get_storage_totals(self, user_id: str) -> tuple[int, int]: ...
     def set_upload_review(
         self,
@@ -208,6 +211,11 @@ class StateRepository(Protocol):
     ) -> ActivityEventRecord: ...
     def list_activity(self, user_id: str) -> list[ActivityEventRecord]: ...
 
+    def enqueue_object_deletion(self, storage_key: str, *, reason: str, last_error: str | None = None) -> str: ...
+    def list_pending_object_deletions(self, *, limit: int = 25) -> list[dict[str, Any]]: ...
+    def mark_object_deletion_resolved(self, deletion_id: str) -> None: ...
+    def record_object_deletion_attempt(self, deletion_id: str, *, error: str) -> None: ...
+
 
 def _default_settings(email: str = "researcher@radilens.local") -> SettingsState:
     return SettingsState(
@@ -241,6 +249,7 @@ class InMemoryStateStore:
         self._notifications: dict[str, list[NotificationRecord]] = {}
         self._activity: dict[str, list[ActivityEventRecord]] = {}
         self._settings: dict[str, SettingsState] = {}
+        self._pending_deletions: dict[str, dict[str, Any]] = {}
 
     def close(self) -> None:
         return None
@@ -338,6 +347,19 @@ class InMemoryStateStore:
     def list_uploads(self, user_id: str) -> list[StoredUploadRecord]:
         with self._lock:
             return [r for r in self._uploads.values() if r.user_id == user_id]
+
+    def list_pending_uploads_for_review(self, *, limit: int = 50) -> list[StoredUploadRecord]:
+        with self._lock:
+            pending = [r for r in self._uploads.values() if r.review_status == "pending_review"]
+            pending.sort(key=lambda r: r.created_at, reverse=True)
+            return pending[:limit]
+
+    def get_pending_upload_for_review(self, upload_id: str) -> StoredUploadRecord | None:
+        with self._lock:
+            rec = self._uploads.get(upload_id)
+            if rec is None or rec.review_status != "pending_review":
+                return None
+            return rec
 
     def delete_upload(self, user_id: str, upload_id: str) -> StoredUploadRecord | None:
         with self._lock:
@@ -721,3 +743,32 @@ class InMemoryStateStore:
     def list_activity(self, user_id: str) -> list[ActivityEventRecord]:
         with self._lock:
             return list(self._activity.get(user_id, []))
+
+    def enqueue_object_deletion(self, storage_key: str, *, reason: str, last_error: str | None = None) -> str:
+        with self._lock:
+            deletion_id = f"del_{uuid.uuid4().hex[:12]}"
+            self._pending_deletions[deletion_id] = {
+                "deletion_id": deletion_id,
+                "storage_key": storage_key,
+                "reason": reason,
+                "attempts": 0,
+                "last_error": last_error,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+            return deletion_id
+
+    def list_pending_object_deletions(self, *, limit: int = 25) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(v) for v in list(self._pending_deletions.values())[:limit]]
+
+    def mark_object_deletion_resolved(self, deletion_id: str) -> None:
+        with self._lock:
+            self._pending_deletions.pop(deletion_id, None)
+
+    def record_object_deletion_attempt(self, deletion_id: str, *, error: str) -> None:
+        with self._lock:
+            rec = self._pending_deletions.get(deletion_id)
+            if rec is not None:
+                rec["attempts"] = int(rec.get("attempts", 0)) + 1
+                rec["last_error"] = error
+                rec["last_attempt_at"] = datetime.now(timezone.utc).isoformat()

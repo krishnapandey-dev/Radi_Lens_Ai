@@ -1,17 +1,27 @@
-import { FlaskConical } from 'lucide-react';
+import { FlaskConical, Loader2 } from 'lucide-react';
 import { useParams } from 'react-router-dom';
 import { AppShell } from '../../components/ui/AppShell';
 import { RecordNotFoundState } from '../../components/ui/RecordNotFoundState';
 import { ResultsSubNav } from '../../components/ui/ResultsSubNav';
 import { StatusBadge } from '../../components/ui/StatusBadge';
-import { useStudio } from '../../context/StudioContext';
+import { useAnalysisWithArtifacts } from '../../hooks/useAnalysisQuery';
 
 export function ExperimentalSeverityPage() {
   const { analysisId = '' } = useParams();
-  const { analyses } = useStudio();
-  const analysis = analysisId ? analyses[analysisId] : undefined;
+  const { job, result, isLoading, error } = useAnalysisWithArtifacts(analysisId);
 
-  if (!analysis) {
+  if (isLoading) {
+    return (
+      <AppShell breadcrumbs={[{ label: 'RadiLens', to: '/dashboard' }, { label: 'Experimental Severity' }]}>
+        <div className="bg-surface-card border border-outline rounded-md p-xl flex items-center justify-center gap-sm text-on-surface-variant">
+          <Loader2 className="w-5 h-5 animate-spin text-primary" aria-hidden="true" />
+          <span>Loading severity/attribution data for {analysisId}...</span>
+        </div>
+      </AppShell>
+    );
+  }
+
+  if (!job || !result || error?.status === 404) {
     return (
       <RecordNotFoundState
         recordType="Analysis"
@@ -21,13 +31,15 @@ export function ExperimentalSeverityPage() {
       />
     );
   }
-  const proxy = analysis.severity?.attribution_proxy ?? null;
+
+  const severity = result.severity;
+  const proxy = severity?.attribution_proxy ?? null;
 
   return (
     <AppShell
       breadcrumbs={[
         { label: 'RadiLens', to: '/dashboard' },
-        { label: analysis.request_id, to: `/results/${analysis.request_id}` },
+        { label: job.analysis_id, to: `/results/${job.analysis_id}` },
         { label: 'Experimental Severity' },
       ]}
     >
@@ -37,11 +49,11 @@ export function ExperimentalSeverityPage() {
           <StatusBadge tone="warning" label="Experimental · Not Validated" icon={FlaskConical} />
         </div>
         <p className="font-body text-body-sm text-on-surface-variant">
-          Attribution lung coverage proxy for research exploration. Never derived from classifier confidence and never a clinical severity score.
+          Displays only severity or attribution proxy measurements returned by the backend. Never derived from classifier confidence and never a clinical severity score.
         </p>
       </div>
 
-      <ResultsSubNav analysisId={analysis.request_id} />
+      <ResultsSubNav analysisId={job.analysis_id} />
 
       <div className="p-md rounded-md bg-warning-container/60 border border-warning/30 flex items-start gap-sm" role="note">
         <FlaskConical className="w-5 h-5 text-on-warning-container mt-micro shrink-0" aria-hidden="true" />
@@ -60,7 +72,7 @@ export function ExperimentalSeverityPage() {
                 <span className="font-headline text-headline-lg text-on-surface tabular-nums">
                   {(proxy.attribution_lung_coverage_fraction * 100).toFixed(1)}%
                 </span>
-                <span className="font-label text-label-md text-text-muted">of segmented lung mask (Demo)</span>
+                <span className="font-label text-label-md text-text-muted">of segmented lung mask</span>
               </div>
               <dl className="space-y-xs font-body text-body-sm pt-sm border-t border-outline">
                 <div className="flex justify-between">
@@ -80,10 +92,11 @@ export function ExperimentalSeverityPage() {
                   <dd className="text-on-surface">{proxy.normalization}</dd>
                 </div>
                 <div className="flex justify-between">
-                  <dt className="text-text-muted">Candidate-Region Provenance</dt>
-                  <dd className="text-on-surface">Not supplied</dd>
+                  <dt className="text-text-muted">Methodology Verified</dt>
+                  <dd className="text-on-surface">{proxy.methodology_verified ? 'Yes' : 'No (Research Proxy)'}</dd>
                 </div>
               </dl>
+              <p className="font-body text-body-sm text-text-muted">{proxy.disclaimer}</p>
             </>
           ) : (
             <div className="p-md rounded-sm bg-surface border border-outline">
@@ -91,31 +104,53 @@ export function ExperimentalSeverityPage() {
                 Proxy Not Computed
               </span>
               <p className="font-body text-body-sm text-on-surface-variant">
-                Attribution coverage proxy requires a non-Quick mode with both lung segmentation and at least one compatible XAI explanation enabled.
+                Attribution coverage proxy was not computed for this run (requires non-Quick mode with segmentation and at least one XAI explanation enabled).
               </p>
             </div>
           )}
         </article>
 
         <article className="bg-surface-card border border-outline rounded-md p-lg shadow-sm flex flex-col justify-between gap-md">
-          <div className="flex flex-col gap-xs">
-            <div className="flex items-center justify-between">
-              <h2 className="font-title text-title-lg text-on-surface">Clinical Severity &amp; RALE Scoring</h2>
-              <span className="px-xs py-micro rounded-full bg-surface-muted text-on-surface-variant font-label text-label-md">
-                Not Validated
-              </span>
+          <div className="space-y-sm">
+            <h2 className="font-title text-title-lg text-on-surface">Validated Clinical Severity</h2>
+            <div className="flex items-center justify-between p-sm rounded-sm bg-surface border border-outline">
+              <span className="font-body text-body-sm text-text-muted">Status</span>
+              <StatusBadge
+                tone={severity?.status === 'success' ? 'warning' : 'neutral'}
+                label={severity?.status ? severity.status.toUpperCase() : 'UNAVAILABLE'}
+              />
             </div>
-            <p className="font-body text-body-sm text-on-surface-variant">
-              Clinical severity categories (mild, moderate, severe, critical) and RALE scoring are <strong>Unavailable / Not Validated</strong> in this research pipeline.
-            </p>
-          </div>
-          <div className="p-md rounded-sm bg-surface border border-outline">
-            <span className="font-label text-label-md text-text-muted block">
-              Experimental Affected-Lung Percentage
-            </span>
-            <span className="font-title text-title-md text-on-surface">
-              Unavailable (requires validated candidate-region mask)
-            </span>
+            <dl className="space-y-xs font-body text-body-sm">
+              <div className="flex justify-between">
+                <dt className="text-text-muted">Affected Lung %</dt>
+                <dd className="text-on-surface">
+                  {severity?.affected_lung_percentage !== null &&
+                  severity?.affected_lung_percentage !== undefined
+                    ? `${severity.affected_lung_percentage.toFixed(1)}%`
+                    : 'Unavailable (no validated lesion mask)'}
+                </dd>
+              </div>
+              <div className="flex justify-between">
+                <dt className="text-text-muted">RALE-Inspired Score</dt>
+                <dd className="text-on-surface">
+                  {severity?.rale_inspired_score_out_of_16 !== null &&
+                  severity?.rale_inspired_score_out_of_16 !== undefined
+                    ? `${severity.rale_inspired_score_out_of_16} / 16`
+                    : 'Unavailable'}
+                </dd>
+              </div>
+              <div className="flex justify-between">
+                <dt className="text-text-muted">Severity Category</dt>
+                <dd className="text-on-surface">{severity?.severity_category ?? 'Unavailable'}</dd>
+              </div>
+            </dl>
+            {severity?.limitations && severity.limitations.length > 0 && (
+              <ul className="list-disc pl-md text-xs text-text-muted space-y-micro pt-xs border-t border-outline">
+                {severity.limitations.map((lim, i) => (
+                  <li key={i}>{lim}</li>
+                ))}
+              </ul>
+            )}
           </div>
         </article>
       </div>

@@ -21,6 +21,8 @@ from backend.api.object_storage import (
     StorageQuotaExceededError,
     StorageQuotaManager,
     build_artifact_key,
+    drain_pending_object_deletions,
+    safe_delete_object_or_enqueue,
 )
 from backend.api.schemas import ArtifactItem, JobStatus
 from backend.api.storage import StateRepository, StoredArtifactRecord
@@ -165,6 +167,10 @@ class InferenceWorker:
                 self._execute_task(task)
             except Exception:
                 logger.exception("Unhandled error inside worker loop for task %s", task.analysis_id)
+            try:
+                drain_pending_object_deletions(self._store, self._storage, limit=10)
+            except Exception:
+                logger.debug("Deferred deletion drain skipped", exc_info=True)
 
     def _execute_task(self, task: QueuedInferenceTask) -> None:
         started_at = datetime.now(timezone.utc).isoformat()
@@ -217,13 +223,12 @@ class InferenceWorker:
 
             if task.request.save_artifacts:
                 try:
-                    artifacts = self._persist_artifacts_to_storage(
+                    self._persist_artifacts_to_storage(
                         user_id=task.user_id,
                         analysis_id=task.analysis_id,
                         verified_bytes=verified_bytes,
                         result=raw_result,
                     )
-                    self._store.save_artifacts(task.user_id, task.analysis_id, artifacts)
                 except (ObjectStorageError, StorageQuotaExceededError) as exc:
                     self._record_failure(
                         task,
@@ -439,13 +444,16 @@ class InferenceWorker:
                             size_bytes=uploaded_size,
                         )
                     )
+                self._store.save_artifacts(user_id, analysis_id, records)
             return records
         except Exception:
             for key in uploaded_keys:
-                try:
-                    self._storage.delete_object(key)
-                except Exception:
-                    logger.warning("Failed to rollback artifact key %s", key)
+                safe_delete_object_or_enqueue(
+                    self._store,
+                    self._storage,
+                    key,
+                    reason="artifact_persist_rollback",
+                )
             raise
         finally:
             for p in cleanup_paths:

@@ -33,34 +33,38 @@ export interface StudioPrerequisiteCheck {
 
 export function validateStudioPrerequisites(params: {
   upload: {
-    sourceType: 'demo' | 'file' | 'rejected_demo';
+    sourceType: 'demo' | 'file' | 'rejected_demo' | 'empty';
+    uploadId?: string | null;
+    fileName?: string;
     format: 'JPEG' | 'PNG' | 'UNSUPPORTED';
     validationError: string | null;
+    reviewStatus?: string | null;
     reviewerAcknowledged: boolean;
   };
   linkageMode: 'standalone' | 'existing' | 'new';
   selectedPatientId: string;
   newPatientAlias: string;
-  patients: MockPatientRecord[];
+  patients: Array<{ id?: string; patient_id?: string }>;
   config: AnalysisRequest;
 }): StudioPrerequisiteCheck {
   const issues: string[] = [];
   const { upload, linkageMode, selectedPatientId, newPatientAlias, patients, config } = params;
 
   if (
+    upload.sourceType === 'empty' ||
+    !upload.uploadId ||
     upload.validationError !== null ||
     upload.format === 'UNSUPPORTED' ||
     upload.sourceType === 'rejected_demo'
   ) {
-    issues.push('A valid JPEG or PNG chest radiograph must be uploaded and pass input checks.');
-  }
-
-  if (!upload.reviewerAcknowledged) {
-    issues.push('Explicit demo screening acknowledgment is required before proceeding.');
+    issues.push('Upload a valid JPEG or PNG frontal chest radiograph to the server first.');
   }
 
   if (linkageMode === 'existing') {
-    if (!selectedPatientId || !patients.some((p) => p.id === selectedPatientId)) {
+    if (
+      !selectedPatientId ||
+      !patients.some((p) => (p.id ?? p.patient_id) === selectedPatientId)
+    ) {
       issues.push('Select an active pseudonymous patient record or switch to standalone mode.');
     }
   } else if (linkageMode === 'new') {
