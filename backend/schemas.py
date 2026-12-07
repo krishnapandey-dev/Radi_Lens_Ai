@@ -339,6 +339,50 @@ class AttributionCoverageProxyResult(BaseModel):
     )
 
 
+class RegionalExtentBreakdown(BaseModel):
+    """Per-region pneumonia-target attention coverage and 0-4 extent points."""
+
+    region_name: str
+    highlighted_pixels: int
+    total_pixels: int
+    attention_coverage_percentage: float
+    extent_score: int
+
+
+class RaleInspiredExtentResult(BaseModel):
+    """Experimental RALE-inspired attribution-based extent assessment (0-16).
+
+    Versioned adaptation inspired by Warren et al. (2018) RALE and RadiLens project draft
+    Section 3.2.6 / Table 4.4. Not original clinical RALE (0-48) and not clinically validated.
+    """
+
+    status: Literal["success", "unavailable", "failed"] = "unavailable"
+    experimental: bool = True
+    methodology_verified: bool = False
+    methodology_version: str = "rale_inspired_attribution_extent_v1"
+    reference_citation: str = (
+        "Adaptation inspired by Warren et al. (2018), Thorax (original RALE 0-48), "
+        "and RadiLens draft Section 3.2.6 / Table 4.4 (0-16 extent-only framework)."
+    )
+    total_extent_score: int | None = None
+    max_extent_score: int = 16
+    overall_attention_coverage_percentage: float | None = None
+    attention_extent_level: str | None = None
+    regional_scores: list[RegionalExtentBreakdown] = Field(default_factory=list)
+    source_classifier: str | None = None
+    target_class: str = "PNEUMONIA"
+    technique: XAITechnique = XAITechnique.GRADCAM
+    attribution_threshold: float = 0.5
+    model_disagreement_present: bool = False
+    provenance_note: str | None = None
+    unavailable_reason: str | None = None
+    limitations: list[str] = Field(default_factory=list)
+    disclaimer: str = (
+        "Experimental AI-derived assessment, not a validated clinical severity score. "
+        "Please consult a medical professional."
+    )
+
+
 class SeverityResult(BaseModel):
     """Experimental affected-lung area and RALE-inspired severity interface."""
 
@@ -348,6 +392,7 @@ class SeverityResult(BaseModel):
     methodology_verified: bool = False
     affected_lung_percentage: float | None = None
     rale_inspired_score_out_of_16: float | None = None
+    rale_inspired_extent: RaleInspiredExtentResult | None = None
     severity_category: str = "UNAVAILABLE_EXPERIMENTAL"
     candidate_mask_source: str | None = None
     attribution_proxy: AttributionCoverageProxyResult | None = None

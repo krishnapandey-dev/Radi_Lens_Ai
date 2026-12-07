@@ -1,4 +1,4 @@
-import { AlertTriangle, Info, Loader2 } from 'lucide-react';
+import { AlertTriangle, ChevronDown, Info, Loader2 } from 'lucide-react';
 import { useParams } from 'react-router-dom';
 import { AppShell } from '../../components/ui/AppShell';
 import { RecordNotFoundState } from '../../components/ui/RecordNotFoundState';
@@ -40,7 +40,18 @@ export function ExperimentalSeverityPage() {
   }
 
   const sev = result.severity;
-  const proxy = sev?.attribution_proxy ?? null;
+  const raleExt = sev?.rale_inspired_extent ?? null;
+  const hasExtentScore =
+    raleExt?.status === 'success' &&
+    raleExt.total_extent_score !== null &&
+    raleExt.total_extent_score !== undefined;
+  const hasLegacyRale =
+    !raleExt &&
+    sev?.rale_inspired_score_out_of_16 !== null &&
+    sev?.rale_inspired_score_out_of_16 !== undefined;
+  const hasClinicalSeverity =
+    Boolean(sev?.severity_category) && sev?.severity_category !== 'UNAVAILABLE_EXPERIMENTAL';
+
   const primaryMid = Object.prototype.hasOwnProperty.call(result.predictions, 'davit_tiny')
     ? 'davit_tiny'
     : Object.keys(result.predictions)[0];
@@ -53,12 +64,6 @@ export function ExperimentalSeverityPage() {
     null;
   const reg = primaryRegExp?.regional_attribution ?? null;
 
-  const hasRale =
-    sev?.rale_inspired_score_out_of_16 !== null &&
-    sev?.rale_inspired_score_out_of_16 !== undefined;
-  const hasSeverity =
-    Boolean(sev?.severity_category) && sev?.severity_category !== 'UNAVAILABLE_EXPERIMENTAL';
-
   return (
     <AppShell
       breadcrumbs={[
@@ -70,52 +75,93 @@ export function ExperimentalSeverityPage() {
       <div>
         <div className="flex flex-wrap items-center gap-xs mb-micro">
           <h1 className="font-headline text-headline-lg text-on-surface">Severity</h1>
-          <StatusBadge tone="neutral" label="Read-Only Summary" icon={Info} />
+          <StatusBadge tone="warning" label="Experimental AI-Derived Extent" icon={Info} />
         </div>
         <p className="font-body text-body-sm text-on-surface-variant">
-          Summary of available RALE/severity measurements and regional AI attention distribution across anatomical lung fields.
+          Experimental AI-derived assessment, not a validated clinical severity score. Please consult a medical professional.
         </p>
       </div>
 
       <ResultsSubNav analysisId={job.analysis_id} />
 
-      {/* Top Read-Only Severity & RALE Cards */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-md">
+      {raleExt?.model_disagreement_present && raleExt.status === 'success' && (
+        <div className="p-md rounded-sm bg-warning-container/60 border border-warning/30 flex items-start gap-xs" role="status">
+          <AlertTriangle className="w-5 h-5 text-on-warning-container mt-micro shrink-0" aria-hidden="true" />
+          <p className="font-body text-body-sm text-on-warning-container">
+            Models disagreed on this X-ray. The attention extent measurement reflects the selected primary model (
+            <strong>{MODEL_DISPLAY[raleExt.source_classifier ?? ''] ?? raleExt.source_classifier}</strong>) rather than clinical consensus.
+          </p>
+        </div>
+      )}
+
+      {/* Top Read-Only Extent & Severity Summary Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-md">
         <article className="bg-surface-card border border-outline rounded-md p-lg shadow-sm flex flex-col gap-xs">
-          <span className="font-label text-label-md text-text-muted">Overall RALE Score</span>
-          {hasRale ? (
+          <span className="font-label text-label-md text-text-muted">
+            RALE-Inspired Attention Extent
+          </span>
+          {hasExtentScore ? (
             <>
               <span className="font-headline text-headline-md text-on-surface tabular-nums">
-                {sev?.rale_inspired_score_out_of_16?.toFixed(1)} / 16 (RALE-Inspired)
+                {raleExt.total_extent_score} / {raleExt.max_extent_score}
               </span>
-              <p className="font-body text-body-sm text-on-surface-variant">
-                Experimental extent estimate derived from supplied region measurements; not original clinical RALE (0–48).
+              <p className="font-body text-xs text-on-surface-variant">
+                Experimental 0–16 attribution extent score (distinct from original clinical RALE 0–48).
+              </p>
+            </>
+          ) : hasLegacyRale ? (
+            <>
+              <span className="font-headline text-headline-md text-on-surface tabular-nums">
+                {sev?.rale_inspired_score_out_of_16?.toFixed(1)} / 16
+              </span>
+              <p className="font-body text-xs text-on-surface-variant">
+                RALE-inspired extent measurement.
               </p>
             </>
           ) : (
             <>
               <span className="font-headline text-headline-md text-on-surface">Unavailable</span>
-              <p className="font-body text-body-sm text-on-surface-variant">
-                Original RALE scoring (0–48) requires measured quadrant opacity extent and density scores, which are not automatically generated from X-ray pixels or AI confidence.
+              <p className="font-body text-xs text-on-surface-variant">
+                {raleExt?.unavailable_reason ?? 'Requires valid lung segmentation and pneumonia-target Grad-CAM.'}
               </p>
             </>
           )}
         </article>
 
         <article className="bg-surface-card border border-outline rounded-md p-lg shadow-sm flex flex-col gap-xs">
-          <span className="font-label text-label-md text-text-muted">Pneumonia Severity Assessment</span>
-          {hasSeverity ? (
-            <span className="font-headline text-headline-md text-on-surface">
-              {sev?.severity_category}
-            </span>
-          ) : (
-            <>
-              <span className="font-headline text-headline-md text-on-surface">Unavailable</span>
-              <p className="font-body text-body-sm text-on-surface-variant">
-                Automated pneumonia-specific severity grading is not supported or clinically validated by the current classification models.
-              </p>
-            </>
-          )}
+          <span className="font-label text-label-md text-text-muted">AI Attention Extent Level</span>
+          <span className="font-headline text-headline-md text-on-surface">
+            {hasExtentScore ? raleExt.attention_extent_level : 'Unavailable'}
+          </span>
+          <p className="font-body text-xs text-on-surface-variant">
+            Descriptive experimental band based on overall in-lung attention coverage.
+          </p>
+        </article>
+
+        <article className="bg-surface-card border border-outline rounded-md p-lg shadow-sm flex flex-col gap-xs">
+          <span className="font-label text-label-md text-text-muted">
+            Pneumonia Attention Coverage
+          </span>
+          <span className="font-headline text-headline-md text-on-surface tabular-nums">
+            {hasExtentScore && raleExt.overall_attention_coverage_percentage !== null
+              ? `${raleExt.overall_attention_coverage_percentage.toFixed(1)}%`
+              : 'Unavailable'}
+          </span>
+          <p className="font-body text-xs text-on-surface-variant">
+            Share of segmented lung pixels highlighted by pneumonia-target Grad-CAM (not confirmed affected lung area).
+          </p>
+        </article>
+
+        <article className="bg-surface-card border border-outline rounded-md p-lg shadow-sm flex flex-col gap-xs">
+          <span className="font-label text-label-md text-text-muted">Clinical Pneumonia Severity</span>
+          <span className="font-headline text-headline-md text-on-surface">
+            {hasClinicalSeverity ? sev?.severity_category : 'Unavailable'}
+          </span>
+          <p className="font-body text-xs text-on-surface-variant">
+            {hasClinicalSeverity
+              ? 'Independently supplied severity assessment.'
+              : 'Clinical severity grading is not validated or supported without independent clinical measurements.'}
+          </p>
         </article>
       </div>
 
@@ -143,7 +189,6 @@ export function ExperimentalSeverityPage() {
 
         {reg && reg.status === 'success' ? (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-lg items-center">
-            {/* Visual Left / Right & Quadrant Lung Diagram */}
             <div className="lg:col-span-5 bg-viewer-canvas rounded-md p-md border border-outline-strong flex flex-col items-center gap-xs">
               <div className="grid grid-cols-2 gap-xs w-full max-w-xs text-center text-xs">
                 {[
@@ -173,7 +218,6 @@ export function ExperimentalSeverityPage() {
               </span>
             </div>
 
-            {/* Percentage Bars */}
             <div className="lg:col-span-7 space-y-sm">
               {[
                 { label: 'Left Lung Contribution', val: reg.left_lung_contribution_fraction ?? 0, tone: 'bg-primary' },
@@ -195,26 +239,82 @@ export function ExperimentalSeverityPage() {
                 </div>
               ))}
 
-              {proxy && (
-                <p className="font-body text-body-sm text-on-surface-variant pt-xs border-t border-outline">
-                  Combined AI attention coverage above threshold ({(proxy.threshold * 100).toFixed(0)}%):{' '}
-                  <strong className="tabular-nums">
-                    {(proxy.attribution_lung_coverage_fraction * 100).toFixed(1)}%
-                  </strong>{' '}
-                  of segmented lung area.
-                </p>
-              )}
-
-              <p className="font-body text-xs text-text-muted">
+              <p className="font-body text-xs text-text-muted pt-xs border-t border-outline">
                 {reg.disclaimer}
               </p>
             </div>
           </div>
         ) : (
           <p className="font-body text-body-sm text-on-surface-variant">
-            {reg?.unavailable_reason ??
-              'Regional AI attention contribution is unavailable for this analysis.'}
+            {reg?.unavailable_reason ?? 'Regional AI attention contribution is unavailable for this analysis.'}
           </p>
+        )}
+
+        {/* Optional Technical Details for Regional Extent Calculations */}
+        {raleExt && (
+          <details className="pt-sm border-t border-outline group">
+            <summary className="font-label text-label-md text-primary cursor-pointer list-none flex items-center justify-between">
+              <span>Regional Extent Technical Details</span>
+              <ChevronDown className="w-4 h-4 group-open:rotate-180 transition-transform" aria-hidden="true" />
+            </summary>
+            <div className="mt-sm space-y-sm text-xs text-on-surface-variant">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-xs">
+                <div>
+                  <span className="text-text-muted block">Source Classifier</span>
+                  <span className="font-medium text-on-surface">
+                    {MODEL_DISPLAY[raleExt.source_classifier ?? ''] ?? raleExt.source_classifier ?? '—'}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-text-muted block">Target Class &amp; Method</span>
+                  <span className="font-medium text-on-surface">
+                    {raleExt.target_class} · {raleExt.technique.toUpperCase()}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-text-muted block">Attribution Threshold</span>
+                  <span className="font-medium text-on-surface tabular-nums">
+                    {raleExt.attribution_threshold.toFixed(2)}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-text-muted block">Methodology Version</span>
+                  <span className="font-mono text-on-surface">{raleExt.methodology_version}</span>
+                </div>
+              </div>
+
+              {raleExt.regional_scores.length > 0 && (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="border-b border-outline text-text-muted">
+                        <th className="py-xs pr-md">Anatomical Region</th>
+                        <th className="py-xs pr-md">Highlighted / Total Pixels</th>
+                        <th className="py-xs pr-md">Attention Coverage</th>
+                        <th className="py-xs">Extent Points (0–4)</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-outline">
+                      {raleExt.regional_scores.map((r) => (
+                        <tr key={r.region_name}>
+                          <td className="py-xs pr-md font-medium text-on-surface">{r.region_name}</td>
+                          <td className="py-xs pr-md tabular-nums">
+                            {r.highlighted_pixels.toLocaleString()} / {r.total_pixels.toLocaleString()}
+                          </td>
+                          <td className="py-xs pr-md tabular-nums">
+                            {r.attention_coverage_percentage.toFixed(2)}%
+                          </td>
+                          <td className="py-xs font-semibold tabular-nums">{r.extent_score} / 4</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              <p className="text-text-muted">{raleExt.reference_citation}</p>
+            </div>
+          </details>
         )}
       </article>
     </AppShell>

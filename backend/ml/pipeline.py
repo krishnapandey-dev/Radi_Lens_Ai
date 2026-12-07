@@ -35,6 +35,7 @@ from backend.ml.severity import (
     ExperimentalAffectedAreaAssessor,
     SeverityMethodology,
     compute_attribution_coverage_proxy,
+    compute_rale_inspired_attribution_extent,
 )
 from backend.ml.suitability import ChestXRaySuitabilityAssessor
 from backend.ml.validation import validate_and_load_image
@@ -162,6 +163,7 @@ class RadiLensPipeline:
         capture_proxy_candidate: bool,
         seg_bundle: SegmentationBundle | None = None,
         on_explanation_step: Callable[[bool], None] | None = None,
+        pneumonia_gradcam_sink: list[tuple[np.ndarray, SpatialTransform, str]] | None = None,
     ) -> tuple[
         ModelPrediction,
         list[ExplanationResult],
@@ -233,15 +235,26 @@ class RadiLensPipeline:
                             1,
                         )
 
+                    pneumonia_idx = entry.metadata.class_to_index.get("PNEUMONIA", 1)
+                    pneumonia_gradcam_captured = False
+
                     for tech in techniques:
                         need_raw_proxy = capture_proxy_candidate and proxy_candidate is None
+                        need_pneu_gradcam = (
+                            pneumonia_gradcam_sink is not None
+                            and not pneumonia_gradcam_captured
+                            and tech == XAITechnique.GRADCAM
+                            and target_idx == pneumonia_idx
+                        )
                         has_seg_masks = (
                             seg_bundle is not None
                             and seg_bundle.result.status == "success"
                             and seg_bundle.left_mask is not None
                             and seg_bundle.right_mask is not None
                         )
-                        raw_sink: list[np.ndarray] | None = [] if (need_raw_proxy or has_seg_masks) else None
+                        raw_sink: list[np.ndarray] | None = (
+                            [] if (need_raw_proxy or has_seg_masks or need_pneu_gradcam) else None
+                        )
                         try:
                             exp = self._run_explanation(
                                 technique=tech,
@@ -293,6 +306,11 @@ class RadiLensPipeline:
                                     raw_sink[0],
                                     spatial_transform,
                                 )
+                            if need_pneu_gradcam and raw_sink and pneumonia_gradcam_sink is not None:
+                                pneumonia_gradcam_sink.append(
+                                    (raw_sink[0], spatial_transform, exp.explained_target_class)
+                                )
+                                pneumonia_gradcam_captured = True
                         else:
                             failed_ops.append(f"xai:{model_id}:{tech.value}")
                             model_errors.append(f"xai[{model_id}:{tech.value}]: {exp.error}")
@@ -304,6 +322,42 @@ class RadiLensPipeline:
                                 on_explanation_step(exp.status == "success")
                             except Exception:
                                 pass
+
+                    if (
+                        pneumonia_gradcam_sink is not None
+                        and not pneumonia_gradcam_captured
+                        and seg_bundle is not None
+                        and seg_bundle.result.status == "success"
+                    ):
+                        # Compute dedicated in-memory PNEUMONIA-target Grad-CAM without altering saved explanations.
+                        p_sink: list[np.ndarray] = []
+                        try:
+                            no_save_req = req.model_copy(update={"save_artifacts": False})
+                            p_exp = self._run_explanation(
+                                technique=XAITechnique.GRADCAM,
+                                entry=entry,
+                                input_tensor=tensor,
+                                rgb_224=rgb_224,
+                                original_image=original_img,
+                                target_class_index=pneumonia_idx,
+                                spatial_transform=spatial_transform,
+                                preprocessing_spec=spec,
+                                request=no_save_req,
+                                budget=budget,
+                                request_id=req_id,
+                                raw_map_sink=p_sink,
+                            )
+                            del no_save_req
+                            if p_exp.status == "success" and p_sink:
+                                pneumonia_gradcam_sink.append(
+                                    (p_sink[0], spatial_transform, p_exp.explained_target_class)
+                                )
+                        except Exception as p_exc:
+                            model_warnings.append(
+                                f"Pneumonia-target Grad-CAM for RALE-inspired extent unavailable: {sanitize_error_message(p_exc, 'rale_gradcam')}"
+                            )
+                        finally:
+                            p_sink.clear()
                 else:
                     failed_ops.append(f"classification:{model_id}")
                     model_errors.append(f"classification[{model_id}]: {pred.error}")
@@ -783,6 +837,12 @@ class RadiLensPipeline:
         models_done_count = 0
         xai_done_count = 0
         xai_step_attempts = 0
+        primary_mid_for_extent = (
+            req.primary_model_id.value
+            if req.primary_model_id.value in requested_models
+            else requested_models[0]
+        )
+        pneumonia_gradcam_sink: list[tuple[np.ndarray, SpatialTransform, str]] = []
 
         def _on_xai_step(ok: bool) -> None:
             nonlocal xai_done_count, xai_step_attempts
@@ -816,6 +876,14 @@ class RadiLensPipeline:
                 capture_proxy_candidate=(req.compute_attribution_proxy and first_proxy_candidate is None),
                 seg_bundle=seg_bundle,
                 on_explanation_step=_on_xai_step,
+                pneumonia_gradcam_sink=(
+                    pneumonia_gradcam_sink
+                    if (
+                        req.mode in (AnalysisMode.DETAILED, AnalysisMode.COMPARATIVE, AnalysisMode.DEEP)
+                        and model_id == primary_mid_for_extent
+                    )
+                    else None
+                ),
             )
             predictions[model_id] = pred
             explanations.extend(model_exps)
@@ -925,6 +993,29 @@ class RadiLensPipeline:
                 ops["skipped"].append("severity")
             else:
                 ops["executed"].append("severity")
+
+            # Compute automatic experimental RALE-inspired attribution extent (0-16)
+            p_raw_map, p_tf, p_target = (
+                pneumonia_gradcam_sink[0] if pneumonia_gradcam_sink else (None, None, "PNEUMONIA")
+            )
+            rale_extent = compute_rale_inspired_attribution_extent(
+                left_mask=seg_bundle.left_mask if seg_bundle is not None else None,
+                right_mask=seg_bundle.right_mask if seg_bundle is not None else None,
+                raw_attribution_map=p_raw_map,
+                transform=p_tf,
+                model_id=primary_mid_for_extent,
+                explained_target_class=p_target,
+                segmentation_status=seg_result.status,
+                threshold=req.attribution_proxy_threshold,
+                model_disagreement_present=bool(comparison and comparison.unanimous_agreement is False),
+            )
+            pneumonia_gradcam_sink.clear()
+            severity.rale_inspired_extent = rale_extent
+            if rale_extent.status == "success" and rale_extent.total_extent_score is not None:
+                severity.rale_inspired_score_out_of_16 = float(rale_extent.total_extent_score)
+                ops["executed"].append("rale_inspired_extent")
+            else:
+                ops["skipped"].append("rale_inspired_extent")
 
         # 7. Overall response status
         success_count = sum(1 for p in predictions.values() if p.status == "success")

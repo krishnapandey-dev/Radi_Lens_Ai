@@ -309,25 +309,77 @@ def generate_analysis_pdf_report(
         )
         story.append(Paragraph(_safe_text(comp.note), body_style))
 
-    story.append(Paragraph("6. Regional Lung Attention & Severity Summary", h2_style))
+    story.append(Paragraph("6. Regional Lung Attention & RALE-Inspired Extent", h2_style))
     sev = result.severity
-    rale_str = (
-        f"{sev.rale_inspired_score_out_of_16:.1f} / 16 (Experimental)"
-        if sev and sev.rale_inspired_score_out_of_16 is not None
-        else "Unavailable (requires measured quadrant opacity extent and density)"
-    )
+    rale_ext = sev.rale_inspired_extent if sev else None
+    if rale_ext and rale_ext.status == "success" and rale_ext.total_extent_score is not None:
+        rale_str = (
+            f"{rale_ext.total_extent_score} / {rale_ext.max_extent_score} "
+            f"({rale_ext.attention_extent_level or 'Experimental'})"
+        )
+        cov_str = (
+            f"{rale_ext.overall_attention_coverage_percentage:.1f}%"
+            if rale_ext.overall_attention_coverage_percentage is not None
+            else "Unavailable"
+        )
+    elif sev and sev.rale_inspired_score_out_of_16 is not None:
+        rale_str = f"{sev.rale_inspired_score_out_of_16:.1f} / 16 (Experimental)"
+        cov_str = "Unavailable"
+    else:
+        rale_str = f"Unavailable ({_safe_text(rale_ext.unavailable_reason) if rale_ext and rale_ext.unavailable_reason else 'not computed'})"
+        cov_str = "Unavailable"
+
     sev_cat = (
         sev.severity_category
         if sev and sev.severity_category and sev.severity_category != "UNAVAILABLE_EXPERIMENTAL"
-        else "Unavailable (automated pneumonia severity grading is not clinically validated)"
+        else "Unavailable (automated clinical severity grading is not validated)"
     )
     story.append(
         Paragraph(
-            f"RALE Score: <b>{_safe_text(rale_str)}</b> &nbsp;|&nbsp; "
-            f"Pneumonia Severity: <b>{_safe_text(sev_cat)}</b>",
+            f"RALE-Inspired Attention Extent (0–16): <b>{_safe_text(rale_str)}</b> &nbsp;|&nbsp; "
+            f"Pneumonia Attention Coverage: <b>{_safe_text(cov_str)}</b> &nbsp;|&nbsp; "
+            f"Clinical Pneumonia Severity: <b>{_safe_text(sev_cat)}</b>",
             body_style,
         )
     )
+    if rale_ext and rale_ext.status == "success":
+        src_name = _MODEL_DISPLAY.get(rale_ext.source_classifier or "", rale_ext.source_classifier or "Primary")
+        story.append(
+            Paragraph(
+                f"Extent Provenance: Source={_safe_text(src_name)}, Target={_safe_text(rale_ext.target_class)}, "
+                f"Method=Grad-CAM, Threshold={rale_ext.attribution_threshold:.2f}, "
+                f"Version={_safe_text(rale_ext.methodology_version)}. "
+                f"{'Note: Models disagreed; reflects primary model only. ' if rale_ext.model_disagreement_present else ''}"
+                f"{_safe_text(rale_ext.disclaimer)}",
+                body_style,
+            )
+        )
+        if rale_ext.regional_scores:
+            reg_rows = [["Anatomical Region", "Highlighted / Total Pixels", "Attention Coverage", "Extent Points (0–4)"]]
+            for r in rale_ext.regional_scores:
+                reg_rows.append(
+                    [
+                        r.region_name,
+                        f"{r.highlighted_pixels:,} / {r.total_pixels:,}",
+                        f"{r.attention_coverage_percentage:.2f}%",
+                        f"{r.extent_score} / 4",
+                    ]
+                )
+            reg_table = Table(reg_rows, colWidths=[48 * mm, 50 * mm, 42 * mm, 38 * mm])
+            reg_table.setStyle(
+                TableStyle(
+                    [
+                        ("FONTSIZE", (0, 0), (-1, -1), 7.5),
+                        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#E2E8F0")),
+                        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+                        ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#CBD5E1")),
+                        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                    ]
+                )
+            )
+            story.append(Spacer(1, 4))
+            story.append(reg_table)
+            story.append(Spacer(1, 4))
 
     reg_exp = next(
         (

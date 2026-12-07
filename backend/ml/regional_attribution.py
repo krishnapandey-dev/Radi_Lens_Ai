@@ -12,6 +12,53 @@ from backend.schemas import (
 )
 
 
+def partition_lung_quadrants(
+    left_mask: np.ndarray,
+    right_mask: np.ndarray,
+) -> tuple[dict[str, np.ndarray], np.ndarray, np.ndarray, np.ndarray, str]:
+    """Partition anatomical left/right lung masks into strictly non-overlapping quadrants.
+
+    Returns (quadrants_dict, left_region, right_region, combined_bool, orientation_desc).
+    """
+    left_raw = np.asarray(left_mask) > 0
+    right_raw = np.asarray(right_mask) > 0
+    combined_bool = left_raw | right_raw
+    h, w = combined_bool.shape
+
+    overlap = left_raw & right_raw
+    yy, xx = np.mgrid[0:h, 0:w]
+    left_xs = np.where(left_raw)[1]
+    right_xs = np.where(right_raw)[1]
+    left_cx = float(np.mean(left_xs)) if left_xs.size > 0 else float(w * 0.75)
+    right_cx = float(np.mean(right_xs)) if right_xs.size > 0 else float(w * 0.25)
+    orientation_desc = (
+        "radiological_frontal (image_left=patient_right, image_right=patient_left)"
+        if left_cx >= right_cx
+        else "non_standard_lateralized_masks"
+    )
+    if np.any(overlap):
+        mid_x = 0.5 * (left_cx + right_cx)
+        assign_left = (xx >= mid_x) if left_cx >= right_cx else (xx <= mid_x)
+        left_region = (left_raw & ~overlap) | (overlap & assign_left)
+        right_region = (right_raw & ~overlap) | (overlap & ~assign_left)
+    else:
+        left_region = left_raw
+        right_region = right_raw
+
+    left_ys = np.where(left_region)[0]
+    right_ys = np.where(right_region)[0]
+    left_ymid = 0.5 * (float(left_ys.min()) + float(left_ys.max())) if left_ys.size > 0 else h / 2.0
+    right_ymid = 0.5 * (float(right_ys.min()) + float(right_ys.max())) if right_ys.size > 0 else h / 2.0
+
+    quadrants = {
+        "Right Upper Lung": right_region & (yy <= right_ymid),
+        "Right Lower Lung": right_region & (yy > right_ymid),
+        "Left Upper Lung": left_region & (yy <= left_ymid),
+        "Left Lower Lung": left_region & (yy > left_ymid),
+    }
+    return quadrants, left_region, right_region, combined_bool, orientation_desc
+
+
 def _safe_region_coverage(
     region_mask: np.ndarray,
     active_mask: np.ndarray,
@@ -112,40 +159,13 @@ def compute_regional_lung_attribution(
 
     aligned = np.where(observed_mask, np.nan_to_num(aligned, nan=0.0), 0.0)
 
-    # Resolve any small left/right overlap deterministically so regions are strictly disjoint.
-    overlap = left_raw & right_raw
-    yy, xx = np.mgrid[0:h, 0:w]
-    left_xs = np.where(left_raw)[1]
-    right_xs = np.where(right_raw)[1]
-    left_cx = float(np.mean(left_xs)) if left_xs.size > 0 else float(w * 0.75)
-    right_cx = float(np.mean(right_xs)) if right_xs.size > 0 else float(w * 0.25)
-    orientation_desc = (
-        "radiological_frontal (image_left=patient_right, image_right=patient_left)"
-        if left_cx >= right_cx
-        else "non_standard_lateralized_masks"
+    quadrants, left_region, right_region, combined_bool, orientation_desc = partition_lung_quadrants(
+        left_raw, right_raw
     )
-    if np.any(overlap):
-        mid_x = 0.5 * (left_cx + right_cx)
-        if left_cx >= right_cx:
-            assign_left = xx >= mid_x
-        else:
-            assign_left = xx <= mid_x
-        left_region = (left_raw & ~overlap) | (overlap & assign_left)
-        right_region = (right_raw & ~overlap) | (overlap & ~assign_left)
-    else:
-        left_region = left_raw
-        right_region = right_raw
-
-    # Upper vs lower split within each anatomical lung (vertical bounding-box midpoint).
-    left_ys = np.where(left_region)[0]
-    right_ys = np.where(right_region)[0]
-    left_ymid = 0.5 * (float(left_ys.min()) + float(left_ys.max())) if left_ys.size > 0 else h / 2.0
-    right_ymid = 0.5 * (float(right_ys.min()) + float(right_ys.max())) if right_ys.size > 0 else h / 2.0
-
-    left_upper = left_region & (yy <= left_ymid)
-    left_lower = left_region & (yy > left_ymid)
-    right_upper = right_region & (yy <= right_ymid)
-    right_lower = right_region & (yy > right_ymid)
+    right_upper = quadrants["Right Upper Lung"]
+    right_lower = quadrants["Right Lower Lung"]
+    left_upper = quadrants["Left Upper Lung"]
+    left_lower = quadrants["Left Lower Lung"]
 
     # Separate positive vs negative attribution evidence.
     if norm_type == "signed_contribution":
