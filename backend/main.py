@@ -24,6 +24,7 @@ from backend.api.object_storage import (
 from backend.api.postgres_store import PostgresStateStore
 from backend.api.routes import router as api_v1_router
 from backend.api.schemas import ApiErrorResponse
+from backend.api.security import InMemoryRateLimiter
 from backend.api.storage import InMemoryStateStore, StateRepository
 from backend.api.worker import InferenceWorker
 from backend.config import EngineConfig, get_default_config
@@ -128,11 +129,52 @@ def create_app(
         title=settings.service_name,
         version=settings.service_version,
         description=(
-            "RadiLens V2 chest radiograph inference, explainability, private R2 storage, "
-            "and user-isolated research workspace REST API."
+            "RadiLens chest radiograph inference, explainability, private R2 storage, "
+            "and user-isolated workspace REST API."
         ),
+        docs_url=None if settings.is_production else "/docs",
+        redoc_url=None if settings.is_production else "/redoc",
+        openapi_url=None if settings.is_production else "/openapi.json",
         lifespan=lifespan,
     )
+
+    rate_limiter = InMemoryRateLimiter(window_seconds=60.0)
+
+    @app.middleware("http")
+    async def _security_headers_and_rate_limit(request: Request, call_next):
+        if settings.enable_rate_limit and not request.url.path.endswith("/health"):
+            auth_hdr = request.headers.get("authorization") or ""
+            client_ip = request.client.host if request.client else "unknown"
+            if auth_hdr.lower().startswith("bearer "):
+                token_tag = str(hash(auth_hdr[7:].strip()))
+                allowed, retry_after = rate_limiter.check_and_record(
+                    f"auth:{token_tag}", settings.rate_limit_auth_per_min
+                )
+            else:
+                allowed, retry_after = rate_limiter.check_and_record(
+                    f"ip:{client_ip}", settings.rate_limit_anon_per_min
+                )
+            if not allowed:
+                return JSONResponse(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    content=ApiErrorResponse(
+                        error="Too Many Requests",
+                        detail="Rate limit exceeded. Please wait before retrying.",
+                        code="http_429",
+                    ).model_dump(),
+                    headers={"Retry-After": str(retry_after)},
+                )
+
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        if settings.is_production or request.headers.get("x-forwarded-proto") == "https":
+            response.headers.setdefault(
+                "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
+            )
+        return response
 
     app.add_middleware(
         CORSMiddleware,
