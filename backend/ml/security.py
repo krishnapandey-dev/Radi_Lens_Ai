@@ -106,11 +106,11 @@ def validate_request_budget(
         )
 
     combinations = len(models) * len(request.explanations)
-    if combinations > config.max_explanation_combinations:
+    max_combos = 16 if request.mode == AnalysisMode.DEEP else config.max_explanation_combinations
+    if combinations > max_combos:
         raise ResourceBudgetError(
             f"Requested {combinations} model-XAI combinations ({len(models)} models x "
-            f"{len(request.explanations)} explanations) exceeds server maximum "
-            f"({config.max_explanation_combinations})."
+            f"{len(request.explanations)} explanations) exceeds server maximum ({max_combos})."
         )
 
     per_model_units = 0
@@ -123,10 +123,18 @@ def validate_request_budget(
             per_model_units += eff_shap_evals
 
     estimated_total_units = per_model_units * len(models)
-    if estimated_total_units > config.max_estimated_xai_workload_units:
+    max_units = (
+        max(
+            config.max_estimated_xai_workload_units,
+            4 * (_CAM_ESTIMATED_UNITS * 2 + eff_lime_samples + eff_shap_evals),
+        )
+        if request.mode == AnalysisMode.DEEP
+        else config.max_estimated_xai_workload_units
+    )
+    if estimated_total_units > max_units:
         raise ResourceBudgetError(
             f"Estimated XAI workload ({estimated_total_units} units) exceeds server maximum "
-            f"({config.max_estimated_xai_workload_units} units)."
+            f"({max_units} units)."
         )
 
     if request.preprocessing_override is not None:
