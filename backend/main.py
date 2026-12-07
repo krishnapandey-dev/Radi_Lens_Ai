@@ -138,38 +138,44 @@ def create_app(
         lifespan=lifespan,
     )
 
-    rate_limiter = InMemoryRateLimiter(window_seconds=60.0)
+    rate_limiter = InMemoryRateLimiter(window_seconds=60.0, max_keys=4096)
+    app.state.rate_limiter = rate_limiter
 
     @app.middleware("http")
     async def _security_headers_and_rate_limit(request: Request, call_next):
-        if settings.enable_rate_limit and not request.url.path.endswith("/health"):
+        path = request.url.path
+        if settings.enable_rate_limit and not path.endswith("/health"):
             auth_hdr = request.headers.get("authorization") or ""
-            client_ip = request.client.host if request.client else "unknown"
-            if auth_hdr.lower().startswith("bearer "):
-                token_tag = str(hash(auth_hdr[7:].strip()))
-                allowed, retry_after = rate_limiter.check_and_record(
-                    f"auth:{token_tag}", settings.rate_limit_auth_per_min
+            if not auth_hdr.lower().startswith("bearer "):
+                client_ip = (
+                    request.headers.get("cf-connecting-ip")
+                    or (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+                    or (request.client.host if request.client else "unknown")
                 )
-            else:
                 allowed, retry_after = rate_limiter.check_and_record(
                     f"ip:{client_ip}", settings.rate_limit_anon_per_min
                 )
-            if not allowed:
-                return JSONResponse(
-                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                    content=ApiErrorResponse(
-                        error="Too Many Requests",
-                        detail="Rate limit exceeded. Please wait before retrying.",
-                        code="http_429",
-                    ).model_dump(),
-                    headers={"Retry-After": str(retry_after)},
-                )
+                if not allowed:
+                    return JSONResponse(
+                        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                        content=ApiErrorResponse(
+                            error="Too Many Requests",
+                            detail="Rate limit exceeded. Please wait before retrying.",
+                            code="http_429",
+                        ).model_dump(),
+                        headers={"Retry-After": str(retry_after)},
+                    )
 
         response = await call_next(request)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
         response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        if path.startswith(settings.api_prefix) and not any(
+            path.endswith(pub) for pub in ("/health", "/models", "/capabilities")
+        ):
+            response.headers.setdefault("Cache-Control", "no-store, private")
+            response.headers.setdefault("Pragma", "no-cache")
         if settings.is_production or request.headers.get("x-forwarded-proto") == "https":
             response.headers.setdefault(
                 "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
