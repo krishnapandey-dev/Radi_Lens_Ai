@@ -443,6 +443,12 @@ class PostgresStateStore:
         completed_at: str | None = None,
         error: str | None = None,
         result: AnalysisResponse | None = None,
+        progress_pct: int | None = None,
+        progress_stage: str | None = None,
+        models_completed: int | None = None,
+        models_total: int | None = None,
+        explanations_completed: int | None = None,
+        explanations_total: int | None = None,
     ) -> AnalysisJobResponse | None:
         with self._pool.connection() as conn:
             with conn.transaction():
@@ -452,11 +458,30 @@ class PostgresStateStore:
                     SET job_status = COALESCE(%s, job_status),
                         started_at = COALESCE(%s::timestamptz, started_at),
                         completed_at = COALESCE(%s::timestamptz, completed_at),
-                        error = COALESCE(%s, error)
+                        error = COALESCE(%s, error),
+                        progress_pct = COALESCE(%s, progress_pct),
+                        progress_stage = COALESCE(%s, progress_stage),
+                        models_completed = COALESCE(%s, models_completed),
+                        models_total = COALESCE(%s, models_total),
+                        explanations_completed = COALESCE(%s, explanations_completed),
+                        explanations_total = COALESCE(%s, explanations_total)
                     WHERE user_id = %s AND analysis_id = %s
                     RETURNING analysis_id
                     """,
-                    (job_status, started_at, completed_at, error, user_id, analysis_id),
+                    (
+                        job_status,
+                        started_at,
+                        completed_at,
+                        error,
+                        progress_pct,
+                        progress_stage,
+                        models_completed,
+                        models_total,
+                        explanations_completed,
+                        explanations_total,
+                        user_id,
+                        analysis_id,
+                    ),
                 ).fetchone()
                 if not row:
                     return None
@@ -570,6 +595,9 @@ class PostgresStateStore:
     def _row_to_patient(self, row: dict[str, Any]) -> PatientRecord:
         return PatientRecord(
             patient_id=row["patient_id"],
+            full_name=row.get("full_name"),
+            age_years=row.get("age_years"),
+            gender=row.get("gender"),
             age_band=row["age_band"],
             sex=row["sex"],
             cohort=row["cohort"],
@@ -581,17 +609,21 @@ class PostgresStateStore:
         )
 
     def create_patient(self, user_id: str, payload: PatientCreateRequest) -> PatientRecord:
+        pid = payload.patient_id or f"PT-{int(uuid.uuid4().int % 900000) + 100000}"
         with self._pool.connection() as conn:
             try:
                 with conn.transaction():
                     conn.execute(
                         """
-                        INSERT INTO public.patients (user_id, patient_id, age_band, sex, cohort, notes, status)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s)
+                        INSERT INTO public.patients (user_id, patient_id, full_name, age_years, gender, age_band, sex, cohort, notes, status)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                         """,
                         (
                             user_id,
-                            payload.patient_id,
+                            pid,
+                            payload.full_name,
+                            payload.age_years,
+                            payload.gender,
                             payload.age_band,
                             payload.sex,
                             payload.cohort,

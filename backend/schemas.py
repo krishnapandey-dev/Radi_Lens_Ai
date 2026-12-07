@@ -25,6 +25,7 @@ class AnalysisMode(str, Enum):
     QUICK = "quick"
     DETAILED = "detailed"
     COMPARATIVE = "comparative"
+    DEEP = "deep"
 
 
 class XAITechnique(str, Enum):

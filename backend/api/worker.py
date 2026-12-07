@@ -180,6 +180,8 @@ class InferenceWorker:
                 task.analysis_id,
                 job_status="running",
                 started_at=started_at,
+                progress_pct=10,
+                progress_stage="Preparing your X-ray",
             )
 
             upload = self._store.get_upload(task.user_id, task.upload_id)
@@ -248,6 +250,12 @@ class InferenceWorker:
                 task.analysis_id,
                 job_status=job_status,
                 completed_at=datetime.now(timezone.utc).isoformat(),
+                progress_pct=100 if job_status != "failed" else 0,
+                progress_stage="Preparing your results" if job_status != "failed" else "Analysis failed",
+                models_completed=len([p for p in public_result.predictions.values() if p.status == "success"]),
+                models_total=len(public_result.predictions),
+                explanations_completed=len([e for e in public_result.explanations if e.status == "success"]),
+                explanations_total=len(public_result.explanations),
                 result=public_result,
                 error=err_msg,
             )

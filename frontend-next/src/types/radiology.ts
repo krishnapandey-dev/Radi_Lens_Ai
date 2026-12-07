@@ -1,6 +1,6 @@
 export type ModelId = 'resnet18' | 'densenet121' | 'vgg16' | 'davit_tiny';
 
-export type AnalysisMode = 'quick' | 'detailed' | 'comparative';
+export type AnalysisMode = 'quick' | 'detailed' | 'comparative' | 'deep';
 
 export type XAITechnique = 'gradcam' | 'gradcam_plus' | 'lime' | 'shap';
 
@@ -373,6 +373,12 @@ export interface AnalysisJobResponse {
   submitted_at: string;
   started_at: string | null;
   completed_at: string | null;
+  progress_pct?: number;
+  progress_stage?: string | null;
+  models_completed?: number;
+  models_total?: number;
+  explanations_completed?: number;
+  explanations_total?: number;
   request_config: Record<string, unknown>;
   error: string | null;
   result: AnalysisResponse | null;
@@ -414,8 +420,13 @@ export interface ArtifactManifestResponse {
   artifacts: ArtifactItem[];
 }
 
+export type PatientGender = 'Female' | 'Male' | 'Other' | 'Unspecified';
+
 export interface BackendPatientRecord {
   patient_id: string;
+  full_name?: string | null;
+  age_years?: number | null;
+  gender?: PatientGender | null;
   age_band: string;
   sex: 'F' | 'M' | 'Unspecified';
   cohort: string | null;
@@ -427,7 +438,10 @@ export interface BackendPatientRecord {
 }
 
 export interface PatientCreateRequest {
-  patient_id: string;
+  patient_id?: string | null;
+  full_name?: string | null;
+  age_years?: number | null;
+  gender?: PatientGender | null;
   age_band?: string;
   sex?: 'F' | 'M' | 'Unspecified';
   cohort?: string | null;
@@ -447,6 +461,9 @@ export interface PaginatedPatientsResponse {
 // ---------------------------------------------------------------------------
 
 export interface PatientUpdateRequest {
+  full_name?: string | null;
+  age_years?: number | null;
+  gender?: PatientGender | null;
   age_band?: string | null;
   sex?: 'F' | 'M' | 'Unspecified' | null;
   cohort?: string | null;

@@ -1,6 +1,8 @@
+import { useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
   FileText,
   Info,
   Loader2,
@@ -8,7 +10,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams } from 'react-router-dom';
 import { XaiViewport } from '../../components/imaging/XaiViewport';
 import { AppShell } from '../../components/ui/AppShell';
 import { RecordNotFoundState } from '../../components/ui/RecordNotFoundState';
@@ -16,15 +18,36 @@ import { ResultsSubNav } from '../../components/ui/ResultsSubNav';
 import { StatusBadge } from '../../components/ui/StatusBadge';
 import { useAnalysisWithArtifacts } from '../../hooks/useAnalysisQuery';
 import { useAuthenticatedImage } from '../../hooks/useAuthenticatedImage';
+import { generateBackendReport } from '../../services/apiClient';
 import type { ModelId, XAITechnique } from '../../types/radiology';
+
+const MODEL_DISPLAY: Record<string, string> = {
+  davit_tiny: 'DaViT-Tiny',
+  densenet121: 'DenseNet121',
+  resnet18: 'ResNet18',
+  vgg16: 'VGG16',
+};
+
+const TECH_META: Record<XAITechnique, { label: string; methodType: string }> = {
+  gradcam: { label: 'Grad-CAM', methodType: 'Gradient-based visual explanation' },
+  gradcam_plus: { label: 'Grad-CAM++', methodType: 'Gradient-based visual explanation' },
+  lime: { label: 'LIME', methodType: 'Perturbation-based local surrogate explanation' },
+  shap: { label: 'SHAP', methodType: 'PartitionExplainer perturbation approximation' },
+};
 
 export function ResultsExplainabilityPage() {
   const { analysisId = '' } = useParams();
-  const { job, result, artifacts, isLoading, error } = useAnalysisWithArtifacts(analysisId);
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  const { job, result, artifacts, isLoading, isArtifactsLoading, error } =
+    useAnalysisWithArtifacts(analysisId);
 
   const modelKeys = (result ? Object.keys(result.predictions) : []) as ModelId[];
-  const [selectedModel, setSelectedModel] = useState<ModelId>('densenet121');
-  const activeModel = modelKeys.includes(selectedModel) ? selectedModel : modelKeys[0] ?? 'densenet121';
+  const defaultModel: ModelId = modelKeys.includes('davit_tiny')
+    ? 'davit_tiny'
+    : modelKeys[0] ?? 'davit_tiny';
+  const [selectedModel, setSelectedModel] = useState<ModelId>(defaultModel);
+  const activeModel = modelKeys.includes(selectedModel) ? selectedModel : defaultModel;
 
   const modelExplanations = result
     ? result.explanations.filter((e) => e.model_id === activeModel)
@@ -41,9 +64,7 @@ export function ResultsExplainabilityPage() {
   const activeTech: XAITechnique | null =
     allTechs.length === 0 ? null : allTechs.includes(selectedTech) ? selectedTech : allTechs[0];
 
-  // Resolve authenticated base radiograph + active XAI artifact URL
-  const baseArtifact =
-    artifacts.find((a) => a.kind === 'normalized_image') ?? null;
+  const baseArtifact = artifacts.find((a) => a.kind === 'normalized_image') ?? null;
   const baseImagePath =
     baseArtifact?.url ??
     (job?.upload_id ? `/api/v1/uploads/${encodeURIComponent(job.upload_id)}/image` : null);
@@ -67,12 +88,20 @@ export function ResultsExplainabilityPage() {
     : null;
   const xaiImg = useAuthenticatedImage(activeXaiArtifact?.url ?? null);
 
+  const reportMutation = useMutation({
+    mutationFn: () => generateBackendReport({ analysis_id: analysisId }),
+    onSuccess: (rep) => {
+      void queryClient.invalidateQueries({ queryKey: ['reports'] });
+      navigate(`/reports/${rep.report_id}/preview`);
+    },
+  });
+
   if (isLoading) {
     return (
-      <AppShell breadcrumbs={[{ label: 'RadiLens', to: '/dashboard' }, { label: 'Loading Analysis' }]}>
+      <AppShell breadcrumbs={[{ label: 'Workspace', to: '/dashboard' }, { label: 'Results' }]}>
         <div className="bg-surface-card border border-outline rounded-md p-xl flex items-center justify-center gap-sm text-on-surface-variant">
           <Loader2 className="w-5 h-5 animate-spin text-primary" aria-hidden="true" />
-          <span>Loading analysis {analysisId}...</span>
+          <span>Loading analysis results...</span>
         </div>
       </AppShell>
     );
@@ -80,7 +109,7 @@ export function ResultsExplainabilityPage() {
 
   if (error?.status === 401 || error?.status === 403) {
     return (
-      <AppShell breadcrumbs={[{ label: 'RadiLens', to: '/dashboard' }, { label: 'Unauthorized' }]}>
+      <AppShell breadcrumbs={[{ label: 'Workspace', to: '/dashboard' }, { label: 'Unauthorized' }]}>
         <div className="bg-error-container/40 border border-error/40 rounded-md p-lg text-on-error-container">
           <h1 className="font-title text-title-lg mb-xs">Access Denied</h1>
           <p className="font-body text-body-sm">{error.detail}</p>
@@ -102,20 +131,14 @@ export function ResultsExplainabilityPage() {
 
   if (job.job_status === 'queued' || job.job_status === 'running') {
     return (
-      <AppShell
-        breadcrumbs={[
-          { label: 'RadiLens', to: '/dashboard' },
-          { label: 'Analyses', to: '/history' },
-          { label: job.analysis_id },
-        ]}
-      >
+      <AppShell breadcrumbs={[{ label: 'Workspace', to: '/dashboard' }, { label: 'Analysis in Progress' }]}>
         <div className="bg-surface-card border border-outline rounded-md p-xl flex flex-col items-center gap-sm text-center">
           <Loader2 className="w-8 h-8 animate-spin text-primary" aria-hidden="true" />
           <h1 className="font-title text-title-lg text-on-surface">
-            Analysis {job.analysis_id} is {job.job_status}
+            {job.progress_stage || 'Analyzing the image...'}
           </h1>
           <p className="font-body text-body-sm text-on-surface-variant">
-            Polling FastAPI backend until inference completes...
+            Results will appear automatically when processing completes.
           </p>
         </div>
       </AppShell>
@@ -124,26 +147,20 @@ export function ResultsExplainabilityPage() {
 
   if (job.job_status === 'failed' || !result) {
     return (
-      <AppShell
-        breadcrumbs={[
-          { label: 'RadiLens', to: '/dashboard' },
-          { label: 'Analyses', to: '/history' },
-          { label: job.analysis_id },
-        ]}
-      >
+      <AppShell breadcrumbs={[{ label: 'Workspace', to: '/dashboard' }, { label: 'Analysis Failed' }]}>
         <div className="bg-error-container/40 border border-error/40 rounded-md p-lg text-on-error-container space-y-sm">
           <div className="flex items-center gap-xs">
             <XCircle className="w-5 h-5" aria-hidden="true" />
-            <h1 className="font-title text-title-lg">Analysis Failed — {job.analysis_id}</h1>
+            <h1 className="font-title text-title-lg">Inconclusive / Analysis Failed</h1>
           </div>
           <p className="font-body text-body-sm">
-            {job.error || result?.errors?.[0] || 'Inference failed without a result payload.'}
+            {job.error || result?.errors?.[0] || 'This image could not be analyzed reliably.'}
           </p>
           <Link
             to="/studio/upload"
             className="inline-flex items-center gap-xs min-h-10 px-md py-xs rounded-sm bg-primary text-on-primary font-label text-label-md"
           >
-            Start New Analysis
+            Upload Another X-ray
           </Link>
         </div>
       </AppShell>
@@ -156,226 +173,196 @@ export function ResultsExplainabilityPage() {
     result.explanations.find((e) => e.technique === activeTech) ??
     null;
 
-  const techLabelMap: Record<XAITechnique, string> = {
-    gradcam: 'Grad-CAM',
-    gradcam_plus: 'Grad-CAM++',
-    lime: 'LIME',
-    shap: 'SHAP',
-  };
+  const headlineClass = activePrediction?.predicted_class;
+  const headlineText =
+    headlineClass === 'PNEUMONIA'
+      ? 'Pneumonia suspected by AI.'
+      : headlineClass === 'NORMAL'
+        ? 'No pneumonia detected by AI.'
+        : 'Inconclusive AI assessment.';
+
+  const pneuScore = activePrediction?.pneumonia_probability ?? 0;
+  const normScore = activePrediction?.normal_probability ?? 0;
+  const modeLabel = result.mode === 'deep' ? 'Deep Analysis' : result.mode === 'quick' ? 'Quick Analysis' : `${result.mode} Analysis`;
 
   return (
     <AppShell
       breadcrumbs={[
-        { label: 'RadiLens', to: '/dashboard' },
-        { label: 'Analyses', to: '/history' },
-        { label: job.analysis_id },
+        { label: 'Workspace', to: '/dashboard' },
+        { label: 'History', to: '/history' },
+        { label: job.patient_id ? `Patient ${job.patient_id}` : 'Standalone Analysis' },
       ]}
     >
-      {/* Results Header */}
-      <div className="bg-surface-card border border-outline rounded-md p-md lg:p-lg shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-md">
-        <div className="flex flex-col gap-micro">
+      {/* Primary Assessment Header */}
+      <div className="bg-surface-card border border-outline rounded-md p-lg shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-md">
+        <div className="space-y-xs">
           <div className="flex flex-wrap items-center gap-xs">
-            <h1 className="font-headline text-headline-md text-on-surface font-mono">{job.analysis_id}</h1>
             <StatusBadge
               tone={
-                result.status === 'success'
-                  ? 'success'
-                  : result.status === 'partial_success'
-                    ? 'warning'
-                    : 'error'
+                headlineClass === 'PNEUMONIA'
+                  ? 'warning'
+                  : headlineClass === 'NORMAL'
+                    ? 'success'
+                    : 'neutral'
               }
-              label={
-                result.status === 'success'
-                  ? 'Completed'
-                  : result.status === 'partial_success'
-                    ? 'Partial Success'
-                    : 'Failed'
-              }
-              icon={
-                result.status === 'success'
-                  ? CheckCircle2
-                  : result.status === 'partial_success'
-                    ? AlertTriangle
-                    : XCircle
-              }
+              label={headlineText}
+              icon={headlineClass === 'PNEUMONIA' ? AlertTriangle : CheckCircle2}
             />
-            <span className="font-mono text-mono-sm text-on-surface-variant bg-surface-muted px-xs py-micro rounded-xs">
-              {job.patient_id ? `Patient: ${job.patient_id}` : 'Standalone'}
+            <span className="font-label text-label-md text-on-surface-variant bg-surface-muted px-xs py-micro rounded-xs capitalize">
+              {modeLabel}
             </span>
-            <StatusBadge tone="neutral" label="Research Decision Support Only" icon={Info} />
+            {result.status === 'partial_success' && (
+              <StatusBadge tone="warning" label="Partial Results" icon={AlertTriangle} />
+            )}
           </div>
-          <p className="font-body text-body-sm text-text-muted tabular-nums">
-            {result.timestamp_utc.slice(0, 16).replace('T', ' ')} UTC ·{' '}
-            <span className="capitalize">{result.mode}</span> Mode · Total latency:{' '}
-            {result.total_latency_ms.toLocaleString()} ms · Device: {result.device_used}
+          <h1 className="font-headline text-headline-md text-on-surface">{headlineText}</h1>
+          <p className="font-body text-body-sm text-text-muted">
+            {job.patient_id ? `Patient ID: ${job.patient_id}` : 'Standalone Analysis'} ·{' '}
+            {result.timestamp_utc.slice(0, 16).replace('T', ' ')} UTC
           </p>
         </div>
+
         <div className="flex flex-wrap items-center gap-xs">
-          <Link
-            to={`/reports`}
+          <button
+            type="button"
+            disabled={reportMutation.isPending}
+            onClick={() => reportMutation.mutate()}
             className="inline-flex items-center gap-xs min-h-10 px-md py-xs rounded-sm border border-outline bg-surface-card text-on-surface font-label text-label-md hover:bg-surface-muted"
           >
             <FileText className="w-[18px] h-[18px]" aria-hidden="true" />
-            <span>Reports</span>
-          </Link>
+            <span>{reportMutation.isPending ? 'Generating PDF...' : 'Generate PDF Report'}</span>
+          </button>
           <Link
             to="/studio/upload"
             className="inline-flex items-center gap-xs min-h-10 px-md py-xs rounded-sm bg-primary text-on-primary font-label text-label-md hover:bg-primary-hover"
           >
             <Plus className="w-[18px] h-[18px]" aria-hidden="true" />
-            <span>Start New Analysis</span>
+            <span>New Analysis</span>
           </Link>
         </div>
       </div>
 
-      {/* Warnings / Partial Success */}
-      {(result.status === 'partial_success' || result.warnings.length > 0 || result.errors.length > 0) && (
-        <div className="p-md rounded-sm bg-warning-container/70 border border-warning/30 flex items-start gap-xs" role="status">
+      {/* Concise Safety Statement */}
+      <div className="px-md py-xs rounded-sm bg-surface border border-outline flex items-center gap-xs text-body-sm text-on-surface-variant">
+        <Info className="w-4 h-4 text-primary shrink-0" aria-hidden="true" />
+        <span>
+          AI-generated analysis, not a diagnosis. Not clinically validated. Please consult a qualified medical professional.
+        </span>
+      </div>
+
+      {/* Model Disagreement Notice */}
+      {result.comparison && result.comparison.unanimous_agreement === false && (
+        <div className="p-md rounded-sm bg-warning-container/60 border border-warning/30 flex items-start gap-xs" role="status">
           <AlertTriangle className="w-5 h-5 text-on-warning-container mt-micro shrink-0" aria-hidden="true" />
-          <div className="font-body text-body-sm text-on-warning-container space-y-micro">
-            <span className="font-semibold block">
-              {result.status === 'partial_success' ? 'Partial Success Warnings' : 'Execution Notices'}
-            </span>
-            {[...result.warnings, ...result.errors].map((msg, i) => (
-              <p key={i}>{msg}</p>
-            ))}
-          </div>
+          <p className="font-body text-body-sm text-on-warning-container">
+            <strong>Models Disagreed:</strong> Individual AI models produced different assessments on this chest X-ray. Review the Model Comparison tab for details.
+          </p>
         </div>
       )}
 
-      {/* Result Summary Strip */}
-      <section className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-sm" aria-label="Model output summary">
-        <div className="bg-surface-card border border-outline rounded-sm p-sm">
-          <span className="font-label text-label-md text-text-muted block">Selected Model</span>
-          <span className="font-mono text-mono-sm text-on-surface">{activeModel}</span>
+      {/* Simple Horizontal Score Comparison */}
+      <section className="bg-surface-card border border-outline rounded-md p-md shadow-sm grid grid-cols-1 md:grid-cols-2 gap-md">
+        <div>
+          <div className="flex justify-between text-body-sm mb-micro">
+            <span className="font-medium text-on-surface">Pneumonia Model Score ({MODEL_DISPLAY[activeModel] ?? activeModel})</span>
+            <span className="font-semibold tabular-nums">{(pneuScore * 100).toFixed(1)}%</span>
+          </div>
+          <div className="w-full h-2.5 bg-surface-muted rounded-full overflow-hidden">
+            <div className="h-full bg-error rounded-full" style={{ width: `${Math.round(pneuScore * 100)}%` }} />
+          </div>
         </div>
-        <div className="bg-surface-card border border-outline rounded-sm p-sm">
-          <span className="font-label text-label-md text-text-muted block">Predicted Class</span>
-          {activePrediction?.predicted_class ? (
-            <span
-              className={`inline-flex items-center px-xs py-micro rounded-full font-label text-label-md mt-micro ${
-                activePrediction.predicted_class === 'PNEUMONIA'
-                  ? 'bg-error-container text-on-error-container'
-                  : 'bg-success-container text-on-success-container'
-              }`}
-            >
-              {activePrediction.predicted_class}
-            </span>
-          ) : (
-            <span className="font-body text-body-sm text-text-muted">Unavailable</span>
-          )}
-        </div>
-        <div className="bg-surface-card border border-outline rounded-sm p-sm">
-          <span className="font-label text-label-md text-text-muted block">Pneumonia Score</span>
-          <span className="font-title text-title-md text-on-surface tabular-nums">
-            {activePrediction?.pneumonia_probability?.toFixed(3) ?? 'N/A'}{' '}
-            <span className="text-body-sm text-text-muted font-normal">(raw)</span>
-          </span>
-        </div>
-        <div className="bg-surface-card border border-outline rounded-sm p-sm">
-          <span className="font-label text-label-md text-text-muted block">Normal Score</span>
-          <span className="font-title text-title-md text-on-surface tabular-nums">
-            {activePrediction?.normal_probability?.toFixed(3) ?? 'N/A'}{' '}
-            <span className="text-body-sm text-text-muted font-normal">(raw)</span>
-          </span>
-        </div>
-        <div className="bg-surface-card border border-outline rounded-sm p-sm">
-          <span className="font-label text-label-md text-text-muted block">Applied Threshold</span>
-          <span className="font-body text-body-sm text-on-surface tabular-nums">
-            {activePrediction?.applied_threshold?.toFixed(2) ?? '0.50'}
-          </span>
-        </div>
-        <div className="bg-surface-card border border-outline rounded-sm p-sm">
-          <span className="font-label text-label-md text-text-muted block">Inference Latency</span>
-          <span className="font-body text-body-sm text-on-surface tabular-nums">
-            {activePrediction?.latency_ms?.toFixed(1) ?? 0} ms · {activePrediction?.model_version ?? 'v2'}
-          </span>
+        <div>
+          <div className="flex justify-between text-body-sm mb-micro">
+            <span className="font-medium text-on-surface">Normal-Class Model Score</span>
+            <span className="font-semibold tabular-nums">{(normScore * 100).toFixed(1)}%</span>
+          </div>
+          <div className="w-full h-2.5 bg-surface-muted rounded-full overflow-hidden">
+            <div className="h-full bg-success rounded-full" style={{ width: `${Math.round(normScore * 100)}%` }} />
+          </div>
         </div>
       </section>
 
       <ResultsSubNav analysisId={job.analysis_id} />
 
-      {/* Explainability Workspace */}
+      {/* Visual Explanations Workspace */}
       <section className="grid grid-cols-1 lg:grid-cols-12 gap-md">
         <div className="lg:col-span-8">
-          <XaiViewport
-            realMode
-            imagePreviewUrl={baseImg.objectUrl}
-            xaiOverlayUrl={xaiImg.objectUrl}
-            availableModels={modelKeys.length > 0 ? modelKeys : ['densenet121']}
-            selectedModel={activeModel}
-            onSelectModel={setSelectedModel}
-            availableTechniques={allTechs}
-            selectedTechnique={activeTech}
-            onSelectTechnique={setSelectedTech}
-            targetClass={activeExplanation?.explained_target_class ?? activePrediction?.predicted_class ?? 'PNEUMONIA'}
-          />
+          {baseImg.loading || isArtifactsLoading || xaiImg.loading ? (
+            <div className="bg-viewer-canvas text-on-viewer-canvas rounded-md p-2xl border border-outline-strong flex flex-col items-center justify-center gap-sm min-h-80">
+              <Loader2 className="w-7 h-7 animate-spin text-primary" aria-hidden="true" />
+              <span className="text-body-sm">Loading chest X-ray and visual explanation...</span>
+            </div>
+          ) : (
+            <XaiViewport
+              realMode
+              imagePreviewUrl={baseImg.objectUrl}
+              xaiOverlayUrl={xaiImg.objectUrl}
+              availableModels={modelKeys.length > 0 ? modelKeys : ['davit_tiny']}
+              selectedModel={activeModel}
+              onSelectModel={setSelectedModel}
+              availableTechniques={allTechs}
+              selectedTechnique={activeTech}
+              onSelectTechnique={setSelectedTech}
+              targetClass={activeExplanation?.explained_target_class ?? headlineClass ?? 'PNEUMONIA'}
+            />
+          )}
         </div>
 
         <aside className="lg:col-span-4 bg-surface-card border border-outline rounded-md p-lg shadow-sm flex flex-col gap-md">
-          <h2 className="font-title text-title-lg text-on-surface">Explanation Metadata</h2>
-          {activeExplanation ? (
+          <h2 className="font-title text-title-lg text-on-surface">Visual Explanation Guide</h2>
+          {activeExplanation && activeTech ? (
             <>
-              <dl className="space-y-sm font-body text-body-sm">
-                <div className="flex justify-between gap-xs pb-xs border-b border-outline">
-                  <dt className="text-text-muted">Model Architecture</dt>
-                  <dd className="font-mono text-mono-sm text-on-surface">{activeExplanation.model_id}</dd>
+              <p className="font-body text-body-sm text-on-surface-variant">
+                Colored regions highlight areas of the chest X-ray that influenced the AI assessment. They are not confirmed disease boundaries.
+              </p>
+              <dl className="space-y-xs font-body text-body-sm pt-xs border-t border-outline">
+                <div className="flex justify-between gap-xs">
+                  <dt className="text-text-muted">Model</dt>
+                  <dd className="font-medium text-on-surface">{MODEL_DISPLAY[activeModel] ?? activeModel}</dd>
                 </div>
-                <div className="flex justify-between gap-xs pb-xs border-b border-outline">
-                  <dt className="text-text-muted">Technique</dt>
-                  <dd className="font-medium text-on-surface">{techLabelMap[activeExplanation.technique]}</dd>
+                <div className="flex justify-between gap-xs">
+                  <dt className="text-text-muted">Method</dt>
+                  <dd className="font-medium text-on-surface">{TECH_META[activeTech].label}</dd>
                 </div>
-                <div className="flex justify-between gap-xs pb-xs border-b border-outline">
-                  <dt className="text-text-muted">Explained Target</dt>
-                  <dd className="font-mono text-mono-sm text-on-surface">{activeExplanation.explained_target_class}</dd>
-                </div>
-                <div className="flex justify-between gap-xs pb-xs border-b border-outline">
-                  <dt className="text-text-muted">Execution Time</dt>
-                  <dd className="tabular-nums text-on-surface">{activeExplanation.execution_time_ms?.toFixed(1) ?? 0} ms</dd>
-                </div>
-                <div className="flex justify-between gap-xs pb-xs border-b border-outline">
-                  <dt className="text-text-muted">Preprocessing</dt>
-                  <dd className="text-on-surface">{activeExplanation.preprocessing_provenance ?? '224×224'}</dd>
-                </div>
-                <div className="flex justify-between gap-xs pb-xs border-b border-outline">
-                  <dt className="text-text-muted">Observed Coverage</dt>
-                  <dd className="tabular-nums text-on-surface">
-                    {activeExplanation.observed_region_coverage !== null
-                      ? `${Math.round(activeExplanation.observed_region_coverage * 100)}% aligned`
-                      : 'N/A'}
-                  </dd>
-                </div>
-                <div className="flex justify-between gap-xs pb-xs border-b border-outline">
-                  <dt className="text-text-muted">Quality / Fidelity</dt>
-                  <dd className="tabular-nums text-on-surface">
-                    {activeExplanation.surrogate_fidelity?.r2_score !== undefined
-                      ? `Surrogate R² = ${activeExplanation.surrogate_fidelity.r2_score}`
-                      : activeExplanation.surrogate_fidelity?.additivity_error !== undefined
-                        ? `Additivity err = ${activeExplanation.surrogate_fidelity.additivity_error}`
-                        : 'N/A (Gradient-based)'}
-                  </dd>
-                </div>
-                <div className="flex justify-between gap-xs pb-xs border-b border-outline">
-                  <dt className="text-text-muted">Saved Artifacts</dt>
-                  <dd className="tabular-nums text-on-surface">{artifacts.length} file(s)</dd>
+                <div>
+                  <dt className="text-text-muted">Method Type</dt>
+                  <dd className="text-on-surface-variant">{TECH_META[activeTech].methodType}</dd>
                 </div>
               </dl>
-
-              <div className="p-sm rounded-sm bg-surface border border-outline">
-                <span className="font-label text-label-md text-on-surface block mb-micro">
-                  Scientific Limitations
-                </span>
-                <p className="font-body text-body-sm text-on-surface-variant">
-                  {activeExplanation.scientific_limitations[0] ??
-                    activeExplanation.attribution_disclaimer}
-                </p>
-              </div>
             </>
           ) : (
             <p className="font-body text-body-sm text-text-muted">
-              No explanation artifact was generated in this run.
+              No visual explanation was generated for this selection.
             </p>
           )}
+
+          {/* Optional Technical Analysis Details */}
+          <details className="pt-sm border-t border-outline group">
+            <summary className="font-label text-label-md text-primary cursor-pointer list-none flex items-center justify-between">
+              <span>Analysis Details</span>
+              <ChevronDown className="w-4 h-4 group-open:rotate-180 transition-transform" aria-hidden="true" />
+            </summary>
+            <dl className="mt-sm space-y-micro text-xs text-text-muted">
+              <div className="flex justify-between">
+                <dt>Analysis ID</dt>
+                <dd className="font-mono text-on-surface">{job.analysis_id}</dd>
+              </div>
+              <div className="flex justify-between">
+                <dt>Decision Threshold</dt>
+                <dd className="tabular-nums text-on-surface">
+                  {activePrediction?.applied_threshold?.toFixed(2) ?? '0.50'}
+                </dd>
+              </div>
+              <div className="flex justify-between">
+                <dt>Total Duration</dt>
+                <dd className="tabular-nums text-on-surface">{result.total_latency_ms.toFixed(0)} ms</dd>
+              </div>
+              <div className="flex justify-between">
+                <dt>Saved Artifacts</dt>
+                <dd className="tabular-nums text-on-surface">{artifacts.length}</dd>
+              </div>
+            </dl>
+          </details>
         </aside>
       </section>
     </AppShell>

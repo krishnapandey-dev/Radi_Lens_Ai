@@ -15,6 +15,7 @@ JobStatus = Literal["queued", "running", "completed", "partial_success", "failed
 ReviewStatus = Literal["pending_review", "approved", "rejected"]
 PatientStatus = Literal["Active", "Archived"]
 PatientSex = Literal["F", "M", "Unspecified"]
+PatientGender = Literal["Female", "Male", "Other", "Unspecified"]
 ReportStatus = Literal["ready", "failed"]
 
 _PATIENT_ID_RE = re.compile(r"^[A-Z]{2,4}-\d{3,6}$")
@@ -152,6 +153,12 @@ class AnalysisJobResponse(BaseModel):
     submitted_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     started_at: str | None = None
     completed_at: str | None = None
+    progress_pct: int = 0
+    progress_stage: str | None = None
+    models_completed: int = 0
+    models_total: int = 0
+    explanations_completed: int = 0
+    explanations_total: int = 0
     request_config: dict[str, Any] = Field(default_factory=dict)
     error: str | None = None
     result: AnalysisResponse | None = None
@@ -202,6 +209,9 @@ class PatientRecord(BaseModel):
     """Pseudonymous patient record with dynamically derived analysis count."""
 
     patient_id: str
+    full_name: str | None = None
+    age_years: int | None = None
+    gender: PatientGender | None = None
     age_band: str
     sex: PatientSex
     cohort: str | None = None
@@ -217,7 +227,10 @@ class PatientCreateRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    patient_id: str = Field(..., min_length=6, max_length=16)
+    patient_id: str | None = Field(default=None, min_length=6, max_length=16)
+    full_name: str | None = Field(default=None, min_length=1, max_length=120)
+    age_years: int | None = Field(default=None, ge=0, le=130)
+    gender: PatientGender | None = None
     age_band: str = Field(default="Unspecified", min_length=1, max_length=32)
     sex: PatientSex = "Unspecified"
     cohort: str | None = Field(default=None, max_length=80)
@@ -226,7 +239,9 @@ class PatientCreateRequest(BaseModel):
 
     @field_validator("patient_id")
     @classmethod
-    def _validate_patient_id(cls, value: str) -> str:
+    def _validate_patient_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         normalized = value.strip().upper()
         if not _PATIENT_ID_RE.match(normalized):
             raise ValueError(
@@ -240,6 +255,9 @@ class PatientUpdateRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    full_name: str | None = Field(default=None, min_length=1, max_length=120)
+    age_years: int | None = Field(default=None, ge=0, le=130)
+    gender: PatientGender | None = None
     age_band: str | None = Field(default=None, min_length=1, max_length=32)
     sex: PatientSex | None = None
     cohort: str | None = Field(default=None, max_length=80)

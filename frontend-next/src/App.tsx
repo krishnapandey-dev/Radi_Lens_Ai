@@ -87,6 +87,14 @@ export function App() {
                 }
               />
               <Route
+                path="/studio/processing"
+                element={
+                  <ProtectedRoute>
+                    <StudioReviewPage />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
                 path="/studio/review"
                 element={
                   <ProtectedRoute>
