@@ -6,6 +6,7 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+import inspect
 import logging
 from pathlib import Path
 import tempfile
@@ -216,11 +217,36 @@ class InferenceWorker:
                 )
                 return
 
+            def _on_progress(stage: str, pct: int, m_done: int, x_done: int) -> None:
+                self._store.update_job(
+                    task.user_id,
+                    task.analysis_id,
+                    progress_pct=pct,
+                    progress_stage=stage,
+                    models_completed=m_done,
+                    explanations_completed=x_done,
+                )
+
+            analyze_kwargs: dict[str, Any] = {
+                "request": task.request,
+                "trusted_reviewed_input": True,
+            }
+            if "progress_callback" in inspect.signature(self._pipeline.analyze).parameters:
+                analyze_kwargs["progress_callback"] = _on_progress
+
             # Trusted server-side orchestration is the sole caller permitted to pass trusted_reviewed_input=True.
             raw_result: AnalysisResponse = self._pipeline.analyze(
                 verified_bytes,
-                request=task.request,
-                trusted_reviewed_input=True,
+                **analyze_kwargs,
+            )
+
+            self._store.update_job(
+                task.user_id,
+                task.analysis_id,
+                progress_pct=92,
+                progress_stage="Preparing your results",
+                models_completed=len([p for p in raw_result.predictions.values() if p.status == "success"]),
+                explanations_completed=len([e for e in raw_result.explanations if e.status == "success"]),
             )
 
             if task.request.save_artifacts:

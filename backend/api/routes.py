@@ -86,7 +86,7 @@ from backend.ml.security import (
     validate_request_budget,
 )
 from backend.ml.validation import validate_and_load_image
-from backend.schemas import AnalysisMode, AnalysisRequest, XAITechnique
+from backend.schemas import AnalysisMode, AnalysisRequest, ModelId, XAITechnique
 
 router = APIRouter()
 
@@ -912,6 +912,12 @@ def submit_analysis(
         upload_id=upload.upload_id,
         patient_id=normalized_patient_id,
         job_status="queued",
+        progress_pct=5,
+        progress_stage="Preparing your X-ray",
+        models_completed=0,
+        models_total=len(requested_models),
+        explanations_completed=0,
+        explanations_total=len(requested_models) * len(engine_req.explanations),
         request_config=engine_req.model_dump(mode="json"),
     )
 

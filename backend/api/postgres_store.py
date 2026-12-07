@@ -378,6 +378,12 @@ class PostgresStateStore:
             submitted_at=_iso(row["submitted_at"]),
             started_at=_iso(row["started_at"]) if row["started_at"] else None,
             completed_at=_iso(row["completed_at"]) if row["completed_at"] else None,
+            progress_pct=int(row.get("progress_pct") or 0),
+            progress_stage=row.get("progress_stage"),
+            models_completed=int(row.get("models_completed") or 0),
+            models_total=int(row.get("models_total") or 0),
+            explanations_completed=int(row.get("explanations_completed") or 0),
+            explanations_total=int(row.get("explanations_total") or 0),
             request_config=row["request_config"] or {},
             error=row["error"],
             result=parsed_result,
@@ -389,8 +395,10 @@ class PostgresStateStore:
                 conn.execute(
                     """
                     INSERT INTO public.analysis_jobs
-                        (analysis_id, user_id, upload_id, patient_id, job_status, submitted_at, request_config, error)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s)
+                        (analysis_id, user_id, upload_id, patient_id, job_status, submitted_at,
+                         progress_pct, progress_stage, models_completed, models_total,
+                         explanations_completed, explanations_total, request_config, error)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s)
                     """,
                     (
                         job.analysis_id,
@@ -399,6 +407,12 @@ class PostgresStateStore:
                         job.patient_id,
                         job.job_status,
                         job.submitted_at,
+                        job.progress_pct,
+                        job.progress_stage,
+                        job.models_completed,
+                        job.models_total,
+                        job.explanations_completed,
+                        job.explanations_total,
                         json.dumps(job.request_config),
                         job.error,
                     ),
