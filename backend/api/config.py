@@ -37,6 +37,11 @@ class ApiSettings:
             os.getenv("RADILENS_UPLOADS_DIR", str(PROJECT_ROOT / "outputs" / "private_uploads"))
         )
     )
+    reports_dir: Path = field(
+        default_factory=lambda: Path(
+            os.getenv("RADILENS_REPORTS_DIR", str(PROJECT_ROOT / "outputs" / "private_reports"))
+        )
+    )
     max_queued_jobs: int = field(
         default_factory=lambda: int(os.getenv("RADILENS_MAX_QUEUED_JOBS", "4"))
     )
