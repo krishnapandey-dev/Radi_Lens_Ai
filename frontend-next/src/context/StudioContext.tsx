@@ -1,4 +1,4 @@
-import { createContext, useContext, useState, type ReactNode } from 'react';
+import { createContext, useContext, useRef, useState, type ReactNode } from 'react';
 import {
   DEFAULT_ACCOUNT_SETTINGS,
   DEMO_ANALYSES,
@@ -107,6 +107,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const [reports, setReports] = useState<ReportRecord[]>(MOCK_REPORTS);
   const [notifications, setNotifications] = useState<NotificationItem[]>(MOCK_NOTIFICATIONS);
   const [accountSettings, setAccountSettings] = useState<AccountSettingsState>(DEFAULT_ACCOUNT_SETTINGS);
+  const reportSeqRef = useRef(905);
 
   const unreadCount = notifications.filter((n) => !n.read).length;
 
@@ -207,9 +208,14 @@ export function StudioProvider({ children }: { children: ReactNode }) {
 
   const generateReportForAnalysis = (analysisId: string): ReportRecord => {
     const target = analyses[analysisId];
-    const nextNum = 905 + reports.length;
+    let candidate = `RPT-${reportSeqRef.current}`;
+    while (reports.some((r) => r.id === candidate)) {
+      reportSeqRef.current += 1;
+      candidate = `RPT-${reportSeqRef.current}`;
+    }
+    reportSeqRef.current += 1;
     const newReport: ReportRecord = {
-      id: `RPT-${nextNum}`,
+      id: candidate,
       analysisId,
       patientId: target?.patient_id ?? null,
       generatedAt: `${new Date().toISOString().replace('T', ' ').slice(0, 16)} UTC`,

@@ -13,7 +13,7 @@ import { SignInPage } from './pages/auth/SignInPage';
 import { VerifyEmailPage } from './pages/auth/VerifyEmailPage';
 import { HelpMethodologyPage } from './pages/help/HelpMethodologyPage';
 import { AnalysisHistoryPage } from './pages/history/AnalysisHistoryPage';
-import { ModelLibraryPage } from './pages/models/ModelLibraryPage';
+import { ModelLibraryPage } from './pages/model-library/ModelLibraryPage';
 import { NotificationsPage } from './pages/notifications/NotificationsPage';
 import { PatientFormPage } from './pages/patients/PatientFormPage';
 import { PatientProfilePage } from './pages/patients/PatientProfilePage';
