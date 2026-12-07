@@ -1,4 +1,4 @@
-"""Pure server-side computation helpers for Dashboard, Analytics, Storage Usage, and Research Export."""
+"""Owner-scoped Dashboard, Analytics (exact median), Storage Usage, and Research Export helpers."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ from collections import defaultdict
 import io
 import json
 from pathlib import Path
+import statistics
 import zipfile
 
 from backend.api.config import ApiSettings
@@ -71,10 +72,10 @@ def _filter_jobs(
     return filtered
 
 
-def compute_dashboard_summary(store: StateRepository) -> DashboardResponse:
-    patients = store.list_patients()
-    jobs = store.list_jobs()
-    reports = store.list_reports()
+def compute_dashboard_summary(store: StateRepository, user_id: str) -> DashboardResponse:
+    patients = store.list_patients(user_id)
+    jobs = store.list_jobs(user_id)
+    reports = store.list_reports(user_id)
 
     model_counts: dict[str, int] = defaultdict(int)
     pneumonia_flagged = 0
@@ -109,13 +110,14 @@ def compute_dashboard_summary(store: StateRepository) -> DashboardResponse:
 
 def compute_analytics_summary(
     store: StateRepository,
+    user_id: str,
     *,
     date_from: str | None = None,
     date_to: str | None = None,
     model_id: str | None = None,
 ) -> AnalyticsResponse:
     jobs = _filter_jobs(
-        store.list_jobs(),
+        store.list_jobs(user_id),
         date_from=date_from,
         date_to=date_to,
         model_id=model_id,
@@ -172,8 +174,7 @@ def compute_analytics_summary(
             if exp.status == "success":
                 xai_ok += 1
 
-    latencies.sort()
-    median_latency = latencies[len(latencies) // 2] if latencies else None
+    median_latency = round(float(statistics.median(latencies)), 2) if latencies else None
     agreement_pct = round((comp_unanimous / comp_total) * 100.0, 1) if comp_total > 0 else None
     xai_pct = round((xai_ok / xai_total) * 100.0, 1) if xai_total > 0 else None
 
@@ -197,32 +198,46 @@ def compute_analytics_summary(
     )
 
 
-def _dir_usage(directory: Path) -> tuple[int, int]:
-    if not directory.is_dir():
-        return 0, 0
-    count = 0
-    total_bytes = 0
-    for item in directory.rglob("*"):
-        if item.is_file() and is_path_within(item, directory):
-            count += 1
-            total_bytes += item.stat().st_size
-    return count, total_bytes
-
-
-def compute_storage_usage(settings: ApiSettings, outputs_dir: Path) -> StorageUsageResponse:
+def compute_storage_usage(
+    store: StateRepository,
+    user_id: str,
+    settings: ApiSettings,
+    outputs_dir: Path,
+) -> StorageUsageResponse:
+    """Calculate storage usage strictly from owner-scoped file records (no global dir scanning)."""
     uploads_root = Path(settings.uploads_dir)
     reports_root = Path(settings.reports_dir)
+    outputs_root = Path(outputs_dir)
 
-    u_count, u_bytes = _dir_usage(uploads_root)
-    r_count, r_bytes = _dir_usage(reports_root)
+    u_count = 0
+    u_bytes = 0
+    for rec in store.list_uploads(user_id):
+        if is_path_within(rec.stored_path, uploads_root) and rec.stored_path.is_file():
+            u_count += 1
+            u_bytes += rec.stored_path.stat().st_size
 
-    # Scan outputs subdirectories excluding private_uploads and private_reports to avoid double counting
     a_count = 0
     a_bytes = 0
-    for sub in ("normalized", "segmentation", "xai"):
-        sc, sb = _dir_usage(Path(outputs_dir) / sub)
-        a_count += sc
-        a_bytes += sb
+    seen_art_paths: set[Path] = set()
+    for art in store.list_artifacts_for_user(user_id):
+        resolved = art.file_path.resolve()
+        if resolved in seen_art_paths:
+            continue
+        if is_path_within(art.file_path, outputs_root) and art.file_path.is_file():
+            seen_art_paths.add(resolved)
+            a_count += 1
+            a_bytes += art.file_path.stat().st_size
+
+    r_count = 0
+    r_bytes = 0
+    for rep in store.list_reports(user_id):
+        if (
+            rep.report.status == "ready"
+            and is_path_within(rep.file_path, reports_root)
+            and rep.file_path.is_file()
+        ):
+            r_count += 1
+            r_bytes += rep.file_path.stat().st_size
 
     return StorageUsageResponse(
         upload_files=u_count,
@@ -232,24 +247,27 @@ def compute_storage_usage(settings: ApiSettings, outputs_dir: Path) -> StorageUs
         report_files=r_count,
         report_bytes=r_bytes,
         total_bytes=u_bytes + a_bytes + r_bytes,
+        persistence_mode=store.persistence_mode,
     )
 
 
 def build_research_export_zip(
     *,
     store: StateRepository,
+    user_id: str,
     settings: ApiSettings,
     outputs_dir: Path,
 ) -> bytes:
-    """Create a protected ZIP export of current metadata records and verified artifacts/PDFs (no secrets/weights)."""
-    jobs = store.list_jobs()
-    reports = store.list_reports()
+    """Create a protected owner-isolated ZIP archive (excludes credentials, weights, and other users)."""
+    jobs = store.list_jobs(user_id)
+    reports = store.list_reports(user_id)
     payload = {
-        "patients": [p.model_dump(mode="json") for p in store.list_patients()],
+        "user_id": user_id,
+        "patients": [p.model_dump(mode="json") for p in store.list_patients(user_id)],
         "analyses": [j.model_dump(mode="json") for j in jobs],
         "reports": [r.report.model_dump(mode="json") for r in reports],
-        "settings": store.get_settings().model_dump(mode="json"),
-        "activity": [a.model_dump(mode="json") for a in store.list_activity()],
+        "settings": store.get_settings(user_id).model_dump(mode="json"),
+        "activity": [a.model_dump(mode="json") for a in store.list_activity(user_id)],
     }
 
     buf = io.BytesIO()
@@ -258,7 +276,7 @@ def build_research_export_zip(
 
         outputs_root = Path(outputs_dir)
         for job in jobs:
-            for art in store.get_artifacts(job.analysis_id):
+            for art in store.get_artifacts(user_id, job.analysis_id):
                 if art.file_path.is_file() and is_path_within(art.file_path, outputs_root):
                     zf.write(
                         art.file_path,

@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { useAuth } from '../../context/AuthContext';
 import { useStudio } from '../../context/StudioContext';
 import { LogoMark } from './LogoMark';
 
@@ -57,18 +58,26 @@ export function AppShell({
 }) {
   const { pathname } = useLocation();
   const navigate = useNavigate();
+  const { profile, signOut } = useAuth();
   const { unreadCount, accountSettings } = useStudio();
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
 
-  const initials = accountSettings.displayName
-    .replace(/^Dr\.\s*/i, '')
-    .split(/\s+/)
-    .filter(Boolean)
-    .slice(0, 2)
-    .map((part) => part[0]?.toUpperCase() ?? '')
-    .join('') || 'RL';
+  const displayName = profile?.display_name || accountSettings.displayName;
+  const initials =
+    displayName
+      .replace(/^Dr\.\s*/i, '')
+      .split(/\s+/)
+      .filter(Boolean)
+      .slice(0, 2)
+      .map((part) => part[0]?.toUpperCase() ?? '')
+      .join('') || 'RL';
+
+  const handleSignOut = async () => {
+    await signOut();
+    navigate('/auth/sign-in');
+  };
 
   const isNavActive = (item: NavItem) => {
     if (item.to === '/dashboard') return pathname === '/dashboard';
@@ -208,20 +217,23 @@ export function AppShell({
               {!collapsed && (
                 <div className="min-w-0">
                   <p className="font-label text-label-md text-on-surface truncate">
-                    {accountSettings.displayName}
+                    {displayName}
                   </p>
-                  <p className="font-body text-body-sm text-text-muted truncate">Researcher (Demo)</p>
+                  <p className="font-body text-body-sm text-text-muted truncate">
+                    {profile?.is_reviewer ? 'Authorized Reviewer' : 'Researcher'}
+                  </p>
                 </div>
               )}
             </div>
             {!collapsed && (
-              <Link
-                to="/auth/sign-in"
+              <button
+                type="button"
+                onClick={handleSignOut}
                 aria-label="Sign out"
                 className="p-micro rounded-sm text-text-muted hover:bg-surface-muted hover:text-on-surface"
               >
                 <LogOut className="w-[18px] h-[18px]" aria-hidden="true" />
-              </Link>
+              </button>
             )}
           </div>
         </div>

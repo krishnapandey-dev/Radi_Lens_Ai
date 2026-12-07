@@ -1,29 +1,50 @@
-import { CheckCircle2, Eye, EyeOff, Link2Off } from 'lucide-react';
-import { useState } from 'react';
-import { Link } from 'react-router-dom';
+import { AlertCircle, CheckCircle2, Eye, EyeOff, Link2Off } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import { Link, useLocation } from 'react-router-dom';
 import { AuthShell } from '../../components/ui/AuthShell';
-
-type RecoveryState = 'forgot' | 'reset' | 'expired' | 'success';
+import { useAuth } from '../../context/AuthContext';
 
 export function PasswordRecoveryPage() {
-  const [state, setState] = useState<RecoveryState>('forgot');
+  const location = useLocation();
+  const {
+    configured,
+    passwordRecoveryPending,
+    sendPasswordReset,
+    updatePassword,
+  } = useAuth();
+
+  const hasExpiredCallbackError = useMemo(() => {
+    const raw = `${location.search}${location.hash}`.toLowerCase();
+    return raw.includes('error_code=otp_expired') || raw.includes('error=access_denied');
+  }, [location.hash, location.search]);
+
   const [email, setEmail] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showNew, setShowNew] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [sentNotice, setSentNotice] = useState(false);
+  const [resetDone, setResetDone] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
 
-  const handleForgotSubmit = (e: React.FormEvent) => {
+  const handleForgotSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!email.includes('@')) {
       setErrorMsg('Enter a valid email address.');
       return;
     }
+    setSubmitting(true);
     setErrorMsg(null);
-    setState('reset');
+    const res = await sendPasswordReset(email.trim());
+    setSubmitting(false);
+    if (res.error) {
+      setErrorMsg(res.error);
+      return;
+    }
+    setSentNotice(true);
   };
 
-  const handleResetSubmit = (e: React.FormEvent) => {
+  const handleResetSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (newPassword.length < 8 || !/[A-Z]/.test(newPassword) || !/[0-9]/.test(newPassword)) {
       setErrorMsg('Password must be at least 8 characters with uppercase and numeric characters.');
@@ -33,62 +54,75 @@ export function PasswordRecoveryPage() {
       setErrorMsg('Passwords do not match.');
       return;
     }
+    setSubmitting(true);
     setErrorMsg(null);
-    setState('success');
+    const res = await updatePassword(newPassword);
+    setSubmitting(false);
+    if (res.error) {
+      setErrorMsg(res.error);
+      return;
+    }
+    setResetDone(true);
   };
 
-  return (
-    <AuthShell footerText="Prepared for Supabase Auth · RadiLens Research Platform">
-      <div className="bg-surface-card border border-outline rounded-sm p-micro flex flex-wrap gap-micro" role="tablist" aria-label="Recovery state">
-        {(['forgot', 'reset', 'expired', 'success'] as RecoveryState[]).map((key) => (
-          <button
-            key={key}
-            type="button"
-            role="tab"
-            aria-selected={state === key}
-            onClick={() => {
-              setErrorMsg(null);
-              setState(key);
-            }}
-            className={`flex-1 px-xs py-micro rounded-xs font-label text-label-md capitalize ${
-              state === key
-                ? 'bg-primary text-on-primary'
-                : 'text-on-surface-variant hover:bg-surface-muted'
-            }`}
-          >
-            {key}
-          </button>
-        ))}
-      </div>
+  const activeView = resetDone
+    ? 'success'
+    : hasExpiredCallbackError
+      ? 'expired'
+      : passwordRecoveryPending
+        ? 'reset'
+        : 'forgot';
 
-      {state === 'forgot' && (
+  return (
+    <AuthShell footerText="Supabase Auth · RadiLens Research Platform">
+      {activeView === 'forgot' && (
         <section className="bg-surface-card border border-outline rounded-md p-lg sm:p-xl shadow-sm flex flex-col gap-lg">
           <div>
-            <h1 className="font-headline text-headline-md text-on-surface mb-micro">Reset your password</h1>
+            <h1 className="font-headline text-headline-md text-on-surface mb-micro">
+              Reset your password
+            </h1>
             <p className="font-body text-body-sm text-on-surface-variant">
-              Enter the email associated with your RadiLens account and we will send a recovery link.
+              Enter your registered email to request a Supabase password recovery link.
             </p>
           </div>
-          <form onSubmit={handleForgotSubmit} className="flex flex-col gap-md" noValidate>
-            <label className="flex flex-col gap-micro">
-              <span className="font-label text-label-md text-on-surface">Email address</span>
-              <input
-                type="email"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                required
-                placeholder="researcher@university.edu"
-                className="w-full min-h-[40px] px-sm py-xs rounded-sm bg-surface-card text-on-surface border border-outline placeholder:text-text-muted focus:border-primary focus:ring-2 focus:ring-primary/20 focus:outline-none text-body-md"
-              />
-            </label>
-            {errorMsg && <p className="font-body text-body-sm text-error" role="alert">{errorMsg}</p>}
-            <button
-              type="submit"
-              className="w-full min-h-10 px-md py-xs rounded-sm bg-primary text-on-primary font-label text-label-lg hover:bg-primary-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+
+          {sentNotice ? (
+            <div
+              className="p-sm rounded-sm bg-success-container text-on-success-container font-body text-body-sm"
+              role="status"
             >
-              Send Reset Link
-            </button>
-          </form>
+              Recovery request submitted. If an account exists for{' '}
+              <span className="font-mono text-mono-sm">{email}</span>, a recovery email will arrive shortly. Open that link to set a new password.
+            </div>
+          ) : (
+            <form onSubmit={handleForgotSubmit} className="flex flex-col gap-md" noValidate>
+              <label className="flex flex-col gap-micro">
+                <span className="font-label text-label-md text-on-surface">Email address</span>
+                <input
+                  type="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  required
+                  placeholder="researcher@university.edu"
+                  className="w-full min-h-[40px] px-sm py-xs rounded-sm bg-surface-card text-on-surface border border-outline placeholder:text-text-muted focus:border-primary focus:ring-2 focus:ring-primary/20 focus:outline-none text-body-md"
+                />
+              </label>
+              {errorMsg && (
+                <p className="flex items-center gap-xs font-body text-body-sm text-error" role="alert">
+                  <AlertCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  {errorMsg}
+                </p>
+              )}
+              <button
+                type="submit"
+                disabled={submitting || !configured}
+                className="w-full min-h-10 px-md py-xs rounded-sm bg-primary text-on-primary font-label text-label-lg hover:bg-primary-hover disabled:opacity-55 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+              >
+                {submitting ? 'Requesting Link…' : 'Send Reset Link'}
+              </button>
+            </form>
+          )}
+
           <div className="pt-sm border-t border-outline text-center">
             <Link to="/auth/sign-in" className="font-label text-label-lg text-primary hover:underline">
               Back to Sign In
@@ -97,7 +131,7 @@ export function PasswordRecoveryPage() {
         </section>
       )}
 
-      {state === 'reset' && (
+      {activeView === 'reset' && (
         <section className="bg-surface-card border border-outline rounded-md p-lg sm:p-xl shadow-sm flex flex-col gap-lg">
           <div>
             <h1 className="font-headline text-headline-md text-on-surface mb-micro">Set a new password</h1>
@@ -139,42 +173,48 @@ export function PasswordRecoveryPage() {
                 className="w-full min-h-[40px] px-sm py-xs rounded-sm bg-surface-card text-on-surface border border-outline placeholder:text-text-muted focus:border-primary focus:ring-2 focus:ring-primary/20 focus:outline-none text-body-md"
               />
             </label>
-            {errorMsg && <p className="font-body text-body-sm text-error" role="alert">{errorMsg}</p>}
+            {errorMsg && (
+              <p className="font-body text-body-sm text-error" role="alert">
+                {errorMsg}
+              </p>
+            )}
             <button
               type="submit"
-              className="w-full min-h-10 px-md py-xs rounded-sm bg-primary text-on-primary font-label text-label-lg hover:bg-primary-hover"
+              disabled={submitting}
+              className="w-full min-h-10 px-md py-xs rounded-sm bg-primary text-on-primary font-label text-label-lg hover:bg-primary-hover disabled:opacity-55"
             >
-              Update Password
+              {submitting ? 'Updating Password…' : 'Update Password'}
             </button>
           </form>
         </section>
       )}
 
-      {state === 'expired' && (
+      {activeView === 'expired' && (
         <section className="bg-surface-card border border-outline rounded-md p-lg sm:p-xl shadow-sm flex flex-col gap-md">
           <div className="w-10 h-10 rounded-full bg-error-container text-on-error-container flex items-center justify-center">
             <Link2Off className="w-5 h-5" aria-hidden="true" />
           </div>
           <div>
-            <h1 className="font-headline text-headline-md text-on-surface mb-micro">Reset link expired or invalid</h1>
+            <h1 className="font-headline text-headline-md text-on-surface mb-micro">
+              Reset link expired or invalid
+            </h1>
             <p className="font-body text-body-sm text-on-surface-variant">
-              This password recovery link has expired or has already been used. Request a new link to continue.
+              This password recovery link has expired or has already been used. Request a new link from sign-in.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => setState('forgot')}
-            className="w-full min-h-10 px-md py-xs rounded-sm bg-primary text-on-primary font-label text-label-lg hover:bg-primary-hover"
+          <Link
+            to="/auth/password-recovery"
+            className="inline-flex items-center justify-center w-full min-h-10 px-md py-xs rounded-sm bg-primary text-on-primary font-label text-label-lg hover:bg-primary-hover"
           >
             Request New Reset Link
-          </button>
+          </Link>
           <Link to="/auth/sign-in" className="text-center font-label text-label-lg text-primary hover:underline">
             Return to Sign In
           </Link>
         </section>
       )}
 
-      {state === 'success' && (
+      {activeView === 'success' && (
         <section className="bg-surface-card border border-outline rounded-md p-lg sm:p-xl shadow-sm flex flex-col gap-md">
           <div className="w-10 h-10 rounded-full bg-success-container text-on-success-container flex items-center justify-center">
             <CheckCircle2 className="w-5 h-5" aria-hidden="true" />
@@ -182,14 +222,14 @@ export function PasswordRecoveryPage() {
           <div>
             <h1 className="font-headline text-headline-md text-on-surface mb-micro">Password updated</h1>
             <p className="font-body text-body-sm text-on-surface-variant">
-              Your password has been reset. You can now sign in to your RadiLens research account.
+              Your password has been updated. Continue into your RadiLens research workspace.
             </p>
           </div>
           <Link
-            to="/auth/sign-in"
+            to="/dashboard"
             className="inline-flex items-center justify-center w-full min-h-10 px-md py-xs rounded-sm bg-primary text-on-primary font-label text-label-lg hover:bg-primary-hover"
           >
-            Continue to Sign In
+            Continue to Dashboard
           </Link>
         </section>
       )}

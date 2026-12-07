@@ -196,6 +196,7 @@ class _SaaSTestPipeline:
 def _setup(tmp_path: Path, *, max_queued: int = 4, gate: threading.Event | None = None):
     cfg = EngineConfig(models_dir=tmp_path / "models", outputs_dir=tmp_path / "outputs")
     settings = ApiSettings(
+        enable_local_operator_mode=True,
         operator_token="phase32-secret",
         uploads_dir=tmp_path / "outputs" / "private_uploads",
         reports_dir=tmp_path / "outputs" / "private_reports",
@@ -296,7 +297,7 @@ def test_phase31_fixes_sanitization_verified_bytes_and_full_queue_shutdown(tmp_p
         store=store,
         settings=ApiSettings(operator_token="t", uploads_dir=tmp_path / "u3", reports_dir=tmp_path / "r3", max_queued_jobs=1),
     )
-    worker.submit(QueuedInferenceTask(analysis_id="q1", upload_id="u1", request=AnalysisRequest(mode=AnalysisMode.QUICK)))
+    worker.submit(QueuedInferenceTask(analysis_id="q1", user_id="local-operator", upload_id="u1", request=AnalysisRequest(mode=AnalysisMode.QUICK)))
     t_start = time.monotonic()
     gate_full.set()
     worker.shutdown(wait=True)

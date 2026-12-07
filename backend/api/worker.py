@@ -30,6 +30,7 @@ class QueueFullError(RuntimeError):
 @dataclass(frozen=True)
 class QueuedInferenceTask:
     analysis_id: str
+    user_id: str
     upload_id: str
     request: AnalysisRequest
 
@@ -64,7 +65,7 @@ def sanitize_public_analysis_response(response: AnalysisResponse) -> AnalysisRes
 
 
 class InferenceWorker:
-    """Single bounded background worker thread for CPU-first PyTorch execution."""
+    """Single bounded background worker thread carrying explicit owner identity per task."""
 
     def __init__(
         self,
@@ -126,12 +127,16 @@ class InferenceWorker:
 
         now = datetime.now(timezone.utc).isoformat()
         for task in unstarted:
-            self._store.update_job(
-                task.analysis_id,
-                job_status="failed",
-                completed_at=now,
-                error="Inference worker shut down before queued execution started.",
-            )
+            try:
+                self._store.update_job(
+                    task.user_id,
+                    task.analysis_id,
+                    job_status="failed",
+                    completed_at=now,
+                    error="Inference worker shut down before queued execution started.",
+                )
+            except Exception:
+                logger.exception("Failed to reconcile unstarted task %s during shutdown", task.analysis_id)
 
         if wait and self._thread.is_alive():
             self._thread.join()
@@ -144,39 +149,54 @@ class InferenceWorker:
                 if self._stop_event.is_set():
                     return
                 task = self._queue.popleft()
-            self._execute_task(task)
+            try:
+                self._execute_task(task)
+            except Exception:
+                # Outer guard ensures a storage/unexpected error can never terminate the worker thread.
+                logger.exception("Unhandled error inside worker loop for task %s", task.analysis_id)
 
     def _execute_task(self, task: QueuedInferenceTask) -> None:
         started_at = datetime.now(timezone.utc).isoformat()
-        self._store.update_job(
-            task.analysis_id,
-            job_status="running",
-            started_at=started_at,
-        )
-
-        upload = self._store.get_upload(task.upload_id)
-        if upload is None or not upload.stored_path.is_file():
-            self._record_failure(task, "Uploaded image record is missing on server.")
-            return
-
-        if upload.review_status != "approved" or upload.reviewed_sha256 != upload.sha256:
-            self._record_failure(
-                task,
-                "Upload has not passed trusted operator review for its exact SHA-256 digest.",
-            )
-            return
-
-        # Read the exact bytes to hash and pass those exact verified bytes to inference (no TOCTOU).
-        verified_bytes = upload.stored_path.read_bytes()
-        actual_digest = hashlib.sha256(verified_bytes).hexdigest()
-        if actual_digest != upload.sha256 or actual_digest != upload.reviewed_sha256:
-            self._record_failure(
-                task,
-                "Stored upload failed integrity verification prior to inference.",
-            )
-            return
-
         try:
+            self._store.update_job(
+                task.user_id,
+                task.analysis_id,
+                job_status="running",
+                started_at=started_at,
+            )
+
+            upload = self._store.get_upload(task.user_id, task.upload_id)
+            if upload is None:
+                self._record_failure(task, "Uploaded image record is missing for caller.")
+                return
+
+            if upload.review_status != "approved" or upload.reviewed_sha256 != upload.sha256:
+                self._record_failure(
+                    task,
+                    "Upload has not passed trusted reviewer approval for its exact SHA-256 digest.",
+                )
+                return
+
+            try:
+                if not upload.stored_path.is_file():
+                    self._record_failure(task, "Uploaded image binary is missing on server.")
+                    return
+                verified_bytes = upload.stored_path.read_bytes()
+            except OSError as exc:
+                self._record_failure(
+                    task,
+                    f"Failed to read uploaded image: {sanitize_error_message(exc, 'upload_read')}",
+                )
+                return
+
+            actual_digest = hashlib.sha256(verified_bytes).hexdigest()
+            if actual_digest != upload.sha256 or actual_digest != upload.reviewed_sha256:
+                self._record_failure(
+                    task,
+                    "Stored upload failed integrity verification prior to inference.",
+                )
+                return
+
             # Trusted server-side orchestration is the sole caller permitted to pass trusted_reviewed_input=True.
             raw_result: AnalysisResponse = self._pipeline.analyze(
                 verified_bytes,
@@ -189,7 +209,7 @@ class InferenceWorker:
                     verified_bytes=verified_bytes,
                     result=raw_result,
                 )
-                self._store.save_artifacts(task.analysis_id, artifacts)
+                self._store.save_artifacts(task.user_id, task.analysis_id, artifacts)
 
             public_result = sanitize_public_analysis_response(raw_result)
             job_status = _map_response_status(public_result.status)
@@ -199,44 +219,52 @@ class InferenceWorker:
                 else None
             )
             self._store.update_job(
+                task.user_id,
                 task.analysis_id,
                 job_status=job_status,
                 completed_at=datetime.now(timezone.utc).isoformat(),
                 result=public_result,
                 error=err_msg,
             )
-            self._emit_job_events(task.analysis_id, job_status, public_result)
+            self._emit_job_events(task.user_id, task.analysis_id, job_status, public_result)
         except Exception as exc:
             logger.exception("Unhandled worker error for %s", task.analysis_id)
             self._record_failure(task, sanitize_error_message(exc, "inference_worker"))
 
     def _record_failure(self, task: QueuedInferenceTask, error_message: str) -> None:
-        self._store.update_job(
-            task.analysis_id,
-            job_status="failed",
-            completed_at=datetime.now(timezone.utc).isoformat(),
-            error=error_message,
-        )
-        self._store.add_notification(
-            kind="failed",
-            title=f"Analysis Failed — {task.analysis_id}",
-            message=error_message,
-            related_id=task.analysis_id,
-            link_to=f"/results/{task.analysis_id}",
-        )
-        self._store.add_activity(
-            event="Analysis failed",
-            context=task.analysis_id,
-            status="Failed",
-        )
+        try:
+            self._store.update_job(
+                task.user_id,
+                task.analysis_id,
+                job_status="failed",
+                completed_at=datetime.now(timezone.utc).isoformat(),
+                error=error_message,
+            )
+            self._store.add_notification(
+                task.user_id,
+                kind="failed",
+                title=f"Analysis Failed — {task.analysis_id}",
+                message=error_message,
+                related_id=task.analysis_id,
+                link_to=f"/results/{task.analysis_id}",
+            )
+            self._store.add_activity(
+                task.user_id,
+                event="Analysis failed",
+                context=task.analysis_id,
+                status="Failed",
+            )
+        except Exception:
+            logger.exception("Failed to record failure state for %s", task.analysis_id)
 
     def _emit_job_events(
         self,
+        user_id: str,
         analysis_id: str,
         job_status: JobStatus,
         result: AnalysisResponse,
     ) -> None:
-        settings = self._store.get_settings()
+        settings = self._store.get_settings(user_id)
         if job_status == "failed":
             kind = "failed"
             title = f"Analysis Failed — {analysis_id}"
@@ -255,7 +283,8 @@ class InferenceWorker:
 
         if settings.notify_analysis_complete or job_status != "completed":
             self._store.add_notification(
-                kind=kind,
+                user_id,
+                kind=kind,  # type: ignore[arg-type]
                 title=title,
                 message=msg,
                 related_id=analysis_id,
@@ -267,6 +296,7 @@ class InferenceWorker:
             and result.comparison.unanimous_agreement is False
         ):
             self._store.add_notification(
+                user_id,
                 kind="partial",
                 title=f"Model Disagreement Observed — {analysis_id}",
                 message=result.comparison.disagreement_summary or "Models produced mixed class votes.",
@@ -274,6 +304,7 @@ class InferenceWorker:
                 link_to=f"/results/{analysis_id}/comparison",
             )
         self._store.add_activity(
+            user_id,
             event=f"Executed {result.mode.value} analysis ({job_status})",
             context=analysis_id,
             status=act_status,  # type: ignore[arg-type]
@@ -312,9 +343,14 @@ class InferenceWorker:
                 media_type="image/png",
                 url=f"{self._settings.api_prefix}/analyses/{analysis_id}/artifacts/{art_id}",
             )
-            records.append(StoredArtifactRecord(item=item, file_path=path))
+            records.append(
+                StoredArtifactRecord(
+                    item=item,
+                    file_path=path,
+                    size_bytes=path.stat().st_size,
+                )
+            )
 
-        # 1. Normalized original image derived from the exact verified bytes
         if result.validation.valid:
             _, norm_img = validate_and_load_image(verified_bytes, config=self._pipeline.config)
             if norm_img is not None:
@@ -327,7 +363,6 @@ class InferenceWorker:
                 finally:
                     norm_img.close()
 
-        # 2. Segmentation artifacts
         seg_dir = outputs_root / "segmentation"
         seg_specs: list[tuple[str, str, str]] = [
             (f"{prefix}_combined_mask.png", "segmentation_combined_mask", "Combined Lung Mask"),
@@ -339,7 +374,6 @@ class InferenceWorker:
         for filename, kind, label in seg_specs:
             _register(seg_dir / filename, kind, label)
 
-        # 3. XAI artifacts associated with model, technique, and explained target class
         xai_dir = outputs_root / "xai"
         for exp in result.explanations:
             if exp.status != "success":
