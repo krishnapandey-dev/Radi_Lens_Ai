@@ -235,14 +235,25 @@ export function StudioUploadPage() {
   const handleContinue = async () => {
     setPatientError(null);
     if (linkageMode === 'new') {
+      if (createPatientMutation.isPending) return;
       if (!newPatientName.trim()) {
         setPatientError('Please enter the patient name.');
         return;
+      }
+      if (newPatientAge.trim()) {
+        const ageNum = Number(newPatientAge.trim());
+        if (Number.isNaN(ageNum) || !Number.isInteger(ageNum) || ageNum < 0 || ageNum > 130) {
+          setPatientError('Please enter a valid whole-number age between 0 and 130.');
+          return;
+        }
       }
       try {
         const created = await createPatientMutation.mutateAsync();
         setSelectedPatientId(created.patient_id);
         setLinkageMode('existing');
+        setNewPatientName('');
+        setNewPatientAge('');
+        setNewPatientGender('Unspecified');
       } catch {
         return;
       }

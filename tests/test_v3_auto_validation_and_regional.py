@@ -135,3 +135,91 @@ def test_auto_upload_validation_accepts_frontal_cxr_and_rejects_negatives():
     gray_res = pipeline.validate_uploaded_image(Image.fromarray(synth_gray, mode="L"), sha256="b" * 64)
     assert gray_res.accepted is False
     assert gray_res.review_status == "auto_rejected"
+
+
+def test_generated_patient_id_creation_editing_and_linkage_in_postgres():
+    import os
+    import uuid
+    from dotenv import load_dotenv
+    from backend.api.postgres_store import PostgresStateStore
+    from backend.api.schemas import AnalysisJobResponse, PatientCreateRequest, PatientUpdateRequest
+    from backend.api.storage import StoredUploadRecord
+
+    load_dotenv(".env")
+    dsn = os.getenv("DATABASE_URL")
+    if not dsn:
+        return
+
+    store = PostgresStateStore(dsn)
+    uid = f"test-patient-{uuid.uuid4().hex[:8]}"
+    try:
+        store.ensure_user_profile(user_id=uid, email=f"{uid}@example.com")
+        created = store.create_patient(
+            uid,
+            PatientCreateRequest(
+                full_name="Aarav Sharma",
+                age_years=42,
+                gender="Male",
+                age_band="42 yrs",
+                sex="M",
+            ),
+        )
+        assert created.patient_id.startswith("PT-")
+        assert created.full_name == "Aarav Sharma"
+        assert created.age_years == 42
+        assert created.gender == "Male"
+
+        updated = store.update_patient(
+            uid,
+            created.patient_id,
+            PatientUpdateRequest(
+                full_name="Aarav R. Sharma",
+                age_years=43,
+                gender="Male",
+            ),
+        )
+        assert updated is not None
+        assert updated.full_name == "Aarav R. Sharma"
+        assert updated.age_years == 43
+
+        up = StoredUploadRecord(
+            upload_id=f"upl_{uuid.uuid4().hex[:10]}",
+            user_id=uid,
+            original_filename="cxr.png",
+            stored_path=Path("uploads/test/cxr.png"),
+            storage_provider="r2",
+            detected_format="PNG",
+            width=512,
+            height=512,
+            size_bytes=1024,
+            sha256="c" * 64,
+            content_type="image/png",
+            review_status="auto_accepted",
+            reviewed_sha256="c" * 64,
+            validation_source="auto_policy",
+            validation_method="cxr_auto_validation_v1",
+            validation_policy_version="2026-12-08.v1",
+        )
+        store.save_upload(uid, up)
+        job = AnalysisJobResponse(
+            analysis_id=f"anl_{uuid.uuid4().hex[:10]}",
+            upload_id=up.upload_id,
+            patient_id=created.patient_id,
+            job_status="queued",
+            progress_pct=5,
+            progress_stage="Preparing your X-ray",
+        )
+        store.create_job(uid, job)
+        fetched_job = store.get_job(uid, job.analysis_id)
+        assert fetched_job is not None
+        assert fetched_job.patient_id == created.patient_id
+    finally:
+        with store._pool.connection() as conn:
+            with conn.transaction():
+                conn.execute("DELETE FROM public.analysis_jobs WHERE user_id = %s", (uid,))
+                conn.execute("DELETE FROM public.uploads WHERE user_id = %s", (uid,))
+                conn.execute("DELETE FROM public.patients WHERE user_id = %s", (uid,))
+                conn.execute("DELETE FROM public.activity_history WHERE user_id = %s", (uid,))
+                conn.execute("DELETE FROM public.notifications WHERE user_id = %s", (uid,))
+                conn.execute("DELETE FROM public.user_profiles WHERE user_id = %s", (uid,))
+        store.close()
