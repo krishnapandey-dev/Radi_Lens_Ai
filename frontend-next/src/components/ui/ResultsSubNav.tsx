@@ -8,7 +8,7 @@ export function ResultsSubNav({ analysisId }: { analysisId: string }) {
     { label: 'Explainability Workspace', to: base, match: pathname === base },
     { label: 'Lung Segmentation', to: `${base}/segmentation`, match: pathname.endsWith('/segmentation') },
     { label: 'Model Comparison', to: `${base}/comparison`, match: pathname.endsWith('/comparison') },
-    { label: 'Experimental Severity', to: `${base}/severity`, match: pathname.endsWith('/severity') },
+    { label: 'Severity', to: `${base}/severity`, match: pathname.endsWith('/severity') },
   ];
 
   return (

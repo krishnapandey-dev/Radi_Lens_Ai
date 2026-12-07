@@ -237,6 +237,57 @@ class SegmentationResult(BaseModel):
     error: str | None = None
 
 
+class UploadValidationDecision(BaseModel):
+    """Server-side automatic upload validation decision bound to exact SHA-256 digest."""
+
+    accepted: bool
+    review_status: Literal["auto_accepted", "auto_rejected"]
+    validation_source: Literal["auto_policy"] = "auto_policy"
+    method: str
+    policy_version: str
+    validated_sha256: str
+    user_message: str
+    reasons: list[str] = Field(default_factory=list)
+    checks: dict[str, Any] = Field(default_factory=dict)
+
+
+class RegionalLungAttribution(BaseModel):
+    """Numerical XAI attribution distribution across verified anatomical lung regions."""
+
+    status: Literal["success", "unavailable", "failed"] = "success"
+    model_id: str
+    technique: XAITechnique
+    explained_target_class: str
+    attribution_type: Literal["non_negative_activation", "signed_contribution"]
+    anatomical_orientation: str = (
+        "radiological_frontal (image_left=patient_right, image_right=patient_left)"
+    )
+    left_lung_contribution_fraction: float | None = None
+    right_lung_contribution_fraction: float | None = None
+    left_upper_contribution_fraction: float | None = None
+    left_lower_contribution_fraction: float | None = None
+    right_upper_contribution_fraction: float | None = None
+    right_lower_contribution_fraction: float | None = None
+    highest_attribution_region: str | None = None
+    inside_lung_fraction: float | None = None
+    outside_lung_fraction: float | None = None
+    combined_lung_attention_coverage: float | None = None
+    left_lung_attention_coverage: float | None = None
+    right_lung_attention_coverage: float | None = None
+    left_upper_attention_coverage: float | None = None
+    left_lower_attention_coverage: float | None = None
+    right_upper_attention_coverage: float | None = None
+    right_lower_attention_coverage: float | None = None
+    has_negative_evidence: bool = False
+    left_lung_negative_fraction: float | None = None
+    right_lung_negative_fraction: float | None = None
+    unavailable_reason: str | None = None
+    disclaimer: str = (
+        "Regional values measure AI model attribution contribution within anatomical lung masks, "
+        "not regional pneumonia probabilities or confirmed affected lung area."
+    )
+
+
 class ExplanationResult(BaseModel):
     """Structured XAI attribution result for one (model_id, technique) pair."""
 
@@ -263,6 +314,7 @@ class ExplanationResult(BaseModel):
     observed_region_coverage: float | None = None
     surrogate_fidelity: dict[str, float] | None = None
     quality_metrics: dict[str, Any] | None = None
+    regional_attribution: RegionalLungAttribution | None = None
     configuration: dict[str, Any] = Field(default_factory=dict)
     scientific_limitations: list[str] = Field(default_factory=list)
     attribution_disclaimer: str = (

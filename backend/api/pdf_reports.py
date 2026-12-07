@@ -16,6 +16,14 @@ from backend.api.schemas import AnalysisJobResponse, PatientRecord, ReportRecord
 from backend.api.storage import StoredArtifactRecord
 
 
+_MODEL_DISPLAY = {
+    "davit_tiny": "DaViT-Tiny",
+    "densenet121": "DenseNet121",
+    "resnet18": "ResNet18",
+    "vgg16": "VGG16",
+}
+
+
 def _safe_text(value: str | None) -> str:
     if not value:
         return "—"
@@ -214,17 +222,42 @@ def generate_analysis_pdf_report(
         story.append(Paragraph("No image artifacts were persisted or available for this analysis.", body_style))
 
     # Classifier Predictions Table
-    story.append(Paragraph("4. Model Outputs (Raw Uncalibrated Probabilities)", h2_style))
+    primary_mid = "davit_tiny" if "davit_tiny" in result.predictions else (next(iter(result.predictions), None))
+    primary_pred = result.predictions.get(primary_mid) if primary_mid else None
+    if primary_pred is not None:
+        story.append(Paragraph("4. Primary AI Assessment & Model Outputs", h2_style))
+        p_label = (
+            "Pneumonia suspected by AI"
+            if primary_pred.predicted_class == "PNEUMONIA"
+            else "No pneumonia detected by AI"
+            if primary_pred.predicted_class == "NORMAL"
+            else "Inconclusive AI assessment"
+        )
+        p_score_pct = f"{(primary_pred.pneumonia_probability or 0.0) * 100:.1f}%"
+        n_score_pct = f"{(primary_pred.normal_probability or 0.0) * 100:.1f}%"
+        story.append(
+            Paragraph(
+                f"Primary Assessment ({_safe_text(_MODEL_DISPLAY.get(primary_mid or '', primary_mid))}): "
+                f"<b>{_safe_text(p_label)}</b> &nbsp;|&nbsp; "
+                f"Pneumonia Model Score: <b>{p_score_pct}</b> &nbsp;|&nbsp; "
+                f"Normal-Class Score: <b>{n_score_pct}</b>",
+                body_style,
+            )
+        )
+        story.append(Spacer(1, 4))
+    else:
+        story.append(Paragraph("4. Model Outputs", h2_style))
+
     if result.predictions:
-        pred_rows = [["Model", "Class", "P(PNEUMONIA)", "P(NORMAL)", "Threshold", "Input Used", "Latency (ms)"]]
+        pred_rows = [["Model", "Assessment", "Pneumonia Score", "Normal Score", "Threshold", "Input Used", "Latency (ms)"]]
         for mid, pred in result.predictions.items():
             pred_rows.append(
                 [
-                    mid,
+                    _MODEL_DISPLAY.get(mid, mid),
                     pred.predicted_class or pred.status.upper(),
-                    f"{pred.pneumonia_probability:.4f}" if pred.pneumonia_probability is not None else "—",
-                    f"{pred.normal_probability:.4f}" if pred.normal_probability is not None else "—",
-                    f"{pred.applied_threshold:.2f} ({pred.threshold_source or 'default'})"
+                    f"{pred.pneumonia_probability * 100:.1f}%" if pred.pneumonia_probability is not None else "—",
+                    f"{pred.normal_probability * 100:.1f}%" if pred.normal_probability is not None else "—",
+                    f"{pred.applied_threshold * 100:.0f}%"
                     if pred.applied_threshold is not None
                     else "—",
                     pred.actual_input_used,
@@ -250,42 +283,83 @@ def generate_analysis_pdf_report(
     else:
         story.append(Paragraph("No classifier predictions executed for this analysis.", body_style))
 
-    # Comparison & Experimental Proxy
+    # Comparison & Regional / Severity Summary
     if result.comparison is not None:
         story.append(Paragraph("5. Multi-Model Comparison Summary", h2_style))
         comp = result.comparison
         spread = (
-            f"[{comp.pneumonia_probability_min:.4f}, {comp.pneumonia_probability_max:.4f}]"
+            f"[{comp.pneumonia_probability_min * 100:.1f}%, {comp.pneumonia_probability_max * 100:.1f}%]"
             if comp.pneumonia_probability_min is not None and comp.pneumonia_probability_max is not None
             else "Unavailable"
         )
+        pneu_votes = comp.vote_counts.get("PNEUMONIA", 0)
+        norm_votes = comp.vote_counts.get("NORMAL", 0)
+        if comp.unanimous_agreement:
+            agree_label = f"Unanimous Agreement ({pneu_votes} Pneumonia, {norm_votes} Normal)"
+        elif pneu_votes == norm_votes and pneu_votes > 0:
+            agree_label = f"{pneu_votes}–{norm_votes} Model Split (Models Disagreed)"
+        else:
+            agree_label = f"Partial Disagreement ({pneu_votes} Pneumonia, {norm_votes} Normal)"
         story.append(
             Paragraph(
-                f"Unanimous Agreement: <b>{comp.unanimous_agreement}</b> &nbsp;|&nbsp; "
-                f"Consensus Vote: {_safe_text(comp.consensus_prediction)} &nbsp;|&nbsp; "
-                f"P(PNEUMONIA) Range: {spread}",
+                f"Model Agreement: <b>{_safe_text(agree_label)}</b> &nbsp;|&nbsp; "
+                f"Score Range: {spread}",
                 body_style,
             )
         )
         story.append(Paragraph(_safe_text(comp.note), body_style))
 
-    story.append(Paragraph("6. Experimental Attribution Coverage & Provenance", h2_style))
+    story.append(Paragraph("6. Regional Lung Attention & Severity Summary", h2_style))
     sev = result.severity
+    rale_str = (
+        f"{sev.rale_inspired_score_out_of_16:.1f} / 16 (Experimental)"
+        if sev and sev.rale_inspired_score_out_of_16 is not None
+        else "Unavailable (requires measured quadrant opacity extent and density)"
+    )
+    sev_cat = (
+        sev.severity_category
+        if sev and sev.severity_category and sev.severity_category != "UNAVAILABLE_EXPERIMENTAL"
+        else "Unavailable (automated pneumonia severity grading is not clinically validated)"
+    )
+    story.append(
+        Paragraph(
+            f"RALE Score: <b>{_safe_text(rale_str)}</b> &nbsp;|&nbsp; "
+            f"Pneumonia Severity: <b>{_safe_text(sev_cat)}</b>",
+            body_style,
+        )
+    )
+
+    reg_exp = next(
+        (
+            e
+            for e in result.explanations
+            if e.model_id == primary_mid and e.regional_attribution and e.regional_attribution.status == "success"
+        ),
+        next((e for e in result.explanations if e.regional_attribution and e.regional_attribution.status == "success"), None),
+    )
+    if reg_exp and reg_exp.regional_attribution:
+        reg = reg_exp.regional_attribution
+        story.append(
+            Paragraph(
+                f"Regional AI Attention ({_safe_text(_MODEL_DISPLAY.get(reg.model_id, reg.model_id))} · "
+                f"{_safe_text(reg.technique.value.upper())} · Target: {_safe_text(reg.explained_target_class)}): "
+                f"Left Lung <b>{(reg.left_lung_contribution_fraction or 0.0) * 100:.1f}%</b> "
+                f"(Upper {(reg.left_upper_contribution_fraction or 0.0) * 100:.1f}%, Lower {(reg.left_lower_contribution_fraction or 0.0) * 100:.1f}%), "
+                f"Right Lung <b>{(reg.right_lung_contribution_fraction or 0.0) * 100:.1f}%</b> "
+                f"(Upper {(reg.right_upper_contribution_fraction or 0.0) * 100:.1f}%, Lower {(reg.right_lower_contribution_fraction or 0.0) * 100:.1f}%). "
+                f"Highest-attribution region: <b>{_safe_text(reg.highest_attribution_region)}</b>. "
+                f"Inside lung masks: <b>{(reg.inside_lung_fraction or 0.0) * 100:.1f}%</b> vs Outside: <b>{(reg.outside_lung_fraction or 0.0) * 100:.1f}%</b>.",
+                body_style,
+            )
+        )
+        story.append(Paragraph(_safe_text(reg.disclaimer), body_style))
+
     if sev and sev.attribution_proxy is not None:
         proxy = sev.attribution_proxy
         story.append(
             Paragraph(
-                f"Attribution lung coverage proxy: <b>{proxy.attribution_lung_coverage_fraction * 100:.2f}%</b> "
-                f"(model={_safe_text(proxy.model_id)}, technique={_safe_text(proxy.technique.value)}, "
-                f"target={_safe_text(proxy.target_class)}, threshold={proxy.threshold:.2f}). "
-                f"{_safe_text(proxy.disclaimer)}",
-                body_style,
-            )
-        )
-    else:
-        story.append(
-            Paragraph(
-                "Experimental attribution coverage proxy: Unavailable (clinical severity / RALE scoring: Not Validated).",
+                f"Combined Lung Attention Coverage: <b>{proxy.attribution_lung_coverage_fraction * 100:.1f}%</b> "
+                f"({_safe_text(_MODEL_DISPLAY.get(proxy.model_id, proxy.model_id))} · {_safe_text(proxy.technique.value.upper())} · target={_safe_text(proxy.target_class)}).",
                 body_style,
             )
         )
