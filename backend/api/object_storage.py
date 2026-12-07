@@ -71,9 +71,10 @@ def build_artifact_key(user_id: str, analysis_id: str, artifact_id: str, filenam
     )
 
 
-def build_report_key(user_id: str, report_id: str) -> str:
+def build_report_key(user_id: str, report_id: str, *, version: str | None = None) -> str:
+    suffix = f"_{_safe_segment(version)}" if version else ""
     return validate_object_key(
-        f"users/{_safe_segment(user_id)}/reports/{_safe_segment(report_id)}.pdf"
+        f"users/{_safe_segment(user_id)}/reports/{_safe_segment(report_id)}{suffix}.pdf"
     )
 
 
@@ -361,3 +362,46 @@ class StorageQuotaManager:
                     self._reserved_by_user.pop(user_id, None)
                 else:
                     self._reserved_by_user[user_id] = cur
+
+
+def safe_delete_object_or_enqueue(
+    store: Any,
+    storage: ObjectStorage,
+    key: str,
+    *,
+    reason: str,
+) -> bool:
+    """Attempt object deletion immediately; enqueue for recovery if deletion fails."""
+    try:
+        storage.delete_object(key)
+        return True
+    except Exception as exc:
+        logger.warning("Object delete failed (%s) for key %s; enqueuing recovery: %s", reason, key, exc)
+        if hasattr(store, "enqueue_object_deletion"):
+            try:
+                store.enqueue_object_deletion(key, reason=reason, last_error=str(exc))
+            except Exception as q_exc:
+                logger.warning("Failed to enqueue object deletion for %s: %s", key, q_exc)
+        return False
+
+
+def drain_pending_object_deletions(
+    store: Any,
+    storage: ObjectStorage,
+    *,
+    limit: int = 25,
+) -> int:
+    """Retry queued object deletions and resolve those that succeed."""
+    if not hasattr(store, "list_pending_object_deletions"):
+        return 0
+    resolved = 0
+    for item in store.list_pending_object_deletions(limit=limit):
+        deletion_id = item["deletion_id"]
+        storage_key = item["storage_key"]
+        try:
+            storage.delete_object(storage_key)
+            store.mark_object_deletion_resolved(deletion_id)
+            resolved += 1
+        except Exception as exc:
+            store.record_object_deletion_attempt(deletion_id, error=str(exc))
+    return resolved

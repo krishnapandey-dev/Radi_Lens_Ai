@@ -1,3 +1,4 @@
+import { useQuery } from '@tanstack/react-query';
 import { AlertCircle, ArrowRight, ChevronDown } from 'lucide-react';
 import { Link, useNavigate } from 'react-router-dom';
 import { AppShell } from '../../components/ui/AppShell';
@@ -5,6 +6,7 @@ import { StudioStepper } from '../../components/ui/StudioStepper';
 import { useStudio } from '../../context/StudioContext';
 import { CLASSIFIERS, ENGINE_LIMITS, XAI_METHODS } from '../../mocks/mockData';
 import { validateAnalysisRequest, validateStudioPrerequisites } from '../../services/analysisService';
+import { fetchCapabilities, fetchModels } from '../../services/apiClient';
 import type { AnalysisMode } from '../../types/radiology';
 
 const MODE_CARDS: Array<{
@@ -40,7 +42,6 @@ export function StudioConfigurePage() {
     linkageMode,
     selectedPatientId,
     newPatientAlias,
-    patients,
     config,
     setConfig,
     setModePreset,
@@ -48,18 +49,39 @@ export function StudioConfigurePage() {
     toggleExplanation,
   } = useStudio();
 
+  const capabilitiesQuery = useQuery({
+    queryKey: ['capabilities'],
+    queryFn: ({ signal }) => fetchCapabilities(signal),
+    staleTime: 60_000,
+  });
+
+  const modelsQuery = useQuery({
+    queryKey: ['models'],
+    queryFn: ({ signal }) => fetchModels(signal),
+    staleTime: 60_000,
+  });
+
+  const serverMaxCombos =
+    typeof capabilitiesQuery.data?.limits?.max_explanation_combinations === 'number'
+      ? capabilitiesQuery.data.limits.max_explanation_combinations
+      : ENGINE_LIMITS.maxExplanationCombinations;
+  const serverModes = capabilitiesQuery.data?.modes ?? ['quick', 'detailed', 'comparative'];
+  const serverModels = capabilitiesQuery.data?.models ?? ['resnet18', 'densenet121', 'vgg16', 'davit_tiny'];
+  const serverXai = capabilitiesQuery.data?.xai_methods ?? ['gradcam', 'gradcam_plus', 'lime', 'shap'];
+  const modelMetaById = new Map((modelsQuery.data ?? []).map((m) => [m.model_id, m]));
+
   const validation = validateAnalysisRequest(config);
   const prereqs = validateStudioPrerequisites({
     upload,
     linkageMode,
     selectedPatientId,
     newPatientAlias,
-    patients,
+    patients: selectedPatientId ? [{ id: selectedPatientId }] : [],
     config,
   });
   const selectedModels = validation.selectedModels;
   const comboCount = validation.combinationCount;
-  const comboWithinLimit = comboCount <= ENGINE_LIMITS.maxExplanationCombinations;
+  const comboWithinLimit = comboCount <= serverMaxCombos;
 
   const proxyAllowed =
     config.mode !== 'quick' && config.run_segmentation && config.explanations.length > 0;
@@ -88,12 +110,14 @@ export function StudioConfigurePage() {
         <div className="grid grid-cols-1 md:grid-cols-3 gap-md" role="radiogroup" aria-label="Analysis mode">
           {MODE_CARDS.map((card) => {
             const active = config.mode === card.id;
+            const supported = serverModes.includes(card.id);
             return (
               <button
                 key={card.id}
                 type="button"
                 role="radio"
                 aria-checked={active}
+                disabled={!supported}
                 onClick={() => setModePreset(card.id)}
                 className={`text-left rounded-md p-md flex flex-col gap-xs transition-colors ${
                   active
@@ -133,28 +157,43 @@ export function StudioConfigurePage() {
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-sm">
               {CLASSIFIERS.map((model) => {
                 const checked = selectedModels.includes(model.id);
+                const liveMeta = modelMetaById.get(model.id);
+                const available =
+                  serverModels.includes(model.id) &&
+                  (liveMeta ? liveMeta.checkpoint_available : true);
                 return (
                   <label
                     key={model.id}
-                    className={`p-sm rounded-sm border cursor-pointer flex items-start gap-xs ${
-                      checked
-                        ? 'border-primary bg-primary-container/20'
-                        : 'border-outline bg-surface hover:border-primary'
+                    className={`p-sm rounded-sm border flex items-start gap-xs ${
+                      !available
+                        ? 'border-outline bg-surface-muted/60 opacity-60 cursor-not-allowed'
+                        : checked
+                          ? 'border-primary bg-primary-container/20 cursor-pointer'
+                          : 'border-outline bg-surface hover:border-primary cursor-pointer'
                     }`}
                   >
                     <input
                       type={config.mode === 'comparative' ? 'checkbox' : 'radio'}
                       name="classifier-selection"
                       checked={checked}
+                      disabled={!available}
                       onChange={() => toggleModel(model.id)}
                       className="mt-micro rounded-xs text-primary focus:ring-primary"
                     />
                     <div>
                       <div className="flex items-center gap-xs">
-                        <span className="font-title text-title-md text-on-surface">{model.name}</span>
+                        <span className="font-title text-title-md text-on-surface">
+                          {liveMeta?.display_name ?? model.name}
+                        </span>
                         <span className="font-mono text-mono-sm text-primary">{model.id}</span>
                       </div>
-                      <p className="font-body text-body-sm text-on-surface-variant">{model.architecture}</p>
+                      <p className="font-body text-body-sm text-on-surface-variant">
+                        {liveMeta
+                          ? liveMeta.checkpoint_available
+                            ? `${liveMeta.architecture_label ?? model.architecture} · v${liveMeta.model_version}`
+                            : 'Checkpoint unavailable on server'
+                          : model.architecture}
+                      </p>
                     </div>
                   </label>
                 );
@@ -172,7 +211,8 @@ export function StudioConfigurePage() {
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-sm">
               {XAI_METHODS.map((tech) => {
                 const checked = config.explanations.includes(tech.id);
-                const disabledInQuick = config.mode === 'quick' && !tech.supportedInQuick;
+                const serverSupported = serverXai.includes(tech.id);
+                const disabledInQuick = (config.mode === 'quick' && !tech.supportedInQuick) || !serverSupported;
                 return (
                   <label
                     key={tech.id}
@@ -219,13 +259,13 @@ export function StudioConfigurePage() {
                     : 'bg-error-container text-on-error-container'
                 }`}
               >
-                {comboCount} / {ENGINE_LIMITS.maxExplanationCombinations} max
+                {comboCount} / {serverMaxCombos} max
               </span>
             </div>
             <p className="font-body text-body-sm text-on-surface-variant tabular-nums">
               {selectedModels.length} model{selectedModels.length === 1 ? '' : 's'} ×{' '}
               {config.explanations.length} explanation{config.explanations.length === 1 ? '' : 's'} ={' '}
-              {comboCount} combinations (server default limit: {ENGINE_LIMITS.maxExplanationCombinations}).
+              {comboCount} combinations (server limit: {serverMaxCombos}).
             </p>
             {!validation.valid && (
               <div className="p-sm rounded-sm bg-error-container text-on-error-container space-y-micro" role="alert">

@@ -29,6 +29,7 @@ from backend.api.object_storage import (
     StorageQuotaManager,
     build_report_key,
     build_upload_key,
+    safe_delete_object_or_enqueue,
 )
 from backend.api.pdf_reports import generate_analysis_pdf_report
 from backend.api.schemas import (
@@ -405,16 +406,19 @@ async def create_upload(
                 height=validation.encoded_height or 0,
                 size_bytes=validation.file_size_bytes or len(raw_bytes),
                 sha256=sha256,
+                content_type=media_type,
                 review_status="pending_review",
             )
             try:
                 store.save_upload(current_user.user_id, record)
             except Exception:
-                # Roll back stored binary if metadata persistence fails
-                try:
-                    storage.delete_object(object_key)
-                except Exception:
-                    pass
+                # Roll back stored binary (or enqueue recovery if delete fails)
+                safe_delete_object_or_enqueue(
+                    store,
+                    storage,
+                    object_key,
+                    reason="upload_metadata_rollback",
+                )
                 raise
     except StorageQuotaExceededError as exc:
         raise HTTPException(
@@ -504,11 +508,67 @@ def delete_upload(
     try:
         storage.delete_object(str(removed.stored_path))
     except ObjectStorageError as exc:
+        safe_delete_object_or_enqueue(
+            store,
+            storage,
+            str(removed.stored_path),
+            reason="upload_delete",
+        )
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=f"Upload metadata deleted, but object removal failed: {sanitize_error_message(exc, 'upload_delete')}",
         ) from exc
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get(
+    "/operator/uploads/pending",
+    response_model=list[PublicUploadResponse],
+    tags=["Operator Review"],
+)
+def list_pending_uploads_for_review(
+    request: Request,
+    limit: int = Query(default=25, ge=1, le=50),
+    _reviewer: AuthenticatedUser = Depends(require_trusted_reviewer),
+    settings: ApiSettings = Depends(get_api_settings),
+) -> list[PublicUploadResponse]:
+    store = _get_store(request)
+    return [u.to_public(settings.api_prefix) for u in store.list_pending_uploads_for_review(limit=limit)]
+
+
+@router.get(
+    "/operator/uploads/{upload_id}/image",
+    tags=["Operator Review"],
+)
+def get_pending_upload_image_for_review(
+    upload_id: str,
+    request: Request,
+    _reviewer: AuthenticatedUser = Depends(require_trusted_reviewer),
+) -> StreamingResponse:
+    store = _get_store(request)
+    storage = _get_storage(request)
+    record = store.get_pending_upload_for_review(upload_id)
+    if record is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Pending upload '{upload_id}' was not found.",
+        )
+    media_type = "image/jpeg" if record.detected_format == "JPEG" else "image/png"
+    try:
+        return StreamingResponse(
+            storage.iter_stream(str(record.stored_path)),
+            media_type=media_type,
+        )
+    except ObjectNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Stored upload image object is missing.",
+        ) from exc
+    except ObjectStorageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=sanitize_error_message(exc, "operator_upload_read"),
+        ) from exc
 
 
 @router.post(
@@ -934,7 +994,14 @@ def _generate_and_store_pdf(
     job: AnalysisJobResponse,
     existing: StoredReportRecord | None = None,
 ) -> StoredReportRecord:
-    report_key = build_report_key(user_id, report_id)
+    existing_is_ready = existing is not None and existing.report.status == "ready"
+    previous_file_path = str(existing.file_path) if existing is not None else None
+    report_key = build_report_key(
+        user_id,
+        report_id,
+        version=uuid.uuid4().hex[:8] if existing_is_ready else None,
+    )
+    uploaded_new_object = False
     now = datetime.now(timezone.utc).isoformat()
     patient = store.get_patient(user_id, job.patient_id) if job.patient_id else None
     stored_artifacts = store.get_artifacts(user_id, job.analysis_id)
@@ -1001,27 +1068,44 @@ def _generate_and_store_pdf(
                 uploaded_size = storage.put_file(
                     report_key, pdf_tmp_path, content_type="application/pdf"
                 )
+                uploaded_new_object = True
+                try:
+                    if existing is not None:
+                        updated = store.update_report(
+                            user_id,
+                            report_id,
+                            status="ready",
+                            error=None,
+                            file_path=Path(report_key),
+                            size_bytes=uploaded_size,
+                        )
+                        assert updated is not None
+                        stored = updated
+                    else:
+                        stored = StoredReportRecord(
+                            report=record_meta,
+                            file_path=Path(report_key),
+                            user_id=user_id,
+                            storage_provider=storage.provider_name,
+                            size_bytes=uploaded_size,
+                        )
+                        store.save_report(user_id, stored)
+                except Exception:
+                    safe_delete_object_or_enqueue(
+                        store,
+                        storage,
+                        report_key,
+                        reason="report_metadata_rollback",
+                    )
+                    raise
 
-        if existing is not None:
-            updated = store.update_report(
-                user_id,
-                report_id,
-                status="ready",
-                error=None,
-                file_path=Path(report_key),
-                size_bytes=uploaded_size,
+        if existing_is_ready and previous_file_path and previous_file_path != report_key:
+            safe_delete_object_or_enqueue(
+                store,
+                storage,
+                previous_file_path,
+                reason="report_regeneration_cleanup",
             )
-            assert updated is not None
-            stored = updated
-        else:
-            stored = StoredReportRecord(
-                report=record_meta,
-                file_path=Path(report_key),
-                user_id=user_id,
-                storage_provider=storage.provider_name,
-                size_bytes=uploaded_size,
-            )
-            store.save_report(user_id, stored)
 
         if store.get_settings(user_id).notify_report_ready:
             store.add_notification(
@@ -1045,7 +1129,20 @@ def _generate_and_store_pdf(
             detail=str(exc),
         ) from exc
     except Exception as exc:
+        if uploaded_new_object:
+            safe_delete_object_or_enqueue(
+                store,
+                storage,
+                report_key,
+                reason="report_failure_cleanup",
+            )
         err = sanitize_error_message(exc, "pdf_generation")
+        if existing_is_ready:
+            # Never clobber or lose a previously valid report on failed regeneration
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Report regeneration failed; previous valid report preserved: {err}",
+            ) from exc
         if existing is not None:
             store.update_report(user_id, report_id, status="failed", error=err, file_path=Path(report_key))
         else:
@@ -1247,6 +1344,12 @@ def delete_report(
         if removed.report.status == "ready":
             storage.delete_object(str(removed.file_path))
     except ObjectStorageError as exc:
+        safe_delete_object_or_enqueue(
+            store,
+            storage,
+            str(removed.file_path),
+            reason="report_delete",
+        )
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=f"Report metadata deleted, but object removal failed: {sanitize_error_message(exc, 'report_delete')}",

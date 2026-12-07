@@ -1,4 +1,4 @@
-import { createContext, useContext, useRef, useState, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   DEFAULT_ACCOUNT_SETTINGS,
   DEMO_ANALYSES,
@@ -14,27 +14,40 @@ import type {
   ModelId,
   NotificationItem,
   ReportRecord,
+  ReviewStatus,
   XAITechnique,
 } from '../types/radiology';
+import { useAuth } from './AuthContext';
 
 export type PatientLinkageMode = 'standalone' | 'existing' | 'new';
 
 export interface UploadedImageState {
-  sourceType: 'demo' | 'file' | 'rejected_demo';
+  sourceType: 'demo' | 'file' | 'rejected_demo' | 'empty';
+  uploadId: string | null;
   fileName: string;
   format: 'JPEG' | 'PNG' | 'UNSUPPORTED';
   sizeBytes: number;
   width: number;
   height: number;
   previewUrl: string | null;
+  imageUrl: string | null;
   validationError: string | null;
+  sha256: string | null;
   sha256Preview: string;
+  reviewStatus: ReviewStatus | null;
+  reviewedSha256: string | null;
+  reviewerNote: string | null;
+  isUploading: boolean;
+  uploadError: string | null;
   reviewerAcknowledged: boolean;
 }
 
 interface StudioContextValue {
   upload: UploadedImageState;
   setUpload: React.Dispatch<React.SetStateAction<UploadedImageState>>;
+  resetUpload: () => void;
+  activeJobId: string | null;
+  setActiveJobId: React.Dispatch<React.SetStateAction<string | null>>;
   linkageMode: PatientLinkageMode;
   setLinkageMode: React.Dispatch<React.SetStateAction<PatientLinkageMode>>;
   selectedPatientId: string;
@@ -67,17 +80,25 @@ interface StudioContextValue {
   toggleExplanation: (tech: XAITechnique) => void;
 }
 
-const DEFAULT_UPLOAD: UploadedImageState = {
-  sourceType: 'demo',
-  fileName: 'cxr_frontal_pa_demo.png',
+export const EMPTY_UPLOAD: UploadedImageState = {
+  sourceType: 'empty',
+  uploadId: null,
+  fileName: '',
   format: 'PNG',
-  sizeBytes: 5_054_464,
-  width: 2048,
-  height: 2048,
+  sizeBytes: 0,
+  width: 0,
+  height: 0,
   previewUrl: null,
+  imageUrl: null,
   validationError: null,
-  sha256Preview: 'sha256:9f4a...c21e',
-  reviewerAcknowledged: true,
+  sha256: null,
+  sha256Preview: '',
+  reviewStatus: null,
+  reviewedSha256: null,
+  reviewerNote: null,
+  isUploading: false,
+  uploadError: null,
+  reviewerAcknowledged: false,
 };
 
 const DEFAULT_CONFIG: AnalysisRequest = {
@@ -96,9 +117,11 @@ const DEFAULT_CONFIG: AnalysisRequest = {
 const StudioContext = createContext<StudioContextValue | null>(null);
 
 export function StudioProvider({ children }: { children: ReactNode }) {
-  const [upload, setUpload] = useState<UploadedImageState>(DEFAULT_UPLOAD);
-  const [linkageMode, setLinkageMode] = useState<PatientLinkageMode>('existing');
-  const [selectedPatientId, setSelectedPatientId] = useState('PT-0492');
+  const { user } = useAuth();
+  const [upload, setUpload] = useState<UploadedImageState>(EMPTY_UPLOAD);
+  const [activeJobId, setActiveJobId] = useState<string | null>(null);
+  const [linkageMode, setLinkageMode] = useState<PatientLinkageMode>('standalone');
+  const [selectedPatientId, setSelectedPatientId] = useState('');
   const [newPatientAlias, setNewPatientAlias] = useState('PT-0501');
   const [newPatientAgeBand, setNewPatientAgeBand] = useState('40–49');
   const [config, setConfig] = useState<AnalysisRequest>(DEFAULT_CONFIG);
@@ -108,6 +131,25 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const [notifications, setNotifications] = useState<NotificationItem[]>(MOCK_NOTIFICATIONS);
   const [accountSettings, setAccountSettings] = useState<AccountSettingsState>(DEFAULT_ACCOUNT_SETTINGS);
   const reportSeqRef = useRef(905);
+  const prevUserIdRef = useRef<string | null>(null);
+
+  const resetUpload = () => {
+    setUpload((prev) => {
+      if (prev.previewUrl) URL.revokeObjectURL(prev.previewUrl);
+      return EMPTY_UPLOAD;
+    });
+  };
+
+  useEffect(() => {
+    const nextUid = user?.id ?? null;
+    if (prevUserIdRef.current !== null && prevUserIdRef.current !== nextUid) {
+      resetUpload();
+      setActiveJobId(null);
+      setSelectedPatientId('');
+      setLinkageMode('standalone');
+    }
+    prevUserIdRef.current = nextUid;
+  }, [user?.id]);
 
   const unreadCount = notifications.filter((n) => !n.read).length;
 
@@ -347,6 +389,9 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       value={{
         upload,
         setUpload,
+        resetUpload,
+        activeJobId,
+        setActiveJobId,
         linkageMode,
         setLinkageMode,
         selectedPatientId,

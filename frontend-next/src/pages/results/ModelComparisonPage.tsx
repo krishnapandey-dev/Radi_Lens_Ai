@@ -1,18 +1,29 @@
+import { Loader2 } from 'lucide-react';
 import { useParams } from 'react-router-dom';
 import { Bar, BarChart, CartesianGrid, Cell, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { AppShell } from '../../components/ui/AppShell';
 import { RecordNotFoundState } from '../../components/ui/RecordNotFoundState';
 import { ResultsSubNav } from '../../components/ui/ResultsSubNav';
 import { StatusBadge } from '../../components/ui/StatusBadge';
-import { useStudio } from '../../context/StudioContext';
+import { useAnalysisWithArtifacts } from '../../hooks/useAnalysisQuery';
 import type { ModelPrediction } from '../../types/radiology';
 
 export function ModelComparisonPage() {
   const { analysisId = '' } = useParams();
-  const { analyses } = useStudio();
-  const analysis = analysisId ? analyses[analysisId] : undefined;
+  const { job, result, isLoading, error } = useAnalysisWithArtifacts(analysisId);
 
-  if (!analysis) {
+  if (isLoading) {
+    return (
+      <AppShell breadcrumbs={[{ label: 'RadiLens', to: '/dashboard' }, { label: 'Model Comparison' }]}>
+        <div className="bg-surface-card border border-outline rounded-md p-xl flex items-center justify-center gap-sm text-on-surface-variant">
+          <Loader2 className="w-5 h-5 animate-spin text-primary" aria-hidden="true" />
+          <span>Loading model comparison for {analysisId}...</span>
+        </div>
+      </AppShell>
+    );
+  }
+
+  if (!job || !result || error?.status === 404) {
     return (
       <RecordNotFoundState
         recordType="Analysis"
@@ -22,8 +33,9 @@ export function ModelComparisonPage() {
       />
     );
   }
-  const predictions = Object.values(analysis.predictions).filter(
-    (p): p is ModelPrediction => Boolean(p)
+
+  const predictions = Object.values(result.predictions).filter(
+    (p): p is ModelPrediction => Boolean(p),
   );
 
   const chartData = predictions.map((p) => ({
@@ -34,25 +46,29 @@ export function ModelComparisonPage() {
 
   const pneuVotes = predictions.filter((p) => p.predicted_class === 'PNEUMONIA').length;
   const normVotes = predictions.filter((p) => p.predicted_class === 'NORMAL').length;
-  const minScore = predictions.length > 0 ? Math.min(...predictions.map((p) => p.pneumonia_probability ?? 0)) : 0;
-  const maxScore = predictions.length > 0 ? Math.max(...predictions.map((p) => p.pneumonia_probability ?? 0)) : 0;
+  const minScore =
+    result.comparison?.pneumonia_probability_min ??
+    (predictions.length > 0 ? Math.min(...predictions.map((p) => p.pneumonia_probability ?? 0)) : 0);
+  const maxScore =
+    result.comparison?.pneumonia_probability_max ??
+    (predictions.length > 0 ? Math.max(...predictions.map((p) => p.pneumonia_probability ?? 0)) : 0);
 
   return (
     <AppShell
       breadcrumbs={[
         { label: 'RadiLens', to: '/dashboard' },
-        { label: analysis.request_id, to: `/results/${analysis.request_id}` },
+        { label: job.analysis_id, to: `/results/${job.analysis_id}` },
         { label: 'Model Comparison' },
       ]}
     >
       <div>
         <h1 className="font-headline text-headline-lg text-on-surface">Multi-Model Comparison</h1>
         <p className="font-body text-body-sm text-on-surface-variant">
-          Compare raw classifier outputs across up to four architectures (Illustrative Demo Data). Majority agreement is an analytical observation, not clinical consensus.
+          Compare raw classifier outputs returned by the backend. Majority agreement is an analytical observation, not clinical consensus.
         </p>
       </div>
 
-      <ResultsSubNav analysisId={analysis.request_id} />
+      <ResultsSubNav analysisId={job.analysis_id} />
 
       <section className="grid grid-cols-1 sm:grid-cols-3 gap-md">
         <article className="bg-surface-card border border-outline rounded-md p-md shadow-sm">
@@ -60,12 +76,13 @@ export function ModelComparisonPage() {
           <span className="font-title text-title-lg text-on-surface">
             {predictions.length <= 1
               ? 'Single-Model Run'
-              : pneuVotes === 0 || normVotes === 0
+              : result.comparison?.unanimous_agreement
                 ? 'Unanimous Agreement'
                 : 'Partial Disagreement'}
           </span>
           <p className="font-body text-body-sm text-on-surface-variant mt-micro tabular-nums">
-            {pneuVotes} PNEUMONIA · {normVotes} NORMAL ({predictions.length} model{predictions.length === 1 ? '' : 's'})
+            {pneuVotes} PNEUMONIA · {normVotes} NORMAL ({predictions.length} model
+            {predictions.length === 1 ? '' : 's'})
           </p>
         </article>
         <article className="bg-surface-card border border-outline rounded-md p-md shadow-sm">
@@ -81,7 +98,7 @@ export function ModelComparisonPage() {
           <span className="font-label text-label-md text-text-muted block">Note on Consensus</span>
           <span className="font-title text-title-md text-on-surface">No Weighted Ensemble</span>
           <p className="font-body text-body-sm text-on-surface-variant mt-micro">
-            Raw model outputs only; no unverified ensemble accuracy claimed.
+            {result.comparison?.note || 'Raw model outputs only; no unverified ensemble accuracy claimed.'}
           </p>
         </article>
       </section>
@@ -99,7 +116,10 @@ export function ModelComparisonPage() {
               <Tooltip contentStyle={{ borderRadius: '8px', borderColor: '#E2E8F0', fontSize: '12px' }} />
               <Bar dataKey="score" name="P(PNEUMONIA)" radius={[0, 4, 4, 0]} maxBarSize={26}>
                 {chartData.map((entry) => (
-                  <Cell key={entry.model} fill={entry.predicted === 'PNEUMONIA' ? '#DC2626' : '#0D9488'} />
+                  <Cell
+                    key={entry.model}
+                    fill={entry.predicted === 'PNEUMONIA' ? '#DC2626' : '#0369A1'}
+                  />
                 ))}
               </Bar>
             </BarChart>
@@ -107,49 +127,53 @@ export function ModelComparisonPage() {
         </div>
       </section>
 
-      <section className="bg-surface-card border border-outline rounded-md shadow-sm overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse">
-            <thead className="bg-surface-muted border-b border-outline">
-              <tr>
-                <th scope="col" className="px-md py-sm font-label text-label-md text-on-surface-variant">Model</th>
-                <th scope="col" className="px-md py-sm font-label text-label-md text-on-surface-variant">Predicted Class</th>
-                <th scope="col" className="px-md py-sm font-label text-label-md text-on-surface-variant">Pneumonia Score</th>
-                <th scope="col" className="px-md py-sm font-label text-label-md text-on-surface-variant">Normal Score</th>
-                <th scope="col" className="px-md py-sm font-label text-label-md text-on-surface-variant">Threshold</th>
-                <th scope="col" className="px-md py-sm font-label text-label-md text-on-surface-variant">Latency</th>
-                <th scope="col" className="px-md py-sm font-label text-label-md text-on-surface-variant">Input Used</th>
-                <th scope="col" className="px-md py-sm font-label text-label-md text-on-surface-variant">Status</th>
+      <section className="bg-surface-card border border-outline rounded-md shadow-sm overflow-x-auto">
+        <table className="w-full text-left border-collapse">
+          <thead>
+            <tr className="border-b border-outline bg-surface font-label text-label-md text-text-muted">
+              <th className="py-sm px-md">Model ID</th>
+              <th className="py-sm px-md">Architecture</th>
+              <th className="py-sm px-md">Predicted Class</th>
+              <th className="py-sm px-md">P(PNEUMONIA)</th>
+              <th className="py-sm px-md">P(NORMAL)</th>
+              <th className="py-sm px-md">Threshold</th>
+              <th className="py-sm px-md">Latency</th>
+              <th className="py-sm px-md">Status</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-outline font-body text-body-sm">
+            {predictions.map((p) => (
+              <tr key={p.model_id} className="hover:bg-surface-muted/40">
+                <td className="py-sm px-md font-mono text-mono-sm text-on-surface">{p.model_id}</td>
+                <td className="py-sm px-md text-on-surface">{p.architecture}</td>
+                <td className="py-sm px-md">
+                  <StatusBadge
+                    tone={p.predicted_class === 'PNEUMONIA' ? 'error' : 'success'}
+                    label={p.predicted_class ?? 'Unavailable'}
+                  />
+                </td>
+                <td className="py-sm px-md tabular-nums font-medium text-on-surface">
+                  {p.pneumonia_probability?.toFixed(3) ?? 'N/A'}
+                </td>
+                <td className="py-sm px-md tabular-nums text-on-surface-variant">
+                  {p.normal_probability?.toFixed(3) ?? 'N/A'}
+                </td>
+                <td className="py-sm px-md tabular-nums text-on-surface-variant">
+                  {p.applied_threshold?.toFixed(2) ?? '0.50'}
+                </td>
+                <td className="py-sm px-md tabular-nums text-on-surface-variant">
+                  {p.latency_ms?.toFixed(1) ?? 0} ms
+                </td>
+                <td className="py-sm px-md">
+                  <StatusBadge
+                    tone={p.status === 'success' ? 'success' : 'error'}
+                    label={p.status}
+                  />
+                </td>
               </tr>
-            </thead>
-            <tbody className="divide-y divide-outline font-body text-body-sm">
-              {predictions.map((pred) => (
-                <tr key={pred.model_id}>
-                  <td className="px-md py-sm font-mono text-mono-sm text-on-surface">{pred.model_id}</td>
-                  <td className="px-md py-sm">
-                    <span
-                      className={`px-xs py-micro rounded-full font-label text-label-md ${
-                        pred.predicted_class === 'PNEUMONIA'
-                          ? 'bg-error-container text-on-error-container'
-                          : 'bg-success-container text-on-success-container'
-                      }`}
-                    >
-                      {pred.predicted_class}
-                    </span>
-                  </td>
-                  <td className="px-md py-sm tabular-nums">{pred.pneumonia_probability?.toFixed(3)}</td>
-                  <td className="px-md py-sm tabular-nums">{pred.normal_probability?.toFixed(3)}</td>
-                  <td className="px-md py-sm tabular-nums">{pred.applied_threshold?.toFixed(2) ?? '0.50'}</td>
-                  <td className="px-md py-sm tabular-nums">{pred.latency_ms ?? 0} ms</td>
-                  <td className="px-md py-sm capitalize">{pred.actual_input_used.replace('_', ' ')}</td>
-                  <td className="px-md py-sm">
-                    <StatusBadge tone="success" label="Completed" />
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+            ))}
+          </tbody>
+        </table>
       </section>
     </AppShell>
   );

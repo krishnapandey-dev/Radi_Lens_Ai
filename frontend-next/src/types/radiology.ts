@@ -206,9 +206,9 @@ export interface AnalysisResponse {
   total_latency_ms: number;
   errors: string[];
   warnings: string[];
-  /** Frontend metadata for demo labeling and patient linkage. */
-  demo_label: 'Illustrative Demo Output';
-  patient_id: string | null;
+  /** Optional frontend metadata for demo labeling and patient linkage. */
+  demo_label?: 'Illustrative Demo Output' | string;
+  patient_id?: string | null;
   image_preview_url?: string;
 }
 
@@ -281,4 +281,163 @@ export interface XAIMethodInfo {
   attributionType: 'non_negative_activation' | 'signed_contribution';
   summary: string;
   supportedInQuick: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// FastAPI Phase 5.1 Live Backend Contracts
+// ---------------------------------------------------------------------------
+
+export type JobStatus = 'queued' | 'running' | 'completed' | 'partial_success' | 'failed';
+export type ReviewStatus = 'pending_review' | 'approved' | 'rejected';
+
+export interface HealthResponse {
+  status: 'ok' | 'degraded';
+  service: string;
+  version: string;
+  device: string;
+  queue_depth: number;
+  max_queue_depth: number;
+  worker_alive: boolean;
+  models_registered: number;
+  persistence_mode: 'in_memory_development_only' | 'postgresql';
+  storage_provider: 'r2' | 'local';
+}
+
+export interface ModelMetadataItem {
+  model_id: string;
+  display_name: string;
+  architecture_label?: string | null;
+  checkpoint_available: boolean;
+  expected_sha256: string;
+  default_threshold: number;
+  model_version: string;
+  preprocessing: PreprocessingSpec;
+  timm_model_name?: string | null;
+  parameter_count?: number | null;
+  input_size?: number | null;
+  metadata_source: string;
+}
+
+export interface CapabilitiesResponse {
+  modes: AnalysisMode[];
+  models: ModelId[];
+  xai_methods: XAITechnique[];
+  limits: Record<string, number | boolean>;
+}
+
+export interface PublicUploadResponse {
+  upload_id: string;
+  original_filename: string;
+  detected_format: string;
+  width: number;
+  height: number;
+  size_bytes: number;
+  sha256: string;
+  review_status: ReviewStatus;
+  reviewed_sha256: string | null;
+  reviewer_note: string | null;
+  created_at: string;
+  image_url: string;
+}
+
+export interface OperatorReviewRequest {
+  decision: 'approved' | 'rejected';
+  expected_sha256: string;
+  note?: string | null;
+}
+
+export interface AnalysisSubmitRequest {
+  upload_id: string;
+  patient_id?: string | null;
+  mode: AnalysisMode;
+  model_ids?: ModelId[] | null;
+  primary_model_id: ModelId;
+  explanations: XAITechnique[];
+  run_segmentation: boolean;
+  use_lung_focused_input: boolean;
+  target_class_index?: 0 | 1 | null;
+  save_artifacts: boolean;
+  compute_attribution_proxy: boolean;
+  attribution_proxy_threshold: number;
+  lime_num_samples?: number | null;
+  lime_batch_size?: number | null;
+  shap_max_evals?: number | null;
+  shap_batch_size?: number | null;
+}
+
+export interface AnalysisJobResponse {
+  analysis_id: string;
+  upload_id: string;
+  patient_id: string | null;
+  job_status: JobStatus;
+  submitted_at: string;
+  started_at: string | null;
+  completed_at: string | null;
+  request_config: Record<string, unknown>;
+  error: string | null;
+  result: AnalysisResponse | null;
+}
+
+export interface PaginatedAnalysesResponse {
+  items: AnalysisJobResponse[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export type ArtifactKind =
+  | 'normalized_image'
+  | 'segmentation_combined_mask'
+  | 'segmentation_left_mask'
+  | 'segmentation_right_mask'
+  | 'segmentation_lung_focused'
+  | 'segmentation_overlay'
+  | 'xai_heatmap'
+  | 'xai_overlay'
+  | 'xai_positive_overlay'
+  | 'xai_negative_overlay';
+
+export interface ArtifactItem {
+  artifact_id: string;
+  analysis_id: string;
+  kind: ArtifactKind;
+  label: string;
+  model_id: string | null;
+  technique: string | null;
+  target_class: string | null;
+  media_type: string;
+  url: string;
+}
+
+export interface ArtifactManifestResponse {
+  analysis_id: string;
+  artifacts: ArtifactItem[];
+}
+
+export interface BackendPatientRecord {
+  patient_id: string;
+  age_band: string;
+  sex: 'F' | 'M' | 'Unspecified';
+  cohort: string | null;
+  notes: string;
+  status: PatientStatus;
+  created_at: string;
+  updated_at: string;
+  analysis_count: number;
+}
+
+export interface PatientCreateRequest {
+  patient_id: string;
+  age_band?: string;
+  sex?: 'F' | 'M' | 'Unspecified';
+  cohort?: string | null;
+  notes?: string;
+  status?: PatientStatus;
+}
+
+export interface PaginatedPatientsResponse {
+  items: BackendPatientRecord[];
+  total: number;
+  limit: number;
+  offset: number;
 }

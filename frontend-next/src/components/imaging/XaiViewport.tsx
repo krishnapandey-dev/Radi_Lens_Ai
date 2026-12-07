@@ -124,6 +124,8 @@ export function AttributionOverlayGraphic({
 
 export function XaiViewport({
   imagePreviewUrl,
+  xaiOverlayUrl,
+  realMode = false,
   availableModels,
   selectedModel,
   onSelectModel,
@@ -133,6 +135,8 @@ export function XaiViewport({
   targetClass,
 }: {
   imagePreviewUrl?: string | null;
+  xaiOverlayUrl?: string | null;
+  realMode?: boolean;
   availableModels: ModelId[];
   selectedModel: ModelId;
   onSelectModel: (m: ModelId) => void;
@@ -321,6 +325,10 @@ export function XaiViewport({
                     className="w-full h-full object-contain"
                     draggable={false}
                   />
+                ) : realMode ? (
+                  <div className="w-full h-full flex items-center justify-center text-body-sm text-outline-strong p-md text-center">
+                    Base radiograph unavailable
+                  </div>
                 ) : (
                   <ChestRadiographGraphic />
                 )}
@@ -340,19 +348,47 @@ export function XaiViewport({
               className="relative aspect-square rounded-sm overflow-hidden border border-on-surface-variant/30 bg-viewer-canvas flex items-center justify-center select-none"
             >
               <div className="relative w-full h-full transition-transform duration-state-change" style={transformStyle}>
-                {imagePreviewUrl ? (
-                  <img
-                    src={imagePreviewUrl}
-                    alt="Radiograph with attribution overlay"
-                    className="w-full h-full object-contain"
-                    draggable={false}
-                  />
+                {realMode ? (
+                  xaiOverlayUrl ? (
+                    <>
+                      {imagePreviewUrl && (
+                        <img
+                          src={imagePreviewUrl}
+                          alt="Base radiograph"
+                          className="w-full h-full object-contain"
+                          draggable={false}
+                        />
+                      )}
+                      <img
+                        src={xaiOverlayUrl}
+                        alt={`${activeTech} explanation artifact`}
+                        className="absolute inset-0 w-full h-full object-contain pointer-events-none"
+                        style={{ opacity: opacity / 100 }}
+                        draggable={false}
+                      />
+                    </>
+                  ) : (
+                    <div className="w-full h-full flex items-center justify-center text-body-sm text-outline-strong p-md text-center">
+                      No {activeTech} artifact saved for this model/technique.
+                    </div>
+                  )
                 ) : (
-                  <ChestRadiographGraphic />
+                  <>
+                    {imagePreviewUrl ? (
+                      <img
+                        src={imagePreviewUrl}
+                        alt="Radiograph with attribution overlay"
+                        className="w-full h-full object-contain"
+                        draggable={false}
+                      />
+                    ) : (
+                      <ChestRadiographGraphic />
+                    )}
+                    <div className="absolute inset-0">
+                      <AttributionOverlayGraphic technique={activeTech} opacity={opacity} />
+                    </div>
+                  </>
                 )}
-                <div className="absolute inset-0">
-                  <AttributionOverlayGraphic technique={activeTech} opacity={opacity} />
-                </div>
               </div>
             </div>
             <span className="font-label text-label-md text-primary-container text-center">
@@ -361,7 +397,7 @@ export function XaiViewport({
                 : activeTech === 'gradcam_plus'
                   ? 'Grad-CAM++'
                   : activeTech.toUpperCase()}{' '}
-              Overlay · Target: {targetClass} (Demo)
+              Overlay · Target: {targetClass}{realMode ? '' : ' (Demo)'}
             </span>
           </div>
         </div>
