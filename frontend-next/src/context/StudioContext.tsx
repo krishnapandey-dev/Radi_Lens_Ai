@@ -25,6 +25,9 @@ export interface UploadedImageState {
   reviewStatus: ReviewStatus | null;
   reviewedSha256: string | null;
   reviewerNote: string | null;
+  validationSource?: 'auto_policy' | 'human_reviewer' | 'pending';
+  validationMethod?: string | null;
+  validationPolicyVersion?: string | null;
   isUploading: boolean;
   uploadError: string | null;
   reviewerAcknowledged: boolean;
@@ -73,6 +76,9 @@ export const EMPTY_UPLOAD: UploadedImageState = {
   reviewStatus: null,
   reviewedSha256: null,
   reviewerNote: null,
+  validationSource: 'pending',
+  validationMethod: null,
+  validationPolicyVersion: null,
   isUploading: false,
   uploadError: null,
   reviewerAcknowledged: false,

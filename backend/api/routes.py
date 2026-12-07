@@ -853,10 +853,20 @@ def submit_analysis(
     if upload.review_status not in ("auto_accepted", "approved") or upload.reviewed_sha256 != upload.sha256:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail=(
-                "This image has not passed chest X-ray suitability validation for its exact file digest."
-            ),
+            detail="This image has not passed chest X-ray validation for its exact file digest.",
         )
+    if upload.review_status == "auto_accepted":
+        expected_method = getattr(pipeline, "AUTO_VALIDATION_METHOD", "cxr_auto_validation_v1")
+        expected_policy = getattr(pipeline, "AUTO_VALIDATION_POLICY_VERSION", "2026-12-08.v1")
+        if (
+            upload.validation_source != "auto_policy"
+            or upload.validation_method != expected_method
+            or upload.validation_policy_version != expected_policy
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="This image's automatic validation record is incomplete or outdated. Please re-upload the image.",
+            )
 
     normalized_patient_id: str | None = None
     if payload.patient_id is not None:

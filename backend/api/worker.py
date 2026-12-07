@@ -193,9 +193,26 @@ class InferenceWorker:
             if upload.review_status not in ("auto_accepted", "approved") or upload.reviewed_sha256 != upload.sha256:
                 self._record_failure(
                     task,
-                    "Upload has not passed suitability validation for its exact SHA-256 digest.",
+                    "This image has not passed chest X-ray validation for its exact file digest.",
                 )
                 return
+
+            is_human_approved = upload.review_status == "approved"
+            is_auto_accepted = False
+            if upload.review_status == "auto_accepted":
+                expected_method = getattr(self._pipeline, "AUTO_VALIDATION_METHOD", "cxr_auto_validation_v1")
+                expected_policy = getattr(self._pipeline, "AUTO_VALIDATION_POLICY_VERSION", "2026-12-08.v1")
+                if (
+                    upload.validation_source != "auto_policy"
+                    or upload.validation_method != expected_method
+                    or upload.validation_policy_version != expected_policy
+                ):
+                    self._record_failure(
+                        task,
+                        "This image's automatic validation record is incomplete or outdated. Please re-upload the image.",
+                    )
+                    return
+                is_auto_accepted = True
 
             try:
                 verified_bytes = self._storage.get_bytes(str(upload.stored_path))
@@ -227,14 +244,17 @@ class InferenceWorker:
                     explanations_completed=x_done,
                 )
 
+            sig_params = inspect.signature(self._pipeline.analyze).parameters
             analyze_kwargs: dict[str, Any] = {
                 "request": task.request,
-                "trusted_reviewed_input": True,
+                "trusted_reviewed_input": is_human_approved,
             }
-            if "progress_callback" in inspect.signature(self._pipeline.analyze).parameters:
+            if "auto_validated_input" in sig_params:
+                analyze_kwargs["auto_validated_input"] = is_auto_accepted
+            if "progress_callback" in sig_params:
                 analyze_kwargs["progress_callback"] = _on_progress
 
-            # Trusted server-side orchestration is the sole caller permitted to pass trusted_reviewed_input=True.
+            # Trusted server-side orchestration passes distinct flags for human-reviewed vs auto-validated inputs.
             raw_result: AnalysisResponse = self._pipeline.analyze(
                 verified_bytes,
                 **analyze_kwargs,
