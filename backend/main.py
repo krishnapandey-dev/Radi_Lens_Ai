@@ -3,27 +3,33 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import logging
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from jwt import PyJWKClient
 import uvicorn
 
 from backend.api.config import ApiSettings
+from backend.api.postgres_store import PostgresStateStore
 from backend.api.routes import router as api_v1_router
 from backend.api.schemas import ApiErrorResponse
-from backend.api.storage import InMemoryStateStore
+from backend.api.storage import InMemoryStateStore, StateRepository
 from backend.api.worker import InferenceWorker
 from backend.config import EngineConfig, get_default_config
 from backend.ml.pipeline import RadiLensPipeline
 from backend.ml.security import sanitize_error_message
 
+logger = logging.getLogger("radilens.api.main")
+
 
 def create_app(
     *,
     pipeline: Any | None = None,
+    store: StateRepository | None = None,
     api_settings: ApiSettings | None = None,
     engine_config: EngineConfig | None = None,
 ) -> FastAPI:
@@ -34,23 +40,43 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         active_pipeline = pipeline if pipeline is not None else RadiLensPipeline(config=cfg)
-        store = InMemoryStateStore()
-        worker = InferenceWorker(pipeline=active_pipeline, store=store, settings=settings)
+        if store is not None:
+            active_store: StateRepository = store
+        elif settings.database_url:
+            active_store = PostgresStateStore(
+                settings.database_url,
+                api_prefix=settings.api_prefix,
+            )
+        else:
+            active_store = InMemoryStateStore()
+
+        reconciled = active_store.reconcile_interrupted_jobs()
+        if reconciled:
+            logger.warning("Reconciled %d interrupted job(s) to failed on startup.", reconciled)
+
+        worker = InferenceWorker(pipeline=active_pipeline, store=active_store, settings=settings)
         app.state.api_settings = settings
         app.state.pipeline = active_pipeline
-        app.state.store = store
+        app.state.store = active_store
         app.state.worker = worker
+        app.state.jwks_client = (
+            PyJWKClient(settings.effective_jwks_url)
+            if settings.effective_jwks_url
+            else None
+        )
         try:
             yield
         finally:
             worker.shutdown(wait=True)
+            if store is None:
+                active_store.close()
 
     app = FastAPI(
         title=settings.service_name,
         version=settings.service_version,
         description=(
-            "Local research REST API exposing the RadiLens V2 chest radiograph inference "
-            "and explainability pipeline."
+            "RadiLens V2 chest radiograph inference, explainability, and user-isolated "
+            "research workspace REST API."
         ),
         lifespan=lifespan,
     )

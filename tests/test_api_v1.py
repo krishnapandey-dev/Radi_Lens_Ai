@@ -135,6 +135,7 @@ def _build_client(tmp_path: Path, *, max_bytes: int = 25 * 1024 * 1024, behavior
         max_image_bytes=max_bytes,
     )
     settings = ApiSettings(
+        enable_local_operator_mode=True,
         operator_token="test-operator-secret",
         uploads_dir=tmp_path / "private_uploads",
         max_queued_jobs=2,

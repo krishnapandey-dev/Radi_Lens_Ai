@@ -1,10 +1,12 @@
-import { CheckCircle2, Circle, Eye, EyeOff } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Circle, Eye, EyeOff } from 'lucide-react';
 import { useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, Navigate, useNavigate } from 'react-router-dom';
 import { AuthShell } from '../../components/ui/AuthShell';
+import { useAuth } from '../../context/AuthContext';
 
 export function CreateAccountPage() {
   const navigate = useNavigate();
+  const { configured, googleOAuthEnabled, session, signUpWithEmail, signInWithGoogle } = useAuth();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -12,11 +14,17 @@ export function CreateAccountPage() {
   const [showConfirm, setShowConfirm] = useState(false);
   const [emailError, setEmailError] = useState<string | null>(null);
   const [confirmError, setConfirmError] = useState<string | null>(null);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  if (session) {
+    return <Navigate to="/dashboard" replace />;
+  }
 
   const hasMinLength = password.length >= 8;
   const hasUpperAndNumber = /[A-Z]/.test(password) && /[0-9]/.test(password);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     let ok = true;
     if (!email.trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
@@ -30,15 +38,29 @@ export function CreateAccountPage() {
       setConfirmError(
         password !== confirmPassword
           ? 'Passwords do not match.'
-          : 'Password must satisfy the length and character requirements.'
+          : 'Password must satisfy the length and character requirements.',
       );
       ok = false;
     } else {
       setConfirmError(null);
     }
 
-    if (ok) {
-      navigate('/auth/verify-email', { state: { email } });
+    if (!ok) return;
+
+    setSubmitting(true);
+    setSubmitError(null);
+    const res = await signUpWithEmail(email.trim(), password);
+    setSubmitting(false);
+
+    if (res.error) {
+      setSubmitError(res.error);
+      return;
+    }
+
+    if (res.requiresEmailConfirmation) {
+      navigate('/auth/verify-email', { state: { email: email.trim() } });
+    } else {
+      navigate('/onboarding');
     }
   };
 
@@ -46,18 +68,47 @@ export function CreateAccountPage() {
     <AuthShell footerText="Individual accounts only · No team or billing setup required">
       <div className="bg-surface-card border border-outline rounded-md p-lg sm:p-xl shadow-sm flex flex-col gap-lg">
         <div>
-          <h1 className="font-headline text-headline-md text-on-surface mb-micro">Create your research account</h1>
+          <h1 className="font-headline text-headline-md text-on-surface mb-micro">
+            Create your research account
+          </h1>
           <p className="font-body text-body-sm text-on-surface-variant">
             Free individual accounts for chest X-ray explainability research.
           </p>
         </div>
 
+        {!configured && (
+          <div
+            className="p-sm rounded-sm bg-warning-container text-on-warning-container border border-warning/30 font-body text-body-sm"
+            role="status"
+          >
+            Supabase Auth is not configured in this environment. Set <code className="font-mono text-mono-sm">VITE_SUPABASE_URL</code> and <code className="font-mono text-mono-sm">VITE_SUPABASE_PUBLISHABLE_KEY</code> to register.
+          </div>
+        )}
+
+        {submitError && (
+          <div
+            className="p-sm rounded-sm bg-error-container text-on-error-container border border-error/30 flex items-start gap-xs font-body text-body-sm"
+            role="alert"
+          >
+            <AlertCircle className="w-[18px] h-[18px] mt-micro shrink-0" aria-hidden="true" />
+            <span>{submitError}</span>
+          </div>
+        )}
+
         <button
           type="button"
-          onClick={() => navigate('/auth/verify-email')}
-          className="w-full min-h-10 px-md py-xs rounded-sm bg-surface-card text-on-surface border border-outline hover:bg-surface-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary flex items-center justify-center gap-sm font-label text-label-lg transition-colors duration-state-change"
+          disabled={!googleOAuthEnabled || submitting}
+          onClick={async () => {
+            const res = await signInWithGoogle();
+            if (res.error) setSubmitError(res.error);
+          }}
+          className="w-full min-h-10 px-md py-xs rounded-sm bg-surface-card text-on-surface border border-outline hover:bg-surface-muted disabled:opacity-55 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary flex items-center justify-center gap-sm font-label text-label-lg transition-colors duration-state-change"
         >
-          <span>Continue with Google (Prototype)</span>
+          <span>
+            {googleOAuthEnabled
+              ? 'Continue with Google'
+              : 'Continue with Google (Unavailable)'}
+          </span>
         </button>
 
         <div className="relative flex items-center">
@@ -154,9 +205,10 @@ export function CreateAccountPage() {
 
           <button
             type="submit"
-            className="w-full min-h-10 px-md py-xs rounded-sm bg-primary text-on-primary font-label text-label-lg hover:bg-primary-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 transition-colors duration-state-change"
+            disabled={submitting || !configured}
+            className="w-full min-h-10 px-md py-xs rounded-sm bg-primary text-on-primary font-label text-label-lg hover:bg-primary-hover disabled:opacity-55 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 transition-colors duration-state-change"
           >
-            Create Account
+            {submitting ? 'Creating Account…' : 'Create Account'}
           </button>
         </form>
 

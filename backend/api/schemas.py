@@ -39,7 +39,30 @@ class HealthResponse(BaseModel):
     max_queue_depth: int
     worker_alive: bool
     models_registered: int
-    persistence_mode: Literal["in_memory_development_only"] = "in_memory_development_only"
+    persistence_mode: Literal["in_memory_development_only", "postgresql"] = "in_memory_development_only"
+
+
+class AuthMeResponse(BaseModel):
+    """Authenticated researcher profile and server-verified reviewer status."""
+
+    user_id: str
+    email: str
+    display_name: str
+    institution: str
+    research_role: str
+    is_reviewer: bool
+    onboarded_at: str | None = None
+    auth_source: Literal["supabase_jwt", "local_operator"]
+
+
+class OnboardingRequest(BaseModel):
+    """Research onboarding completion; cannot modify server-assigned reviewer status."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    display_name: str = Field(..., min_length=1, max_length=120)
+    institution: str = Field(default="", max_length=160)
+    research_role: str = Field(default="", max_length=120)
 
 
 class ModelMetadataItem(BaseModel):
@@ -327,7 +350,7 @@ class SettingsState(BaseModel):
     notify_disagreement: bool
     notify_report_ready: bool
     persistence_note: str = (
-        "Development-only in-memory settings; persistent accounts belong to Phase 4."
+        "Persisted in PostgreSQL when DATABASE_URL is configured; development-only in-memory otherwise."
     )
 
     @model_validator(mode="after")
@@ -416,7 +439,7 @@ class StorageUsageResponse(BaseModel):
     report_files: int
     report_bytes: int
     total_bytes: int
-    persistence_mode: Literal["in_memory_development_only"] = "in_memory_development_only"
+    persistence_mode: Literal["in_memory_development_only", "postgresql"] = "in_memory_development_only"
     persistence_warning: str = (
-        "Metadata (patients, jobs, reports, notifications, settings) is stored in memory and resets on server restart."
+        "Owner-scoped binary file metrics; metadata persistence depends on active repository backend."
     )
