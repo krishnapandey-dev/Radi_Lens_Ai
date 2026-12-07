@@ -18,10 +18,11 @@ import {
   Settings,
   X,
 } from 'lucide-react';
+import { useQuery } from '@tanstack/react-query';
 import { useState, type ReactNode } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
-import { useStudio } from '../../context/StudioContext';
+import { listBackendNotifications } from '../../services/apiClient';
 import { LogoMark } from './LogoMark';
 
 export interface BreadcrumbItem {
@@ -58,13 +59,20 @@ export function AppShell({
 }) {
   const { pathname } = useLocation();
   const navigate = useNavigate();
-  const { profile, signOut } = useAuth();
-  const { unreadCount, accountSettings } = useStudio();
+  const { user, profile, signOut } = useAuth();
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
 
-  const displayName = profile?.display_name || accountSettings.displayName;
+  const notifQuery = useQuery({
+    queryKey: ['notifications', user?.id, 'badge'],
+    queryFn: ({ signal }) => listBackendNotifications({ limit: 1, offset: 0, signal }),
+    enabled: Boolean(user?.id),
+    staleTime: 30_000,
+  });
+
+  const unreadCount = notifQuery.data?.unread_count ?? 0;
+  const displayName = profile?.display_name || profile?.email || 'Researcher';
   const initials =
     displayName
       .replace(/^Dr\.\s*/i, '')
@@ -89,14 +97,17 @@ export function AppShell({
 
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const q = searchQuery.trim().toUpperCase();
-    if (!q) return;
-    if (q.startsWith('ANL-')) {
-      navigate(`/results/${q}`);
+    const raw = searchQuery.trim();
+    const q = raw.toUpperCase();
+    if (!raw) return;
+    if (q.startsWith('ANL-') || q.startsWith('ANL_')) {
+      navigate(`/results/${encodeURIComponent(raw)}`);
     } else if (q.startsWith('PT-')) {
-      navigate(`/patients/${q}`);
+      navigate(`/patients/${encodeURIComponent(q)}`);
+    } else if (q.startsWith('RPT-') || q.startsWith('RPT_')) {
+      navigate(`/reports/${encodeURIComponent(raw)}/preview`);
     } else {
-      navigate('/history');
+      navigate(`/history?q=${encodeURIComponent(raw)}`);
     }
   };
 

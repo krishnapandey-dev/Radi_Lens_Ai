@@ -16,6 +16,7 @@ export function useAnalysisWithArtifacts(analysisId: string | undefined) {
       return failureCount < 2;
     },
     refetchInterval: (query) => {
+      if (query.state.error) return false;
       const status = query.state.data?.job_status;
       if (status === 'queued' || status === 'running') {
         return 1500;

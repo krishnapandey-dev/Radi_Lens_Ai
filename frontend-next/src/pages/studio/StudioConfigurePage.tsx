@@ -61,13 +61,14 @@ export function StudioConfigurePage() {
     staleTime: 60_000,
   });
 
+  const capabilitiesReady = Boolean(capabilitiesQuery.data && modelsQuery.data);
   const serverMaxCombos =
     typeof capabilitiesQuery.data?.limits?.max_explanation_combinations === 'number'
       ? capabilitiesQuery.data.limits.max_explanation_combinations
       : ENGINE_LIMITS.maxExplanationCombinations;
-  const serverModes = capabilitiesQuery.data?.modes ?? ['quick', 'detailed', 'comparative'];
-  const serverModels = capabilitiesQuery.data?.models ?? ['resnet18', 'densenet121', 'vgg16', 'davit_tiny'];
-  const serverXai = capabilitiesQuery.data?.xai_methods ?? ['gradcam', 'gradcam_plus', 'lime', 'shap'];
+  const serverModes = capabilitiesQuery.data?.modes ?? [];
+  const serverModels = capabilitiesQuery.data?.models ?? [];
+  const serverXai = capabilitiesQuery.data?.xai_methods ?? [];
   const modelMetaById = new Map((modelsQuery.data ?? []).map((m) => [m.model_id, m]));
 
   const validation = validateAnalysisRequest(config);
@@ -102,6 +103,21 @@ export function StudioConfigurePage() {
           </p>
         </div>
         <StudioStepper currentStep={2} />
+        {(capabilitiesQuery.isError || modelsQuery.isError) && (
+          <div className="p-sm rounded-sm bg-error-container text-on-error-container text-body-sm flex items-center justify-between gap-sm">
+            <span>Unable to load live server capabilities and model availability. Configuration is locked until backend metadata loads.</span>
+            <button
+              type="button"
+              onClick={() => {
+                void capabilitiesQuery.refetch();
+                void modelsQuery.refetch();
+              }}
+              className="px-sm py-micro rounded-sm border border-on-error-container/40 font-label text-label-md"
+            >
+              Retry
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Mode Selection */}
@@ -409,7 +425,7 @@ export function StudioConfigurePage() {
               </Link>
               <button
                 type="button"
-                disabled={!prereqs.valid}
+                disabled={!prereqs.valid || !capabilitiesReady || !comboWithinLimit}
                 onClick={() => {
                   if (prereqs.valid) navigate('/studio/review');
                 }}
