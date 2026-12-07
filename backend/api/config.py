@@ -1,10 +1,11 @@
-"""API configuration and local operator credential settings."""
+"""API configuration, Supabase verification settings, and local dev options."""
 
 from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 from backend.config import PROJECT_ROOT
 
@@ -20,6 +21,13 @@ def _parse_origins(raw: str | None) -> tuple[str, ...]:
     return tuple(item.strip() for item in raw.split(",") if item.strip())
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
 @dataclass(frozen=True)
 class ApiSettings:
     """Server-side configuration for the RadiLens FastAPI wrapper."""
@@ -29,9 +37,36 @@ class ApiSettings:
     cors_origins: tuple[str, ...] = field(
         default_factory=lambda: _parse_origins(os.getenv("RADILENS_CORS_ORIGINS"))
     )
+
+    # Authentication & database
+    auth_mode: Literal["supabase", "local_dev"] = field(
+        default_factory=lambda: os.getenv("RADILENS_AUTH_MODE", "supabase").strip().lower()  # type: ignore[arg-type]
+    )
+    enable_local_operator_mode: bool = field(
+        default_factory=lambda: _env_bool("RADILENS_ENABLE_LOCAL_OPERATOR_MODE", False)
+    )
     operator_token: str | None = field(
         default_factory=lambda: os.getenv("RADILENS_OPERATOR_TOKEN") or None
     )
+    supabase_url: str | None = field(
+        default_factory=lambda: (os.getenv("SUPABASE_URL") or "").rstrip("/") or None
+    )
+    supabase_jwt_issuer: str | None = field(
+        default_factory=lambda: (os.getenv("SUPABASE_JWT_ISSUER") or "").rstrip("/") or None
+    )
+    supabase_jwt_audience: str = field(
+        default_factory=lambda: os.getenv("SUPABASE_JWT_AUDIENCE", "authenticated")
+    )
+    supabase_jwks_url: str | None = field(
+        default_factory=lambda: os.getenv("SUPABASE_JWKS_URL") or None
+    )
+    supabase_jwt_secret: str | None = field(
+        default_factory=lambda: os.getenv("SUPABASE_JWT_SECRET") or None
+    )
+    database_url: str | None = field(
+        default_factory=lambda: os.getenv("DATABASE_URL") or None
+    )
+
     uploads_dir: Path = field(
         default_factory=lambda: Path(
             os.getenv("RADILENS_UPLOADS_DIR", str(PROJECT_ROOT / "outputs" / "private_uploads"))
@@ -47,4 +82,20 @@ class ApiSettings:
     )
     api_prefix: str = "/api/v1"
     service_name: str = "RadiLens Core AI API"
-    service_version: str = "3.1.0"
+    service_version: str = "4.1.0"
+
+    @property
+    def effective_issuer(self) -> str | None:
+        if self.supabase_jwt_issuer:
+            return self.supabase_jwt_issuer
+        if self.supabase_url:
+            return f"{self.supabase_url}/auth/v1"
+        return None
+
+    @property
+    def effective_jwks_url(self) -> str | None:
+        if self.supabase_jwks_url:
+            return self.supabase_jwks_url
+        if self.supabase_url:
+            return f"{self.supabase_url}/auth/v1/.well-known/jwks.json"
+        return None

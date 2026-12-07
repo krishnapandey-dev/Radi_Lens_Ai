@@ -1,4 +1,4 @@
-"""Replaceable development-only in-memory storage interface for all SaaS and AI records."""
+"""Replaceable StateRepository interface and development-only owner-scoped InMemoryStateStore."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from threading import RLock
 import uuid
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 from backend.api.schemas import (
     ActivityEventRecord,
@@ -35,6 +35,7 @@ class PatientConflictError(ValueError):
 @dataclass
 class StoredUploadRecord:
     upload_id: str
+    user_id: str
     original_filename: str
     stored_path: Path
     detected_format: str
@@ -42,6 +43,7 @@ class StoredUploadRecord:
     height: int
     size_bytes: int
     sha256: str
+    storage_provider: Literal["local", "r2"] = "local"
     review_status: ReviewStatus = "pending_review"
     reviewed_sha256: str | None = None
     reviewer_note: str | None = None
@@ -68,10 +70,13 @@ class StoredUploadRecord:
 class StoredArtifactRecord:
     item: ArtifactItem
     file_path: Path
+    storage_provider: Literal["local", "r2"] = "local"
+    size_bytes: int = 0
 
 
 @dataclass
 class _StoredPatient:
+    user_id: str
     patient_id: str
     age_band: str
     sex: Literal["F", "M", "Unspecified"]
@@ -86,25 +91,49 @@ class _StoredPatient:
 class StoredReportRecord:
     report: ReportRecord
     file_path: Path
+    user_id: str = ""
+    storage_provider: Literal["local", "r2"] = "local"
+    size_bytes: int = 0
 
 
 class StateRepository(Protocol):
-    """Small replaceable storage interface (in-memory for Phase 3; DB in Phase 4)."""
+    """Owner-scoped storage interface implemented by PostgresStateStore and InMemoryStateStore."""
 
-    def save_upload(self, record: StoredUploadRecord) -> None: ...
-    def get_upload(self, upload_id: str) -> StoredUploadRecord | None: ...
+    persistence_mode: Literal["in_memory_development_only", "postgresql"]
+
+    def close(self) -> None: ...
+    def ensure_user_profile(self, *, user_id: str, email: str) -> None: ...
+    def get_user_profile(self, user_id: str) -> dict[str, Any] | None: ...
+    def complete_onboarding(
+        self,
+        user_id: str,
+        *,
+        display_name: str,
+        institution: str,
+        research_role: str,
+    ) -> dict[str, Any]: ...
+    def is_authorized_reviewer(self, user_id: str) -> bool: ...
+    def grant_reviewer(self, user_id: str, *, granted_by: str, note: str | None = None) -> None: ...
+
+    def save_upload(self, user_id: str, record: StoredUploadRecord) -> None: ...
+    def get_upload(self, user_id: str, upload_id: str) -> StoredUploadRecord | None: ...
+    def list_uploads(self, user_id: str) -> list[StoredUploadRecord]: ...
     def set_upload_review(
         self,
         upload_id: str,
+        *,
+        reviewer_user_id: str,
         decision: ReviewStatus,
         expected_sha256: str,
         note: str | None,
     ) -> StoredUploadRecord | None: ...
-    def create_job(self, job: AnalysisJobResponse) -> None: ...
-    def get_job(self, analysis_id: str) -> AnalysisJobResponse | None: ...
-    def list_jobs(self) -> list[AnalysisJobResponse]: ...
+
+    def create_job(self, user_id: str, job: AnalysisJobResponse) -> None: ...
+    def get_job(self, user_id: str, analysis_id: str) -> AnalysisJobResponse | None: ...
+    def list_jobs(self, user_id: str) -> list[AnalysisJobResponse]: ...
     def update_job(
         self,
+        user_id: str,
         analysis_id: str,
         *,
         job_status: JobStatus | None = None,
@@ -113,35 +142,37 @@ class StateRepository(Protocol):
         error: str | None = None,
         result: AnalysisResponse | None = None,
     ) -> AnalysisJobResponse | None: ...
-    def save_artifacts(self, analysis_id: str, records: list[StoredArtifactRecord]) -> None: ...
-    def get_artifacts(self, analysis_id: str) -> list[StoredArtifactRecord]: ...
-    def get_artifact(self, analysis_id: str, artifact_id: str) -> StoredArtifactRecord | None: ...
+    def reconcile_interrupted_jobs(self) -> int: ...
 
-    # Patient management
-    def create_patient(self, payload: PatientCreateRequest) -> PatientRecord: ...
-    def get_patient(self, patient_id: str) -> PatientRecord | None: ...
-    def list_patients(self) -> list[PatientRecord]: ...
-    def update_patient(self, patient_id: str, patch: PatientUpdateRequest) -> PatientRecord | None: ...
-    def delete_patient(self, patient_id: str) -> bool: ...
+    def save_artifacts(self, user_id: str, analysis_id: str, records: list[StoredArtifactRecord]) -> None: ...
+    def get_artifacts(self, user_id: str, analysis_id: str) -> list[StoredArtifactRecord]: ...
+    def list_artifacts_for_user(self, user_id: str) -> list[StoredArtifactRecord]: ...
+    def get_artifact(self, user_id: str, analysis_id: str, artifact_id: str) -> StoredArtifactRecord | None: ...
 
-    # Reports
-    def save_report(self, record: StoredReportRecord) -> None: ...
-    def get_report(self, report_id: str) -> StoredReportRecord | None: ...
-    def find_ready_report_for_analysis(self, analysis_id: str) -> StoredReportRecord | None: ...
-    def list_reports(self) -> list[StoredReportRecord]: ...
+    def create_patient(self, user_id: str, payload: PatientCreateRequest) -> PatientRecord: ...
+    def get_patient(self, user_id: str, patient_id: str) -> PatientRecord | None: ...
+    def list_patients(self, user_id: str) -> list[PatientRecord]: ...
+    def update_patient(self, user_id: str, patient_id: str, patch: PatientUpdateRequest) -> PatientRecord | None: ...
+    def delete_patient(self, user_id: str, patient_id: str) -> bool: ...
+
+    def save_report(self, user_id: str, record: StoredReportRecord) -> None: ...
+    def get_report(self, user_id: str, report_id: str) -> StoredReportRecord | None: ...
+    def find_ready_report_for_analysis(self, user_id: str, analysis_id: str) -> StoredReportRecord | None: ...
+    def list_reports(self, user_id: str) -> list[StoredReportRecord]: ...
     def update_report(
         self,
+        user_id: str,
         report_id: str,
         *,
         status: ReportStatus | None = None,
         error: str | None = None,
         file_path: Path | None = None,
     ) -> StoredReportRecord | None: ...
-    def delete_report(self, report_id: str) -> StoredReportRecord | None: ...
+    def delete_report(self, user_id: str, report_id: str) -> StoredReportRecord | None: ...
 
-    # Notifications, Settings & Activity
     def add_notification(
         self,
+        user_id: str,
         *,
         kind: Literal["completed", "partial", "failed", "report", "patient"],
         title: str,
@@ -149,48 +180,126 @@ class StateRepository(Protocol):
         related_id: str | None = None,
         link_to: str | None = None,
     ) -> NotificationRecord: ...
-    def list_notifications(self) -> list[NotificationRecord]: ...
-    def set_notification_read(self, notification_id: str, read: bool) -> NotificationRecord | None: ...
-    def mark_all_notifications_read(self) -> int: ...
-    def get_settings(self) -> SettingsState: ...
-    def update_settings(self, patch: SettingsUpdateRequest) -> SettingsState: ...
+    def list_notifications(self, user_id: str) -> list[NotificationRecord]: ...
+    def set_notification_read(self, user_id: str, notification_id: str, read: bool) -> NotificationRecord | None: ...
+    def mark_all_notifications_read(self, user_id: str) -> int: ...
+
+    def get_settings(self, user_id: str) -> SettingsState: ...
+    def update_settings(self, user_id: str, patch: SettingsUpdateRequest) -> SettingsState: ...
+
     def add_activity(
         self,
+        user_id: str,
         *,
         event: str,
         context: str,
         status: Literal["Completed", "Saved", "Verified", "Failed"],
     ) -> ActivityEventRecord: ...
-    def list_activity(self) -> list[ActivityEventRecord]: ...
+    def list_activity(self, user_id: str) -> list[ActivityEventRecord]: ...
+
+
+def _default_settings(email: str = "researcher@radilens.local") -> SettingsState:
+    return SettingsState(
+        display_name="Research User",
+        email=email,
+        institution="Clinical Imaging Research Lab",
+        research_role="Radiology AI Investigator",
+        default_mode=AnalysisMode.COMPARATIVE,
+        preferred_model=ModelId.DENSENET121,
+        default_xai=XAITechnique.GRADCAM,
+        notify_analysis_complete=True,
+        notify_disagreement=True,
+        notify_report_ready=True,
+    )
 
 
 class InMemoryStateStore:
-    """Thread-safe in-memory repository shared across all Phase 3.2 endpoints."""
+    """Thread-safe owner-scoped in-memory repository for local dev and unit tests."""
+
+    persistence_mode: Literal["in_memory_development_only", "postgresql"] = "in_memory_development_only"
 
     def __init__(self) -> None:
         self._lock = RLock()
+        self._profiles: dict[str, dict[str, Any]] = {}
+        self._reviewers: set[str] = set()
         self._uploads: dict[str, StoredUploadRecord] = {}
-        self._jobs: dict[str, AnalysisJobResponse] = {}
-        self._artifacts: dict[str, dict[str, StoredArtifactRecord]] = {}
-        self._patients: dict[str, _StoredPatient] = {}
+        self._jobs: dict[str, tuple[str, AnalysisJobResponse]] = {}
+        self._artifacts: dict[tuple[str, str], dict[str, StoredArtifactRecord]] = {}
+        self._patients: dict[tuple[str, str], _StoredPatient] = {}
         self._reports: dict[str, StoredReportRecord] = {}
-        self._notifications: list[NotificationRecord] = []
-        self._activity: list[ActivityEventRecord] = []
-        self._settings = SettingsState(
-            display_name="Research Operator",
-            email="operator@radilens.local",
-            institution="Clinical Imaging Research Lab",
-            research_role="Radiology AI Investigator",
-            default_mode=AnalysisMode.COMPARATIVE,
-            preferred_model=ModelId.DENSENET121,
-            default_xai=XAITechnique.GRADCAM,
-            notify_analysis_complete=True,
-            notify_disagreement=True,
-            notify_report_ready=True,
-        )
+        self._notifications: dict[str, list[NotificationRecord]] = {}
+        self._activity: dict[str, list[ActivityEventRecord]] = {}
+        self._settings: dict[str, SettingsState] = {}
+
+    def close(self) -> None:
+        return None
+
+    def ensure_user_profile(self, *, user_id: str, email: str) -> None:
+        with self._lock:
+            if user_id not in self._profiles:
+                now = datetime.now(timezone.utc).isoformat()
+                self._profiles[user_id] = {
+                    "user_id": user_id,
+                    "email": email,
+                    "display_name": "Research Operator" if user_id == "local-operator" else email.split("@")[0],
+                    "institution": "",
+                    "research_role": "",
+                    "onboarded_at": now if user_id == "local-operator" else None,
+                    "created_at": now,
+                    "updated_at": now,
+                }
+            if user_id not in self._settings:
+                self._settings[user_id] = _default_settings(email=email)
+
+    def get_user_profile(self, user_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            prof = self._profiles.get(user_id)
+            return dict(prof) if prof else None
+
+    def complete_onboarding(
+        self,
+        user_id: str,
+        *,
+        display_name: str,
+        institution: str,
+        research_role: str,
+    ) -> dict[str, Any]:
+        with self._lock:
+            prof = self._profiles.get(user_id)
+            if prof is None:
+                self.ensure_user_profile(user_id=user_id, email=f"{user_id}@users.radilens.local")
+                prof = self._profiles[user_id]
+            now = datetime.now(timezone.utc).isoformat()
+            prof["display_name"] = display_name.strip()
+            prof["institution"] = institution.strip()
+            prof["research_role"] = research_role.strip()
+            prof["onboarded_at"] = prof.get("onboarded_at") or now
+            prof["updated_at"] = now
+            cur_settings = self._settings.get(user_id) or _default_settings(email=prof["email"])
+            self._settings[user_id] = cur_settings.model_copy(
+                update={
+                    "display_name": prof["display_name"],
+                    "institution": prof["institution"] or cur_settings.institution,
+                    "research_role": prof["research_role"] or cur_settings.research_role,
+                }
+            )
+            return dict(prof)
+
+    def is_authorized_reviewer(self, user_id: str) -> bool:
+        with self._lock:
+            return user_id in self._reviewers
+
+    def grant_reviewer(self, user_id: str, *, granted_by: str, note: str | None = None) -> None:
+        with self._lock:
+            del granted_by, note
+            self._reviewers.add(user_id)
 
     def _to_patient_record(self, raw: _StoredPatient) -> PatientRecord:
-        linked_count = sum(1 for j in self._jobs.values() if j.patient_id == raw.patient_id)
+        linked_count = sum(
+            1
+            for owner_id, job in self._jobs.values()
+            if owner_id == raw.user_id and job.patient_id == raw.patient_id
+        )
         return PatientRecord(
             patient_id=raw.patient_id,
             age_band=raw.age_band,
@@ -203,17 +312,27 @@ class InMemoryStateStore:
             analysis_count=linked_count,
         )
 
-    def save_upload(self, record: StoredUploadRecord) -> None:
+    def save_upload(self, user_id: str, record: StoredUploadRecord) -> None:
         with self._lock:
+            record.user_id = user_id
             self._uploads[record.upload_id] = record
 
-    def get_upload(self, upload_id: str) -> StoredUploadRecord | None:
+    def get_upload(self, user_id: str, upload_id: str) -> StoredUploadRecord | None:
         with self._lock:
-            return self._uploads.get(upload_id)
+            rec = self._uploads.get(upload_id)
+            if rec is None or rec.user_id != user_id:
+                return None
+            return rec
+
+    def list_uploads(self, user_id: str) -> list[StoredUploadRecord]:
+        with self._lock:
+            return [r for r in self._uploads.values() if r.user_id == user_id]
 
     def set_upload_review(
         self,
         upload_id: str,
+        *,
+        reviewer_user_id: str,
         decision: ReviewStatus,
         expected_sha256: str,
         note: str | None,
@@ -228,26 +347,32 @@ class InMemoryStateStore:
             rec.reviewed_sha256 = expected_sha256
             rec.reviewer_note = note
             self.add_activity(
-                event=f"Upload review recorded ({decision})",
+                rec.user_id,
+                event=f"Upload review recorded ({decision} by {reviewer_user_id})",
                 context=upload_id,
                 status="Verified" if decision == "approved" else "Failed",
             )
             return rec
 
-    def create_job(self, job: AnalysisJobResponse) -> None:
+    def create_job(self, user_id: str, job: AnalysisJobResponse) -> None:
         with self._lock:
-            self._jobs[job.analysis_id] = job
+            self._jobs[job.analysis_id] = (user_id, job)
 
-    def get_job(self, analysis_id: str) -> AnalysisJobResponse | None:
+    def get_job(self, user_id: str, analysis_id: str) -> AnalysisJobResponse | None:
         with self._lock:
-            return self._jobs.get(analysis_id)
+            entry = self._jobs.get(analysis_id)
+            if entry is None or entry[0] != user_id:
+                return None
+            return entry[1]
 
-    def list_jobs(self) -> list[AnalysisJobResponse]:
+    def list_jobs(self, user_id: str) -> list[AnalysisJobResponse]:
         with self._lock:
-            return sorted(self._jobs.values(), key=lambda j: j.submitted_at, reverse=True)
+            owned = [job for owner_id, job in self._jobs.values() if owner_id == user_id]
+            return sorted(owned, key=lambda j: j.submitted_at, reverse=True)
 
     def update_job(
         self,
+        user_id: str,
         analysis_id: str,
         *,
         job_status: JobStatus | None = None,
@@ -257,9 +382,10 @@ class InMemoryStateStore:
         result: AnalysisResponse | None = None,
     ) -> AnalysisJobResponse | None:
         with self._lock:
-            job = self._jobs.get(analysis_id)
-            if job is None:
+            entry = self._jobs.get(analysis_id)
+            if entry is None or entry[0] != user_id:
                 return None
+            job = entry[1]
             if job_status is not None:
                 job.job_status = job_status
             if started_at is not None:
@@ -272,26 +398,48 @@ class InMemoryStateStore:
                 job.result = result
             return job
 
-    def save_artifacts(self, analysis_id: str, records: list[StoredArtifactRecord]) -> None:
+    def reconcile_interrupted_jobs(self) -> int:
         with self._lock:
-            self._artifacts[analysis_id] = {r.item.artifact_id: r for r in records}
+            count = 0
+            now = datetime.now(timezone.utc).isoformat()
+            for _owner, job in self._jobs.values():
+                if job.job_status in ("queued", "running"):
+                    job.job_status = "failed"
+                    job.completed_at = now
+                    job.error = "Analysis interrupted by server restart before completion."
+                    count += 1
+            return count
 
-    def get_artifacts(self, analysis_id: str) -> list[StoredArtifactRecord]:
+    def save_artifacts(self, user_id: str, analysis_id: str, records: list[StoredArtifactRecord]) -> None:
         with self._lock:
-            return list(self._artifacts.get(analysis_id, {}).values())
+            self._artifacts[(user_id, analysis_id)] = {r.item.artifact_id: r for r in records}
 
-    def get_artifact(self, analysis_id: str, artifact_id: str) -> StoredArtifactRecord | None:
+    def get_artifacts(self, user_id: str, analysis_id: str) -> list[StoredArtifactRecord]:
         with self._lock:
-            return self._artifacts.get(analysis_id, {}).get(artifact_id)
+            return list(self._artifacts.get((user_id, analysis_id), {}).values())
 
-    def create_patient(self, payload: PatientCreateRequest) -> PatientRecord:
+    def list_artifacts_for_user(self, user_id: str) -> list[StoredArtifactRecord]:
         with self._lock:
-            if payload.patient_id in self._patients:
+            items: list[StoredArtifactRecord] = []
+            for (owner_id, _anl_id), bucket in self._artifacts.items():
+                if owner_id == user_id:
+                    items.extend(bucket.values())
+            return items
+
+    def get_artifact(self, user_id: str, analysis_id: str, artifact_id: str) -> StoredArtifactRecord | None:
+        with self._lock:
+            return self._artifacts.get((user_id, analysis_id), {}).get(artifact_id)
+
+    def create_patient(self, user_id: str, payload: PatientCreateRequest) -> PatientRecord:
+        with self._lock:
+            key = (user_id, payload.patient_id)
+            if key in self._patients:
                 raise PatientConflictError(
-                    f"Patient identifier '{payload.patient_id}' already exists."
+                    f"Patient identifier '{payload.patient_id}' already exists in your workspace."
                 )
             now = datetime.now(timezone.utc).isoformat()
             raw = _StoredPatient(
+                user_id=user_id,
                 patient_id=payload.patient_id,
                 age_band=payload.age_band,
                 sex=payload.sex,
@@ -301,13 +449,15 @@ class InMemoryStateStore:
                 created_at=now,
                 updated_at=now,
             )
-            self._patients[raw.patient_id] = raw
+            self._patients[key] = raw
             self.add_activity(
+                user_id,
                 event="Created pseudonymous patient record",
                 context=raw.patient_id,
                 status="Saved",
             )
             self.add_notification(
+                user_id,
                 kind="patient",
                 title=f"Patient Created — {raw.patient_id}",
                 message=f"Pseudonymous cohort record {raw.patient_id} ({raw.status}) registered.",
@@ -316,18 +466,22 @@ class InMemoryStateStore:
             )
             return self._to_patient_record(raw)
 
-    def get_patient(self, patient_id: str) -> PatientRecord | None:
+    def get_patient(self, user_id: str, patient_id: str) -> PatientRecord | None:
         with self._lock:
-            raw = self._patients.get(patient_id.upper())
+            raw = self._patients.get((user_id, patient_id.upper()))
             return self._to_patient_record(raw) if raw else None
 
-    def list_patients(self) -> list[PatientRecord]:
+    def list_patients(self, user_id: str) -> list[PatientRecord]:
         with self._lock:
-            return [self._to_patient_record(raw) for raw in self._patients.values()]
+            return [
+                self._to_patient_record(raw)
+                for (owner_id, _pid), raw in self._patients.items()
+                if owner_id == user_id
+            ]
 
-    def update_patient(self, patient_id: str, patch: PatientUpdateRequest) -> PatientRecord | None:
+    def update_patient(self, user_id: str, patient_id: str, patch: PatientUpdateRequest) -> PatientRecord | None:
         with self._lock:
-            raw = self._patients.get(patient_id.upper())
+            raw = self._patients.get((user_id, patient_id.upper()))
             if raw is None:
                 return None
             if patch.age_band is not None:
@@ -342,59 +496,69 @@ class InMemoryStateStore:
                 raw.status = patch.status
             raw.updated_at = datetime.now(timezone.utc).isoformat()
             self.add_activity(
+                user_id,
                 event=f"Updated patient record ({raw.status})",
                 context=raw.patient_id,
                 status="Saved",
             )
             return self._to_patient_record(raw)
 
-    def delete_patient(self, patient_id: str) -> bool:
+    def delete_patient(self, user_id: str, patient_id: str) -> bool:
         with self._lock:
-            key = patient_id.upper()
+            pid = patient_id.upper()
+            key = (user_id, pid)
             if key not in self._patients:
                 return False
-            linked = sum(1 for j in self._jobs.values() if j.patient_id == key)
+            linked = sum(
+                1
+                for owner_id, job in self._jobs.values()
+                if owner_id == user_id and job.patient_id == pid
+            )
             if linked > 0:
                 raise PatientConflictError(
-                    f"Cannot delete patient '{key}' with {linked} linked analysis record(s); archive the record instead."
+                    f"Cannot delete patient '{pid}' with {linked} linked analysis record(s); archive the record instead."
                 )
             del self._patients[key]
             self.add_activity(
+                user_id,
                 event="Deleted unlinked patient record",
-                context=key,
+                context=pid,
                 status="Completed",
             )
             return True
 
-    def save_report(self, record: StoredReportRecord) -> None:
+    def save_report(self, user_id: str, record: StoredReportRecord) -> None:
         with self._lock:
+            record.user_id = user_id
             self._reports[record.report.report_id] = record
 
-    def get_report(self, report_id: str) -> StoredReportRecord | None:
+    def get_report(self, user_id: str, report_id: str) -> StoredReportRecord | None:
         with self._lock:
-            return self._reports.get(report_id)
+            rec = self._reports.get(report_id)
+            if rec is None or rec.user_id != user_id:
+                return None
+            return rec
 
-    def find_ready_report_for_analysis(self, analysis_id: str) -> StoredReportRecord | None:
+    def find_ready_report_for_analysis(self, user_id: str, analysis_id: str) -> StoredReportRecord | None:
         with self._lock:
             for rec in self._reports.values():
                 if (
-                    rec.report.analysis_id == analysis_id
+                    rec.user_id == user_id
+                    and rec.report.analysis_id == analysis_id
                     and rec.report.status == "ready"
                     and rec.file_path.is_file()
                 ):
                     return rec
             return None
 
-    def list_reports(self) -> list[StoredReportRecord]:
+    def list_reports(self, user_id: str) -> list[StoredReportRecord]:
         with self._lock:
-            return sorted(
-                self._reports.values(),
-                key=lambda r: r.report.updated_at,
-                reverse=True,
-            )
+            owned = [r for r in self._reports.values() if r.user_id == user_id]
+            return sorted(owned, key=lambda r: r.report.updated_at, reverse=True)
 
     def update_report(
         self,
+        user_id: str,
         report_id: str,
         *,
         status: ReportStatus | None = None,
@@ -403,22 +567,27 @@ class InMemoryStateStore:
     ) -> StoredReportRecord | None:
         with self._lock:
             rec = self._reports.get(report_id)
-            if rec is None:
+            if rec is None or rec.user_id != user_id:
                 return None
             if status is not None:
                 rec.report.status = status
             rec.report.error = error
             if file_path is not None:
                 rec.file_path = file_path
+                rec.size_bytes = file_path.stat().st_size if file_path.is_file() else 0
             rec.report.updated_at = datetime.now(timezone.utc).isoformat()
             return rec
 
-    def delete_report(self, report_id: str) -> StoredReportRecord | None:
+    def delete_report(self, user_id: str, report_id: str) -> StoredReportRecord | None:
         with self._lock:
-            return self._reports.pop(report_id, None)
+            rec = self._reports.get(report_id)
+            if rec is None or rec.user_id != user_id:
+                return None
+            return self._reports.pop(report_id)
 
     def add_notification(
         self,
+        user_id: str,
         *,
         kind: Literal["completed", "partial", "failed", "report", "patient"],
         title: str,
@@ -437,42 +606,45 @@ class InMemoryStateStore:
                 related_id=related_id,
                 link_to=link_to,
             )
-            self._notifications.insert(0, item)
+            self._notifications.setdefault(user_id, []).insert(0, item)
             return item
 
-    def list_notifications(self) -> list[NotificationRecord]:
+    def list_notifications(self, user_id: str) -> list[NotificationRecord]:
         with self._lock:
-            return list(self._notifications)
+            return list(self._notifications.get(user_id, []))
 
-    def set_notification_read(self, notification_id: str, read: bool) -> NotificationRecord | None:
+    def set_notification_read(self, user_id: str, notification_id: str, read: bool) -> NotificationRecord | None:
         with self._lock:
-            for item in self._notifications:
+            for item in self._notifications.get(user_id, []):
                 if item.notification_id == notification_id:
                     item.read = read
                     return item
             return None
 
-    def mark_all_notifications_read(self) -> int:
+    def mark_all_notifications_read(self, user_id: str) -> int:
         with self._lock:
             changed = 0
-            for item in self._notifications:
+            for item in self._notifications.get(user_id, []):
                 if not item.read:
                     item.read = True
                     changed += 1
             return changed
 
-    def get_settings(self) -> SettingsState:
+    def get_settings(self, user_id: str) -> SettingsState:
         with self._lock:
-            return self._settings.model_copy(deep=True)
+            if user_id not in self._settings:
+                self._settings[user_id] = _default_settings()
+            return self._settings[user_id].model_copy(deep=True)
 
-    def update_settings(self, patch: SettingsUpdateRequest) -> SettingsState:
+    def update_settings(self, user_id: str, patch: SettingsUpdateRequest) -> SettingsState:
         with self._lock:
-            merged = self._settings.model_dump()
-            updates = patch.model_dump(exclude_none=True)
-            merged.update(updates)
+            cur = self._settings.get(user_id) or _default_settings()
+            merged = cur.model_dump()
+            merged.update(patch.model_dump(exclude_none=True))
             validated = SettingsState.model_validate(merged)
-            self._settings = validated
+            self._settings[user_id] = validated
             self.add_activity(
+                user_id,
                 event="Updated workspace settings and defaults",
                 context=f"mode={validated.default_mode.value}, model={validated.preferred_model.value}, xai={validated.default_xai.value}",
                 status="Saved",
@@ -481,6 +653,7 @@ class InMemoryStateStore:
 
     def add_activity(
         self,
+        user_id: str,
         *,
         event: str,
         context: str,
@@ -494,9 +667,9 @@ class InMemoryStateStore:
                 context=context,
                 status=status,
             )
-            self._activity.insert(0, entry)
+            self._activity.setdefault(user_id, []).insert(0, entry)
             return entry
 
-    def list_activity(self) -> list[ActivityEventRecord]:
+    def list_activity(self, user_id: str) -> list[ActivityEventRecord]:
         with self._lock:
-            return list(self._activity)
+            return list(self._activity.get(user_id, []))
