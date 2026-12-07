@@ -1,28 +1,59 @@
-"""FastAPI v1 endpoints for RadiLens Core AI Backend."""
+"""FastAPI v1 endpoints for RadiLens Core AI and SaaS services."""
 
 from __future__ import annotations
 
 import hashlib
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal
 
-from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.responses import FileResponse
 from pydantic import ValidationError
 
+from backend.api.analytics import (
+    build_research_export_zip,
+    compute_analytics_summary,
+    compute_dashboard_summary,
+    compute_storage_usage,
+)
 from backend.api.config import ApiSettings
+from backend.api.pdf_reports import generate_analysis_pdf_report
 from backend.api.schemas import (
+    AnalyticsResponse,
     AnalysisJobResponse,
     AnalysisSubmitRequest,
     ArtifactManifestResponse,
     CapabilitiesResponse,
+    DashboardResponse,
     HealthResponse,
     ModelMetadataItem,
+    NotificationListResponse,
+    NotificationRecord,
+    NotificationUpdateRequest,
     OperatorReviewRequest,
+    PaginatedActivityResponse,
+    PaginatedAnalysesResponse,
+    PaginatedPatientsResponse,
+    PaginatedReportsResponse,
+    PatientCreateRequest,
+    PatientRecord,
+    PatientUpdateRequest,
     PublicUploadResponse,
+    ReportCreateRequest,
+    ReportRecord,
+    SettingsState,
+    SettingsUpdateRequest,
+    StorageUsageResponse,
 )
 from backend.api.security import get_api_settings, is_path_within, require_operator_access
-from backend.api.storage import StateRepository, StoredUploadRecord
+from backend.api.storage import (
+    PatientConflictError,
+    StateRepository,
+    StoredReportRecord,
+    StoredUploadRecord,
+)
 from backend.api.worker import InferenceWorker, QueueFullError, QueuedInferenceTask
 from backend.ml.architectures import resolve_device
 from backend.ml.security import (
@@ -65,6 +96,87 @@ def _build_model_metadata(pipeline, model_id: str) -> ModelMetadataItem:
         parameter_count=None,
         input_size=reg.preprocessing.input_size[0],
         metadata_source="ModelRegistry (weights not loaded at startup)",
+    )
+
+
+def _filter_and_paginate_jobs(
+    jobs: list[AnalysisJobResponse],
+    *,
+    q: str | None = None,
+    mode: AnalysisMode | None = None,
+    model_id: str | None = None,
+    xai_technique: XAITechnique | None = None,
+    predicted_class: Literal["PNEUMONIA", "NORMAL", "BLOCKED"] | None = None,
+    linkage: Literal["linked", "standalone"] | None = None,
+    job_status: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> PaginatedAnalysesResponse:
+    query_lc = (q or "").strip().lower()
+    matched: list[AnalysisJobResponse] = []
+    for job in jobs:
+        if query_lc:
+            in_anl = query_lc in job.analysis_id.lower()
+            in_pat = bool(job.patient_id and query_lc in job.patient_id.lower())
+            if not (in_anl or in_pat):
+                continue
+
+        if mode is not None and job.request_config.get("mode") != mode.value:
+            continue
+
+        if job_status is not None and job.job_status != job_status:
+            continue
+
+        day = job.submitted_at[:10]
+        if date_from and day < date_from[:10]:
+            continue
+        if date_to and day > date_to[:10]:
+            continue
+
+        if linkage == "linked" and not job.patient_id:
+            continue
+        if linkage == "standalone" and job.patient_id:
+            continue
+
+        if model_id is not None:
+            res_models = set(job.result.predictions.keys()) if job.result else set()
+            req_models = set(job.request_config.get("model_ids") or [])
+            if job.request_config.get("primary_model_id"):
+                req_models.add(job.request_config["primary_model_id"])
+            if model_id not in res_models and model_id not in req_models:
+                continue
+
+        if xai_technique is not None:
+            res_xai = (
+                {e.technique.value if hasattr(e.technique, "value") else str(e.technique) for e in job.result.explanations}
+                if job.result
+                else set()
+            )
+            req_xai = set(job.request_config.get("explanations") or [])
+            if xai_technique.value not in res_xai and xai_technique.value not in req_xai:
+                continue
+
+        if predicted_class is not None:
+            if predicted_class == "BLOCKED":
+                has_preds = bool(job.result and job.result.predictions)
+                if job.job_status != "failed" and has_preds:
+                    continue
+            else:
+                if not job.result or not any(
+                    p.predicted_class == predicted_class for p in job.result.predictions.values()
+                ):
+                    continue
+
+        matched.append(job)
+
+    total = len(matched)
+    return PaginatedAnalysesResponse(
+        items=matched[offset : offset + limit],
+        total=total,
+        limit=limit,
+        offset=offset,
     )
 
 
@@ -135,6 +247,11 @@ def get_capabilities(request: Request) -> CapabilitiesResponse:
     )
 
 
+# ---------------------------------------------------------------------------
+# Uploads & Trusted Operator Review
+# ---------------------------------------------------------------------------
+
+
 @router.post(
     "/uploads",
     response_model=PublicUploadResponse,
@@ -151,7 +268,6 @@ async def create_upload(
     store = _get_store(request)
     cfg = pipeline.config
 
-    # Stream file in bounded chunks so Content-Length cannot bypass server limits.
     max_bytes = cfg.max_image_bytes
     chunks: list[bytes] = []
     total_read = 0
@@ -281,6 +397,194 @@ def review_upload(
     return updated.to_public(settings.api_prefix)
 
 
+# ---------------------------------------------------------------------------
+# Patients (Pseudonymous Cohorts)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/patients", response_model=PaginatedPatientsResponse, tags=["Patients"])
+def list_patients(
+    request: Request,
+    _operator: str = Depends(require_operator_access),
+    q: str | None = Query(default=None),
+    status_filter: Literal["Active", "Archived", "All"] = Query(default="All", alias="status"),
+    sort_by: Literal["updated_at", "analysis_count", "patient_id"] = Query(default="updated_at"),
+    sort_order: Literal["asc", "desc"] = Query(default="desc"),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> PaginatedPatientsResponse:
+    store = _get_store(request)
+    query_lc = (q or "").strip().lower()
+    items = []
+    for p in store.list_patients():
+        if status_filter != "All" and p.status != status_filter:
+            continue
+        if query_lc:
+            haystack = f"{p.patient_id} {p.cohort or ''} {p.notes}".lower()
+            if query_lc not in haystack:
+                continue
+        items.append(p)
+
+    reverse = sort_order == "desc"
+    if sort_by == "patient_id":
+        items.sort(key=lambda p: p.patient_id, reverse=reverse)
+    elif sort_by == "analysis_count":
+        items.sort(key=lambda p: (p.analysis_count, p.updated_at), reverse=reverse)
+    else:
+        items.sort(key=lambda p: p.updated_at, reverse=reverse)
+
+    total = len(items)
+    return PaginatedPatientsResponse(
+        items=items[offset : offset + limit],
+        total=total,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.post(
+    "/patients",
+    response_model=PatientRecord,
+    status_code=status.HTTP_201_CREATED,
+    tags=["Patients"],
+)
+def create_patient(
+    payload: PatientCreateRequest,
+    request: Request,
+    _operator: str = Depends(require_operator_access),
+) -> PatientRecord:
+    store = _get_store(request)
+    try:
+        return store.create_patient(payload)
+    except PatientConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+
+@router.get("/patients/{patient_id}", response_model=PatientRecord, tags=["Patients"])
+def get_patient(
+    patient_id: str,
+    request: Request,
+    _operator: str = Depends(require_operator_access),
+) -> PatientRecord:
+    patient = _get_store(request).get_patient(patient_id)
+    if patient is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Patient '{patient_id}' was not found.",
+        )
+    return patient
+
+
+@router.patch("/patients/{patient_id}", response_model=PatientRecord, tags=["Patients"])
+def update_patient(
+    patient_id: str,
+    payload: PatientUpdateRequest,
+    request: Request,
+    _operator: str = Depends(require_operator_access),
+) -> PatientRecord:
+    updated = _get_store(request).update_patient(patient_id, payload)
+    if updated is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Patient '{patient_id}' was not found.",
+        )
+    return updated
+
+
+@router.delete(
+    "/patients/{patient_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    tags=["Patients"],
+)
+def delete_patient(
+    patient_id: str,
+    request: Request,
+    _operator: str = Depends(require_operator_access),
+) -> Response:
+    store = _get_store(request)
+    try:
+        deleted = store.delete_patient(patient_id)
+    except PatientConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    if not deleted:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Patient '{patient_id}' was not found.",
+        )
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get(
+    "/patients/{patient_id}/analyses",
+    response_model=PaginatedAnalysesResponse,
+    tags=["Patients"],
+)
+def list_patient_analyses(
+    patient_id: str,
+    request: Request,
+    _operator: str = Depends(require_operator_access),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> PaginatedAnalysesResponse:
+    store = _get_store(request)
+    patient = store.get_patient(patient_id)
+    if patient is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Patient '{patient_id}' was not found.",
+        )
+    linked = [j for j in store.list_jobs() if j.patient_id == patient.patient_id]
+    return PaginatedAnalysesResponse(
+        items=linked[offset : offset + limit],
+        total=len(linked),
+        limit=limit,
+        offset=offset,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Analyses & History & Protected Artifacts
+# ---------------------------------------------------------------------------
+
+
+@router.get("/analyses", response_model=PaginatedAnalysesResponse, tags=["Analyses"])
+def list_analyses(
+    request: Request,
+    _operator: str = Depends(require_operator_access),
+    q: str | None = Query(default=None),
+    mode: AnalysisMode | None = Query(default=None),
+    model_id: str | None = Query(default=None),
+    xai_technique: XAITechnique | None = Query(default=None),
+    predicted_class: Literal["PNEUMONIA", "NORMAL", "BLOCKED"] | None = Query(default=None),
+    linkage: Literal["linked", "standalone"] | None = Query(default=None),
+    job_status: str | None = Query(default=None),
+    date_from: str | None = Query(default=None),
+    date_to: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> PaginatedAnalysesResponse:
+    return _filter_and_paginate_jobs(
+        _get_store(request).list_jobs(),
+        q=q,
+        mode=mode,
+        model_id=model_id,
+        xai_technique=xai_technique,
+        predicted_class=predicted_class,
+        linkage=linkage,
+        job_status=job_status,
+        date_from=date_from,
+        date_to=date_to,
+        limit=limit,
+        offset=offset,
+    )
+
+
 @router.post(
     "/analyses",
     response_model=AnalysisJobResponse,
@@ -311,6 +615,21 @@ def submit_analysis(
                 "Trusted operator approval bound to the exact SHA-256 digest is required before inference."
             ),
         )
+
+    normalized_patient_id: str | None = None
+    if payload.patient_id is not None:
+        patient = store.get_patient(payload.patient_id)
+        if patient is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Linked patient '{payload.patient_id}' was not found.",
+            )
+        if patient.status != "Active":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Linked patient '{patient.patient_id}' is '{patient.status}'; only Active patients can receive new analyses.",
+            )
+        normalized_patient_id = patient.patient_id
 
     try:
         engine_req = AnalysisRequest(
@@ -350,9 +669,10 @@ def submit_analysis(
     job = AnalysisJobResponse(
         analysis_id=analysis_id,
         upload_id=upload.upload_id,
+        patient_id=normalized_patient_id,
         job_status="queued",
+        request_config=engine_req.model_dump(mode="json"),
     )
-    store.create_job(job)
 
     try:
         worker.submit(
@@ -360,10 +680,10 @@ def submit_analysis(
                 analysis_id=analysis_id,
                 upload_id=upload.upload_id,
                 request=engine_req,
-            )
+            ),
+            on_accept=lambda: store.create_job(job),
         )
     except QueueFullError as exc:
-        store.update_job(analysis_id, job_status="failed", error=str(exc))
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail=str(exc),
@@ -437,3 +757,414 @@ def get_analysis_artifact(
             detail=f"Artifact '{artifact_id}' is unavailable on disk.",
         )
     return FileResponse(path=record.file_path, media_type=record.item.media_type)
+
+
+# ---------------------------------------------------------------------------
+# PDF Reports
+# ---------------------------------------------------------------------------
+
+
+def _generate_and_store_pdf(
+    *,
+    report_id: str,
+    store: StateRepository,
+    settings: ApiSettings,
+    job: AnalysisJobResponse,
+    existing: StoredReportRecord | None = None,
+) -> StoredReportRecord:
+    reports_root = Path(settings.reports_dir)
+    reports_root.mkdir(parents=True, exist_ok=True)
+    pdf_path = reports_root / f"{report_id}.pdf"
+    if not is_path_within(pdf_path, reports_root):
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to resolve private report path.",
+        )
+
+    now = datetime.now(timezone.utc).isoformat()
+    patient = store.get_patient(job.patient_id) if job.patient_id else None
+    artifacts = store.get_artifacts(job.analysis_id)
+
+    record_meta = (
+        existing.report
+        if existing
+        else ReportRecord(
+            report_id=report_id,
+            analysis_id=job.analysis_id,
+            patient_id=job.patient_id,
+            status="ready",
+            created_at=now,
+            updated_at=now,
+            pdf_url=f"{settings.api_prefix}/reports/{report_id}/pdf",
+        )
+    )
+
+    try:
+        generate_analysis_pdf_report(
+            output_path=pdf_path,
+            report=record_meta,
+            job=job,
+            patient=patient,
+            artifacts=artifacts,
+        )
+        if existing is not None:
+            updated = store.update_report(report_id, status="ready", error=None, file_path=pdf_path)
+            assert updated is not None
+            stored = updated
+        else:
+            stored = StoredReportRecord(report=record_meta, file_path=pdf_path)
+            store.save_report(stored)
+
+        if store.get_settings().notify_report_ready:
+            store.add_notification(
+                kind="report",
+                title=f"Report Ready — {report_id}",
+                message=f"Downloadable A4 research PDF generated for {job.analysis_id}.",
+                related_id=report_id,
+                link_to=f"/reports/{report_id}/preview",
+            )
+        store.add_activity(
+            event=f"Generated A4 PDF report ({report_id})",
+            context=job.analysis_id,
+            status="Completed",
+        )
+        return stored
+    except Exception as exc:
+        err = sanitize_error_message(exc, "pdf_generation")
+        if existing is not None:
+            store.update_report(report_id, status="failed", error=err, file_path=pdf_path)
+        else:
+            record_meta.status = "failed"
+            record_meta.error = err
+            store.save_report(StoredReportRecord(report=record_meta, file_path=pdf_path))
+        store.add_activity(
+            event=f"PDF generation failed ({report_id})",
+            context=job.analysis_id,
+            status="Failed",
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to generate PDF report: {err}",
+        ) from exc
+
+
+@router.get("/reports", response_model=PaginatedReportsResponse, tags=["Reports"])
+def list_reports(
+    request: Request,
+    _operator: str = Depends(require_operator_access),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> PaginatedReportsResponse:
+    records = _get_store(request).list_reports()
+    items = [r.report for r in records]
+    return PaginatedReportsResponse(
+        items=items[offset : offset + limit],
+        total=len(items),
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.post(
+    "/reports",
+    response_model=ReportRecord,
+    status_code=status.HTTP_201_CREATED,
+    tags=["Reports"],
+)
+def create_report(
+    payload: ReportCreateRequest,
+    request: Request,
+    _operator: str = Depends(require_operator_access),
+    settings: ApiSettings = Depends(get_api_settings),
+) -> ReportRecord:
+    store = _get_store(request)
+    job = store.get_job(payload.analysis_id)
+    if job is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Analysis '{payload.analysis_id}' was not found.",
+        )
+    if job.job_status in ("queued", "running"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Analysis '{payload.analysis_id}' is still '{job.job_status}'; wait for completion before generating a report.",
+        )
+
+    if not payload.force_regenerate:
+        existing_ready = store.find_ready_report_for_analysis(payload.analysis_id)
+        if existing_ready is not None:
+            return existing_ready.report
+
+    report_id = f"rpt_{uuid.uuid4().hex[:12]}"
+    stored = _generate_and_store_pdf(
+        report_id=report_id,
+        store=store,
+        settings=settings,
+        job=job,
+    )
+    return stored.report
+
+
+@router.get("/reports/{report_id}", response_model=ReportRecord, tags=["Reports"])
+def get_report(
+    report_id: str,
+    request: Request,
+    _operator: str = Depends(require_operator_access),
+) -> ReportRecord:
+    rec = _get_store(request).get_report(report_id)
+    if rec is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Report '{report_id}' was not found.",
+        )
+    return rec.report
+
+
+@router.get("/reports/{report_id}/pdf", tags=["Reports"])
+def download_report_pdf(
+    report_id: str,
+    request: Request,
+    _operator: str = Depends(require_operator_access),
+    settings: ApiSettings = Depends(get_api_settings),
+) -> FileResponse:
+    rec = _get_store(request).get_report(report_id)
+    if rec is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Report '{report_id}' was not found.",
+        )
+    if rec.report.status != "ready":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Report '{report_id}' is not ready (status={rec.report.status}).",
+        )
+    if not is_path_within(rec.file_path, settings.reports_dir) or not rec.file_path.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"PDF file for report '{report_id}' is unavailable on disk.",
+        )
+    return FileResponse(
+        path=rec.file_path,
+        media_type="application/pdf",
+        filename=f"{report_id}.pdf",
+    )
+
+
+@router.post("/reports/{report_id}/retry", response_model=ReportRecord, tags=["Reports"])
+def retry_report(
+    report_id: str,
+    request: Request,
+    _operator: str = Depends(require_operator_access),
+    settings: ApiSettings = Depends(get_api_settings),
+) -> ReportRecord:
+    store = _get_store(request)
+    rec = store.get_report(report_id)
+    if rec is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Report '{report_id}' was not found.",
+        )
+    job = store.get_job(rec.report.analysis_id)
+    if job is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Parent analysis '{rec.report.analysis_id}' was not found.",
+        )
+    stored = _generate_and_store_pdf(
+        report_id=report_id,
+        store=store,
+        settings=settings,
+        job=job,
+        existing=rec,
+    )
+    return stored.report
+
+
+@router.delete(
+    "/reports/{report_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    tags=["Reports"],
+)
+def delete_report(
+    report_id: str,
+    request: Request,
+    _operator: str = Depends(require_operator_access),
+    settings: ApiSettings = Depends(get_api_settings),
+) -> Response:
+    store = _get_store(request)
+    removed = store.delete_report(report_id)
+    if removed is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Report '{report_id}' was not found.",
+        )
+    if is_path_within(removed.file_path, settings.reports_dir) and removed.file_path.is_file():
+        removed.file_path.unlink(missing_ok=True)
+    store.add_activity(
+        event=f"Deleted report ({report_id})",
+        context=removed.report.analysis_id,
+        status="Completed",
+    )
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# ---------------------------------------------------------------------------
+# Dashboard & Analytics
+# ---------------------------------------------------------------------------
+
+
+@router.get("/dashboard", response_model=DashboardResponse, tags=["Analytics"])
+def get_dashboard(
+    request: Request,
+    _operator: str = Depends(require_operator_access),
+) -> DashboardResponse:
+    return compute_dashboard_summary(_get_store(request))
+
+
+@router.get("/analytics", response_model=AnalyticsResponse, tags=["Analytics"])
+def get_analytics(
+    request: Request,
+    _operator: str = Depends(require_operator_access),
+    date_from: str | None = Query(default=None),
+    date_to: str | None = Query(default=None),
+    model_id: str | None = Query(default=None),
+) -> AnalyticsResponse:
+    return compute_analytics_summary(
+        _get_store(request),
+        date_from=date_from,
+        date_to=date_to,
+        model_id=model_id,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Notifications, Settings, Activity, Storage & Export
+# ---------------------------------------------------------------------------
+
+
+@router.get("/notifications", response_model=NotificationListResponse, tags=["Workspace"])
+def list_notifications(
+    request: Request,
+    _operator: str = Depends(require_operator_access),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> NotificationListResponse:
+    items = _get_store(request).list_notifications()
+    unread = sum(1 for n in items if not n.read)
+    return NotificationListResponse(
+        items=items[offset : offset + limit],
+        total=len(items),
+        unread_count=unread,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.patch(
+    "/notifications/{notification_id}",
+    response_model=NotificationRecord,
+    tags=["Workspace"],
+)
+def update_notification(
+    notification_id: str,
+    payload: NotificationUpdateRequest,
+    request: Request,
+    _operator: str = Depends(require_operator_access),
+) -> NotificationRecord:
+    updated = _get_store(request).set_notification_read(notification_id, payload.read)
+    if updated is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Notification '{notification_id}' was not found.",
+        )
+    return updated
+
+
+@router.post("/notifications/read-all", tags=["Workspace"])
+def mark_all_notifications_read(
+    request: Request,
+    _operator: str = Depends(require_operator_access),
+) -> dict[str, int]:
+    marked = _get_store(request).mark_all_notifications_read()
+    return {"marked_read": marked}
+
+
+@router.get("/settings", response_model=SettingsState, tags=["Workspace"])
+def get_settings(
+    request: Request,
+    _operator: str = Depends(require_operator_access),
+) -> SettingsState:
+    return _get_store(request).get_settings()
+
+
+@router.patch("/settings", response_model=SettingsState, tags=["Workspace"])
+def update_settings(
+    payload: SettingsUpdateRequest,
+    request: Request,
+    _operator: str = Depends(require_operator_access),
+) -> SettingsState:
+    store = _get_store(request)
+    pipeline = _get_pipeline(request)
+    if payload.preferred_model and payload.preferred_model.value not in pipeline.registry.supported_models:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Unsupported preferred_model '{payload.preferred_model.value}'.",
+        )
+    try:
+        return store.update_settings(payload)
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=sanitize_error_message(exc, "settings_update"),
+        ) from exc
+
+
+@router.get("/activity", response_model=PaginatedActivityResponse, tags=["Workspace"])
+def list_activity(
+    request: Request,
+    _operator: str = Depends(require_operator_access),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> PaginatedActivityResponse:
+    events = _get_store(request).list_activity()
+    return PaginatedActivityResponse(
+        items=events[offset : offset + limit],
+        total=len(events),
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.get("/storage/usage", response_model=StorageUsageResponse, tags=["Workspace"])
+def get_storage_usage(
+    request: Request,
+    _operator: str = Depends(require_operator_access),
+    settings: ApiSettings = Depends(get_api_settings),
+) -> StorageUsageResponse:
+    pipeline = _get_pipeline(request)
+    return compute_storage_usage(settings, Path(pipeline.config.outputs_dir))
+
+
+@router.get("/export", tags=["Workspace"])
+def export_research_bundle(
+    request: Request,
+    _operator: str = Depends(require_operator_access),
+    settings: ApiSettings = Depends(get_api_settings),
+) -> Response:
+    store = _get_store(request)
+    pipeline = _get_pipeline(request)
+    zip_bytes = build_research_export_zip(
+        store=store,
+        settings=settings,
+        outputs_dir=Path(pipeline.config.outputs_dir),
+    )
+    store.add_activity(
+        event="Exported research workspace bundle",
+        context="research_records.zip",
+        status="Completed",
+    )
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={"Content-Disposition": 'attachment; filename="radilens_research_export.zip"'},
+    )
