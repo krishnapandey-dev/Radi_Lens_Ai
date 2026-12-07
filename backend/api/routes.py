@@ -29,6 +29,7 @@ from backend.api.object_storage import (
     StorageQuotaManager,
     build_report_key,
     build_upload_key,
+    drain_pending_object_deletions,
     safe_delete_object_or_enqueue,
 )
 from backend.api.pdf_reports import generate_analysis_pdf_report
@@ -1107,21 +1108,25 @@ def _generate_and_store_pdf(
                 reason="report_regeneration_cleanup",
             )
 
-        if store.get_settings(user_id).notify_report_ready:
-            store.add_notification(
+        try:
+            if store.get_settings(user_id).notify_report_ready:
+                store.add_notification(
+                    user_id,
+                    kind="report",
+                    title=f"Report Ready — {report_id}",
+                    message=f"Downloadable A4 research PDF generated for {job.analysis_id}.",
+                    related_id=report_id,
+                    link_to=f"/reports/{report_id}/preview",
+                )
+            store.add_activity(
                 user_id,
-                kind="report",
-                title=f"Report Ready — {report_id}",
-                message=f"Downloadable A4 research PDF generated for {job.analysis_id}.",
-                related_id=report_id,
-                link_to=f"/reports/{report_id}/preview",
+                event=f"Generated A4 PDF report ({report_id})",
+                context=job.analysis_id,
+                status="Completed",
             )
-        store.add_activity(
-            user_id,
-            event=f"Generated A4 PDF report ({report_id})",
-            context=job.analysis_id,
-            status="Completed",
-        )
+        except Exception:
+            # Post-commit notification/activity logging must never roll back or fail a committed PDF.
+            pass
         return stored
     except StorageQuotaExceededError as exc:
         raise HTTPException(
@@ -1500,11 +1505,17 @@ def get_storage_usage(
     current_user: AuthenticatedUser = Depends(require_authenticated_user),
     settings: ApiSettings = Depends(get_api_settings),
 ) -> StorageUsageResponse:
+    store = _get_store(request)
+    storage = _get_storage(request)
+    try:
+        drain_pending_object_deletions(store, storage, limit=5)
+    except Exception:
+        pass
     return compute_storage_usage(
-        _get_store(request),
+        store,
         current_user.user_id,
         settings,
-        _get_storage(request).provider_name,
+        storage.provider_name,
     )
 
 

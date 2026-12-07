@@ -2,16 +2,26 @@ import { API_BASE_URL, supabase } from '../lib/supabaseClient';
 import type {
   AnalysisJobResponse,
   AnalysisSubmitRequest,
+  AnalyticsResponse,
   ArtifactManifestResponse,
   BackendPatientRecord,
+  BackendReportRecord,
+  BackendSettingsState,
+  BackendSettingsUpdateRequest,
   CapabilitiesResponse,
+  DashboardResponse,
   HealthResponse,
   ModelMetadataItem,
+  NotificationListResponse,
   OperatorReviewRequest,
+  PaginatedActivityResponse,
   PaginatedAnalysesResponse,
   PaginatedPatientsResponse,
+  PaginatedReportsResponse,
   PatientCreateRequest,
+  PatientUpdateRequest,
   PublicUploadResponse,
+  StorageUsageResponse,
 } from '../types/radiology';
 
 export class ApiError extends Error {
@@ -35,6 +45,23 @@ let sessionExpiredListener: SessionExpiredListener | null = null;
 
 export function registerSessionExpiredListener(listener: SessionExpiredListener | null): void {
   sessionExpiredListener = listener;
+}
+
+function resolveTrustedApiUrl(path: string): string {
+  const baseOrigin = new URL(API_BASE_URL).origin;
+  if (/^https?:\/\//i.test(path)) {
+    const parsed = new URL(path);
+    if (parsed.origin !== baseOrigin) {
+      throw new ApiError({
+        status: 400,
+        code: 'untrusted_origin',
+        detail: `Refused authenticated request to untrusted origin (${parsed.origin}).`,
+      });
+    }
+    return parsed.toString();
+  }
+  const cleanPath = path.startsWith('/') ? path : `/${path}`;
+  return `${API_BASE_URL}${cleanPath}`;
 }
 
 async function resolveAccessToken(explicitToken?: string): Promise<string | null> {
@@ -91,7 +118,7 @@ export async function apiJson<T>(
     headers['Content-Type'] = 'application/json';
   }
 
-  const url = path.startsWith('http') ? path : `${API_BASE_URL}${path}`;
+  const url = resolveTrustedApiUrl(path);
   const resp = await fetch(url, {
     method,
     headers,
@@ -123,7 +150,7 @@ export async function apiUpload<T>(
     });
   }
 
-  const url = path.startsWith('http') ? path : `${API_BASE_URL}${path}`;
+  const url = resolveTrustedApiUrl(path);
   const resp = await fetch(url, {
     method: 'POST',
     headers: {
@@ -153,7 +180,7 @@ export async function apiBlob(
     });
   }
 
-  const url = path.startsWith('http') ? path : `${API_BASE_URL}${path}`;
+  const url = resolveTrustedApiUrl(path);
   const resp = await fetch(url, {
     method: 'GET',
     headers: {
@@ -233,12 +260,18 @@ export function listBackendPatients(params: {
   limit?: number;
   offset?: number;
   search?: string;
+  status?: 'Active' | 'Archived' | 'All';
+  sortBy?: 'updated_at' | 'analysis_count' | 'patient_id';
+  sortOrder?: 'asc' | 'desc';
   signal?: AbortSignal;
 } = {}): Promise<PaginatedPatientsResponse> {
   const qs = new URLSearchParams();
   qs.set('limit', String(params.limit ?? 100));
   qs.set('offset', String(params.offset ?? 0));
-  if (params.search?.trim()) qs.set('search', params.search.trim());
+  if (params.search?.trim()) qs.set('q', params.search.trim());
+  if (params.status) qs.set('status', params.status);
+  if (params.sortBy) qs.set('sort_by', params.sortBy);
+  if (params.sortOrder) qs.set('sort_order', params.sortOrder);
   return apiJson<PaginatedPatientsResponse>(`/api/v1/patients?${qs.toString()}`, {
     signal: params.signal,
   });
@@ -246,6 +279,44 @@ export function listBackendPatients(params: {
 
 export function createBackendPatient(payload: PatientCreateRequest): Promise<BackendPatientRecord> {
   return apiJson<BackendPatientRecord>('/api/v1/patients', { method: 'POST', body: payload });
+}
+
+export function getBackendPatient(
+  patientId: string,
+  signal?: AbortSignal,
+): Promise<BackendPatientRecord> {
+  return apiJson<BackendPatientRecord>(`/api/v1/patients/${encodeURIComponent(patientId)}`, {
+    signal,
+  });
+}
+
+export function updateBackendPatient(
+  patientId: string,
+  patch: PatientUpdateRequest,
+): Promise<BackendPatientRecord> {
+  return apiJson<BackendPatientRecord>(`/api/v1/patients/${encodeURIComponent(patientId)}`, {
+    method: 'PATCH',
+    body: patch,
+  });
+}
+
+export function deleteBackendPatient(patientId: string): Promise<void> {
+  return apiJson<void>(`/api/v1/patients/${encodeURIComponent(patientId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function listPatientAnalyses(
+  patientId: string,
+  params: { limit?: number; offset?: number; signal?: AbortSignal } = {},
+): Promise<PaginatedAnalysesResponse> {
+  const qs = new URLSearchParams();
+  qs.set('limit', String(params.limit ?? 50));
+  qs.set('offset', String(params.offset ?? 0));
+  return apiJson<PaginatedAnalysesResponse>(
+    `/api/v1/patients/${encodeURIComponent(patientId)}/analyses?${qs.toString()}`,
+    { signal: params.signal },
+  );
 }
 
 export function submitAnalysis(payload: AnalysisSubmitRequest): Promise<AnalysisJobResponse> {
@@ -262,6 +333,15 @@ export function fetchAnalysisJob(
 }
 
 export function listBackendAnalyses(params: {
+  q?: string;
+  mode?: string;
+  modelId?: string;
+  xaiTechnique?: string;
+  predictedClass?: string;
+  linkage?: 'linked' | 'standalone';
+  jobStatus?: string;
+  dateFrom?: string;
+  dateTo?: string;
   limit?: number;
   offset?: number;
   signal?: AbortSignal;
@@ -269,6 +349,15 @@ export function listBackendAnalyses(params: {
   const qs = new URLSearchParams();
   qs.set('limit', String(params.limit ?? 20));
   qs.set('offset', String(params.offset ?? 0));
+  if (params.q?.trim()) qs.set('q', params.q.trim());
+  if (params.mode) qs.set('mode', params.mode);
+  if (params.modelId) qs.set('model_id', params.modelId);
+  if (params.xaiTechnique) qs.set('xai_technique', params.xaiTechnique);
+  if (params.predictedClass) qs.set('predicted_class', params.predictedClass);
+  if (params.linkage) qs.set('linkage', params.linkage);
+  if (params.jobStatus) qs.set('job_status', params.jobStatus);
+  if (params.dateFrom) qs.set('date_from', params.dateFrom);
+  if (params.dateTo) qs.set('date_to', params.dateTo);
   return apiJson<PaginatedAnalysesResponse>(`/api/v1/analyses?${qs.toString()}`, {
     signal: params.signal,
   });
@@ -282,4 +371,111 @@ export function fetchArtifactManifest(
     `/api/v1/analyses/${encodeURIComponent(analysisId)}/artifacts`,
     { signal },
   );
+}
+
+// ---------------------------------------------------------------------------
+// Endpoint Helpers (Phase 5.2 SaaS Workspace)
+// ---------------------------------------------------------------------------
+
+export function fetchDashboard(signal?: AbortSignal): Promise<DashboardResponse> {
+  return apiJson<DashboardResponse>('/api/v1/dashboard', { signal });
+}
+
+export function fetchAnalytics(signal?: AbortSignal): Promise<AnalyticsResponse> {
+  return apiJson<AnalyticsResponse>('/api/v1/analytics', { signal });
+}
+
+export function listBackendReports(params: {
+  limit?: number;
+  offset?: number;
+  signal?: AbortSignal;
+} = {}): Promise<PaginatedReportsResponse> {
+  const qs = new URLSearchParams();
+  qs.set('limit', String(params.limit ?? 50));
+  qs.set('offset', String(params.offset ?? 0));
+  return apiJson<PaginatedReportsResponse>(`/api/v1/reports?${qs.toString()}`, {
+    signal: params.signal,
+  });
+}
+
+export function generateBackendReport(payload: {
+  analysis_id: string;
+  force_regenerate?: boolean;
+}): Promise<BackendReportRecord> {
+  return apiJson<BackendReportRecord>('/api/v1/reports', { method: 'POST', body: payload });
+}
+
+export function getBackendReport(
+  reportId: string,
+  signal?: AbortSignal,
+): Promise<BackendReportRecord> {
+  return apiJson<BackendReportRecord>(`/api/v1/reports/${encodeURIComponent(reportId)}`, {
+    signal,
+  });
+}
+
+export function retryBackendReport(reportId: string): Promise<BackendReportRecord> {
+  return apiJson<BackendReportRecord>(
+    `/api/v1/reports/${encodeURIComponent(reportId)}/retry`,
+    { method: 'POST' },
+  );
+}
+
+export function deleteBackendReport(reportId: string): Promise<void> {
+  return apiJson<void>(`/api/v1/reports/${encodeURIComponent(reportId)}`, { method: 'DELETE' });
+}
+
+export function listBackendNotifications(params: {
+  limit?: number;
+  offset?: number;
+  signal?: AbortSignal;
+} = {}): Promise<NotificationListResponse> {
+  const qs = new URLSearchParams();
+  qs.set('limit', String(params.limit ?? 50));
+  qs.set('offset', String(params.offset ?? 0));
+  return apiJson<NotificationListResponse>(`/api/v1/notifications?${qs.toString()}`, {
+    signal: params.signal,
+  });
+}
+
+export function markBackendNotificationRead(notificationId: string, read = true) {
+  return apiJson(`/api/v1/notifications/${encodeURIComponent(notificationId)}`, {
+    method: 'PATCH',
+    body: { read },
+  });
+}
+
+export function markAllBackendNotificationsRead(): Promise<{ updated: number }> {
+  return apiJson<{ updated: number }>('/api/v1/notifications/read-all', { method: 'POST' });
+}
+
+export function listBackendActivity(params: {
+  limit?: number;
+  offset?: number;
+  signal?: AbortSignal;
+} = {}): Promise<PaginatedActivityResponse> {
+  const qs = new URLSearchParams();
+  qs.set('limit', String(params.limit ?? 20));
+  qs.set('offset', String(params.offset ?? 0));
+  return apiJson<PaginatedActivityResponse>(`/api/v1/activity?${qs.toString()}`, {
+    signal: params.signal,
+  });
+}
+
+export function fetchBackendSettings(signal?: AbortSignal): Promise<BackendSettingsState> {
+  return apiJson<BackendSettingsState>('/api/v1/settings', { signal });
+}
+
+export function updateBackendSettings(
+  patch: BackendSettingsUpdateRequest,
+): Promise<BackendSettingsState> {
+  return apiJson<BackendSettingsState>('/api/v1/settings', { method: 'PATCH', body: patch });
+}
+
+export function fetchStorageUsage(signal?: AbortSignal): Promise<StorageUsageResponse> {
+  return apiJson<StorageUsageResponse>('/api/v1/storage/usage', { signal });
+}
+
+export function downloadExportZip(signal?: AbortSignal): Promise<{ blob: Blob; contentType: string }> {
+  return apiBlob('/api/v1/export', { signal });
 }

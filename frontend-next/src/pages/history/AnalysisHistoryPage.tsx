@@ -1,10 +1,15 @@
-import { FileText, Play, RotateCcw, Search } from 'lucide-react';
-import { useMemo, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { AlertCircle, Eye, FileText, Loader2, RotateCcw, Search } from 'lucide-react';
+import { useState } from 'react';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { AppShell } from '../../components/ui/AppShell';
 import { StatusBadge } from '../../components/ui/StatusBadge';
-import { useStudio } from '../../context/StudioContext';
-import { CLASSIFIERS, XAI_METHODS } from '../../mocks/mockData';
+import { useAuth } from '../../context/AuthContext';
+import {
+  ApiError,
+  generateBackendReport,
+  listBackendAnalyses,
+} from '../../services/apiClient';
 import type { AnalysisMode, ModelId, XAITechnique } from '../../types/radiology';
 
 type DateRangeFilter = 'all' | '7d' | '24h';
@@ -13,112 +18,74 @@ type PredictionFilter = 'all' | 'PNEUMONIA' | 'NORMAL' | 'BLOCKED';
 
 export function AnalysisHistoryPage() {
   const navigate = useNavigate();
-  const {
-    analyses,
-    reports,
-    generateReportForAnalysis,
-    setConfig,
-    setLinkageMode,
-    setSelectedPatientId,
-  } = useStudio();
+  const queryClient = useQueryClient();
+  const { user } = useAuth();
+  const [searchParams] = useSearchParams();
 
-  const [query, setQuery] = useState('');
+  const [query, setQuery] = useState(searchParams.get('q') ?? '');
   const [dateRange, setDateRange] = useState<DateRangeFilter>('all');
   const [modeFilter, setModeFilter] = useState<'all' | AnalysisMode>('all');
   const [modelFilter, setModelFilter] = useState<'all' | ModelId>('all');
   const [xaiFilter, setXaiFilter] = useState<'all' | XAITechnique>('all');
   const [predictionFilter, setPredictionFilter] = useState<PredictionFilter>('all');
   const [linkageFilter, setLinkageFilter] = useState<LinkageFilter>('all');
+  const [pageOffset, setPageOffset] = useState(0);
+  const [reportError, setReportError] = useState<string | null>(null);
 
-  const analysisList = useMemo(
-    () =>
-      Object.values(analyses).sort((a, b) => b.timestamp_utc.localeCompare(a.timestamp_utc)),
-    [analyses],
-  );
+  const pageSize = 20;
 
-  const filteredRuns = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    const nowMs = Date.now();
-
-    return analysisList.filter((run) => {
-      if (q) {
-        const matchesId = run.request_id.toLowerCase().includes(q);
-        const matchesPatient = (run.patient_id ?? '').toLowerCase().includes(q);
-        if (!matchesId && !matchesPatient) return false;
-      }
-
-      if (dateRange !== 'all') {
-        const ts = Date.parse(run.timestamp_utc);
-        if (!Number.isNaN(ts)) {
-          const ageHours = (nowMs - ts) / (1000 * 60 * 60);
-          if (dateRange === '24h' && ageHours > 24) return false;
-          if (dateRange === '7d' && ageHours > 24 * 7) return false;
-        }
-      }
-
-      if (modeFilter !== 'all' && run.mode !== modeFilter) return false;
-
-      const modelKeys = Object.keys(run.predictions) as ModelId[];
-      if (modelFilter !== 'all' && !modelKeys.includes(modelFilter)) return false;
-
-      const xaiTechs = run.explanations.map((e) => e.technique);
-      if (xaiFilter !== 'all' && !xaiTechs.includes(xaiFilter)) return false;
-
-      const preds = Object.values(run.predictions);
-      const primaryPred = preds[0];
-      if (predictionFilter !== 'all') {
-        if (predictionFilter === 'BLOCKED') {
-          if (preds.length > 0 && run.status !== 'failed') return false;
-        } else if (!preds.some((p) => p?.predicted_class === predictionFilter)) {
-          return false;
-        }
-      }
-
-      if (linkageFilter === 'linked' && !run.patient_id) return false;
-      if (linkageFilter === 'standalone' && run.patient_id) return false;
-
-      void primaryPred;
-      return true;
-    });
-  }, [
-    analysisList,
-    query,
-    dateRange,
-    modeFilter,
-    modelFilter,
-    xaiFilter,
-    predictionFilter,
-    linkageFilter,
-  ]);
-
-  const handleRepeatInStudio = (run: (typeof analysisList)[number]) => {
-    const usedModels = (Object.keys(run.predictions) as ModelId[]).filter(Boolean);
-    const usedXai = Array.from(new Set(run.explanations.map((e) => e.technique)));
-    setConfig((prev) => ({
-      ...prev,
-      mode: run.mode,
-      model_ids: usedModels.length > 0 ? usedModels : prev.model_ids,
-      primary_model_id: usedModels[0] ?? prev.primary_model_id,
-      explanations: usedXai.length > 0 ? usedXai : prev.explanations,
-    }));
-    if (run.patient_id) {
-      setLinkageMode('existing');
-      setSelectedPatientId(run.patient_id);
-    } else {
-      setLinkageMode('standalone');
+  const dateFrom = (() => {
+    if (dateRange === '24h') {
+      return new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
     }
-    navigate('/studio/configure');
-  };
-
-  const handleOpenOrGenerateReport = (analysisId: string) => {
-    const existing = reports.find((r) => r.analysisId === analysisId && r.status === 'Ready');
-    if (existing) {
-      navigate(`/reports/${existing.id}/preview`);
-      return;
+    if (dateRange === '7d') {
+      return new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
     }
-    const created = generateReportForAnalysis(analysisId);
-    navigate(`/reports/${created.id}/preview`);
-  };
+    return undefined;
+  })();
+
+  const analysesQuery = useQuery({
+    queryKey: [
+      'analyses',
+      user?.id,
+      query,
+      dateRange,
+      modeFilter,
+      modelFilter,
+      xaiFilter,
+      predictionFilter,
+      linkageFilter,
+      pageOffset,
+    ],
+    queryFn: ({ signal }) =>
+      listBackendAnalyses({
+        q: query || undefined,
+        mode: modeFilter === 'all' ? undefined : modeFilter,
+        modelId: modelFilter === 'all' ? undefined : modelFilter,
+        xaiTechnique: xaiFilter === 'all' ? undefined : xaiFilter,
+        predictedClass: predictionFilter === 'all' ? undefined : predictionFilter,
+        linkage: linkageFilter === 'all' ? undefined : linkageFilter,
+        dateFrom,
+        limit: pageSize,
+        offset: pageOffset,
+        signal,
+      }),
+    enabled: Boolean(user?.id),
+  });
+
+  const generateReportMutation = useMutation({
+    mutationFn: (analysisId: string) =>
+      generateBackendReport({ analysis_id: analysisId }),
+    onSuccess: (report) => {
+      setReportError(null);
+      void queryClient.invalidateQueries({ queryKey: ['reports'] });
+      void queryClient.invalidateQueries({ queryKey: ['dashboard'] });
+      navigate(`/reports/${report.report_id}/preview`);
+    },
+    onError: (err: unknown) => {
+      setReportError(err instanceof ApiError ? err.detail : 'Failed to generate PDF report.');
+    },
+  });
 
   const resetFilters = () => {
     setQuery('');
@@ -128,7 +95,11 @@ export function AnalysisHistoryPage() {
     setXaiFilter('all');
     setPredictionFilter('all');
     setLinkageFilter('all');
+    setPageOffset(0);
   };
+
+  const items = analysesQuery.data?.items ?? [];
+  const total = analysesQuery.data?.total ?? 0;
 
   return (
     <AppShell breadcrumbs={[{ label: 'Dashboard', to: '/dashboard' }, { label: 'Analysis History' }]}>
@@ -136,258 +107,293 @@ export function AnalysisHistoryPage() {
         <div>
           <h1 className="font-headline text-headline-lg text-on-surface">Analysis History</h1>
           <p className="font-body text-body-md text-on-surface-variant">
-            Complete audit log of simulated and in-session chest radiograph runs ({filteredRuns.length} shown).
+            Browse, filter, and reopen real radiograph analyses persisted in PostgreSQL.
           </p>
         </div>
-
         <Link
           to="/studio/upload"
-          className="inline-flex items-center justify-center gap-xs min-h-10 px-md py-xs rounded-sm bg-primary text-on-primary hover:bg-primary-hover font-label text-label-lg self-start sm:self-center"
+          className="inline-flex items-center gap-xs min-h-10 px-md py-xs rounded-sm bg-primary text-on-primary hover:bg-primary-hover font-label text-label-lg self-start"
         >
-          <Play className="w-4 h-4" aria-hidden="true" />
           New Analysis
         </Link>
       </div>
 
-      {/* 6-Filter Bar */}
-      <section className="bg-surface-card border border-outline rounded-md p-md shadow-sm flex flex-col gap-sm">
+      {/* Filters */}
+      <section className="bg-surface-card border border-outline rounded-md p-md shadow-sm space-y-md">
         <div className="flex flex-col md:flex-row gap-sm">
           <div className="relative flex-1">
             <Search
-              className="w-4 h-4 text-text-muted absolute left-sm top-1/2 -translate-y-1/2 pointer-events-none"
+              className="w-4 h-4 text-text-muted absolute left-sm top-1/2 -translate-y-1/2"
               aria-hidden="true"
             />
             <input
               type="search"
               value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="Filter by Analysis ID (ANL-…) or Patient ID (PT-…)…"
-              aria-label="Search analysis history"
-              className="w-full min-h-10 pl-xl pr-sm py-xs rounded-sm border border-outline bg-surface text-on-surface font-body text-body-sm focus:border-primary focus:ring-2 focus:ring-primary/20 focus:outline-none"
+              onChange={(e) => {
+                setQuery(e.target.value);
+                setPageOffset(0);
+              }}
+              placeholder="Search by analysis ID or patient ID..."
+              className="w-full min-h-10 pl-9 pr-sm py-xs rounded-sm border border-outline bg-surface text-body-sm"
             />
           </div>
           <button
             type="button"
             onClick={resetFilters}
-            className="inline-flex items-center justify-center gap-xs min-h-10 px-md py-xs rounded-sm border border-outline bg-surface-card text-on-surface hover:bg-surface-muted font-label text-label-md shrink-0"
+            className="inline-flex items-center gap-xs min-h-10 px-md py-xs rounded-sm border border-outline bg-surface text-on-surface font-label text-label-md hover:bg-surface-muted"
           >
             <RotateCcw className="w-4 h-4" aria-hidden="true" />
             Reset Filters
           </button>
         </div>
 
-        <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-sm">
-          <label className="flex flex-col gap-micro">
-            <span className="font-label text-label-md text-text-muted">Date Window</span>
-            <select
-              value={dateRange}
-              onChange={(e) => setDateRange(e.target.value as DateRangeFilter)}
-              className="min-h-10 px-sm py-xs rounded-sm border border-outline bg-surface text-on-surface font-body text-body-sm"
-            >
-              <option value="all">All Dates</option>
-              <option value="7d">Last 7 Days</option>
-              <option value="24h">Last 24 Hours</option>
-            </select>
-          </label>
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-xs">
+          <select
+            aria-label="Filter by date range"
+            value={dateRange}
+            onChange={(e) => {
+              setDateRange(e.target.value as DateRangeFilter);
+              setPageOffset(0);
+            }}
+            className="min-h-9 px-xs rounded-sm border border-outline bg-surface text-body-sm"
+          >
+            <option value="all">Date: All Time</option>
+            <option value="24h">Last 24 Hours</option>
+            <option value="7d">Last 7 Days</option>
+          </select>
 
-          <label className="flex flex-col gap-micro">
-            <span className="font-label text-label-md text-text-muted">Mode</span>
-            <select
-              value={modeFilter}
-              onChange={(e) => setModeFilter(e.target.value as 'all' | AnalysisMode)}
-              className="min-h-10 px-sm py-xs rounded-sm border border-outline bg-surface text-on-surface font-body text-body-sm"
-            >
-              <option value="all">All Modes</option>
-              <option value="quick">Quick</option>
-              <option value="detailed">Detailed</option>
-              <option value="comparative">Comparative</option>
-            </select>
-          </label>
+          <select
+            aria-label="Filter by mode"
+            value={modeFilter}
+            onChange={(e) => {
+              setModeFilter(e.target.value as 'all' | AnalysisMode);
+              setPageOffset(0);
+            }}
+            className="min-h-9 px-xs rounded-sm border border-outline bg-surface text-body-sm"
+          >
+            <option value="all">Mode: All</option>
+            <option value="quick">Quick</option>
+            <option value="detailed">Detailed</option>
+            <option value="comparative">Comparative</option>
+          </select>
 
-          <label className="flex flex-col gap-micro">
-            <span className="font-label text-label-md text-text-muted">Classifier</span>
-            <select
-              value={modelFilter}
-              onChange={(e) => setModelFilter(e.target.value as 'all' | ModelId)}
-              className="min-h-10 px-sm py-xs rounded-sm border border-outline bg-surface text-on-surface font-body text-body-sm"
-            >
-              <option value="all">All Models</option>
-              {CLASSIFIERS.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.name}
-                </option>
-              ))}
-            </select>
-          </label>
+          <select
+            aria-label="Filter by model"
+            value={modelFilter}
+            onChange={(e) => {
+              setModelFilter(e.target.value as 'all' | ModelId);
+              setPageOffset(0);
+            }}
+            className="min-h-9 px-xs rounded-sm border border-outline bg-surface text-body-sm"
+          >
+            <option value="all">Model: All</option>
+            <option value="resnet18">resnet18</option>
+            <option value="densenet121">densenet121</option>
+            <option value="vgg16">vgg16</option>
+            <option value="davit_tiny">davit_tiny</option>
+          </select>
 
-          <label className="flex flex-col gap-micro">
-            <span className="font-label text-label-md text-text-muted">XAI Method</span>
-            <select
-              value={xaiFilter}
-              onChange={(e) => setXaiFilter(e.target.value as 'all' | XAITechnique)}
-              className="min-h-10 px-sm py-xs rounded-sm border border-outline bg-surface text-on-surface font-body text-body-sm"
-            >
-              <option value="all">All Methods</option>
-              {XAI_METHODS.map((x) => (
-                <option key={x.id} value={x.id}>
-                  {x.name}
-                </option>
-              ))}
-            </select>
-          </label>
+          <select
+            aria-label="Filter by XAI technique"
+            value={xaiFilter}
+            onChange={(e) => {
+              setXaiFilter(e.target.value as 'all' | XAITechnique);
+              setPageOffset(0);
+            }}
+            className="min-h-9 px-xs rounded-sm border border-outline bg-surface text-body-sm"
+          >
+            <option value="all">XAI: All</option>
+            <option value="gradcam">Grad-CAM</option>
+            <option value="gradcam_plus">Grad-CAM++</option>
+            <option value="lime">LIME</option>
+            <option value="shap">SHAP</option>
+          </select>
 
-          <label className="flex flex-col gap-micro">
-            <span className="font-label text-label-md text-text-muted">Prediction Class</span>
-            <select
-              value={predictionFilter}
-              onChange={(e) => setPredictionFilter(e.target.value as PredictionFilter)}
-              className="min-h-10 px-sm py-xs rounded-sm border border-outline bg-surface text-on-surface font-body text-body-sm"
-            >
-              <option value="all">All Classes</option>
-              <option value="PNEUMONIA">PNEUMONIA</option>
-              <option value="NORMAL">NORMAL</option>
-              <option value="BLOCKED">Blocked / Failed</option>
-            </select>
-          </label>
+          <select
+            aria-label="Filter by prediction"
+            value={predictionFilter}
+            onChange={(e) => {
+              setPredictionFilter(e.target.value as PredictionFilter);
+              setPageOffset(0);
+            }}
+            className="min-h-9 px-xs rounded-sm border border-outline bg-surface text-body-sm"
+          >
+            <option value="all">Outcome: All</option>
+            <option value="PNEUMONIA">PNEUMONIA</option>
+            <option value="NORMAL">NORMAL</option>
+            <option value="BLOCKED">Blocked / Failed</option>
+          </select>
 
-          <label className="flex flex-col gap-micro">
-            <span className="font-label text-label-md text-text-muted">Patient Linkage</span>
-            <select
-              value={linkageFilter}
-              onChange={(e) => setLinkageFilter(e.target.value as LinkageFilter)}
-              className="min-h-10 px-sm py-xs rounded-sm border border-outline bg-surface text-on-surface font-body text-body-sm"
-            >
-              <option value="all">All Runs</option>
-              <option value="linked">Patient-Linked</option>
-              <option value="standalone">Standalone</option>
-            </select>
-          </label>
+          <select
+            aria-label="Filter by patient linkage"
+            value={linkageFilter}
+            onChange={(e) => {
+              setLinkageFilter(e.target.value as LinkageFilter);
+              setPageOffset(0);
+            }}
+            className="min-h-9 px-xs rounded-sm border border-outline bg-surface text-body-sm"
+          >
+            <option value="all">Linkage: All</option>
+            <option value="linked">Patient-Linked</option>
+            <option value="standalone">Standalone</option>
+          </select>
         </div>
       </section>
 
-      {/* Results Table */}
-      <section className="bg-surface-card border border-outline rounded-md shadow-sm overflow-hidden">
-        {filteredRuns.length === 0 ? (
-          <div className="p-xl text-center flex flex-col items-center gap-sm">
-            <h2 className="font-title text-title-lg text-on-surface">No matching analysis runs</h2>
-            <p className="font-body text-body-sm text-on-surface-variant">
-              Adjust your filter criteria or run a new demonstration analysis in the Studio.
-            </p>
-            <button
-              type="button"
-              onClick={resetFilters}
-              className="min-h-10 px-md py-xs rounded-sm border border-outline bg-surface-card text-on-surface hover:bg-surface-muted font-label text-label-lg"
-            >
-              Clear All Filters
-            </button>
-          </div>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse">
-              <thead>
-                <tr className="border-b border-outline bg-surface">
-                  <th className="px-md py-sm font-label text-label-md text-on-surface-variant">Analysis ID</th>
-                  <th className="px-md py-sm font-label text-label-md text-on-surface-variant">Timestamp</th>
-                  <th className="px-md py-sm font-label text-label-md text-on-surface-variant">Patient</th>
-                  <th className="px-md py-sm font-label text-label-md text-on-surface-variant">Mode</th>
-                  <th className="px-md py-sm font-label text-label-md text-on-surface-variant">Models</th>
-                  <th className="px-md py-sm font-label text-label-md text-on-surface-variant">XAI</th>
-                  <th className="px-md py-sm font-label text-label-md text-on-surface-variant">Primary Output</th>
-                  <th className="px-md py-sm font-label text-label-md text-on-surface-variant">Status</th>
-                  <th className="px-md py-sm font-label text-label-md text-on-surface-variant text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-outline font-body text-body-sm">
-                {filteredRuns.map((run) => {
-                  const modelIds = Object.keys(run.predictions);
-                  const primaryPred = Object.values(run.predictions)[0];
-                  const xaiList = Array.from(new Set(run.explanations.map((e) => e.technique)));
-                  return (
-                    <tr key={run.request_id} className="hover:bg-surface-muted/40">
-                      <td className="px-md py-sm font-mono text-mono-sm font-semibold">
-                        <Link to={`/results/${run.request_id}`} className="text-primary hover:underline">
-                          {run.request_id}
+      {reportError && (
+        <div className="p-sm rounded-sm bg-error-container/60 border border-error/40 text-on-error-container text-body-sm flex items-center gap-xs">
+          <AlertCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
+          <span>{reportError}</span>
+        </div>
+      )}
+
+      {analysesQuery.isLoading ? (
+        <div className="bg-surface-card border border-outline rounded-md p-xl flex items-center justify-center gap-sm text-on-surface-variant">
+          <Loader2 className="w-5 h-5 animate-spin text-primary" aria-hidden="true" />
+          <span>Loading analysis history...</span>
+        </div>
+      ) : analysesQuery.isError ? (
+        <div className="bg-error-container/40 border border-error/40 rounded-md p-lg text-on-error-container flex items-center justify-between">
+          <span>Failed to load analysis history.</span>
+          <button
+            type="button"
+            onClick={() => void analysesQuery.refetch()}
+            className="px-sm py-micro rounded-sm border border-on-error-container/40 font-label text-label-md"
+          >
+            Retry
+          </button>
+        </div>
+      ) : items.length === 0 ? (
+        <div className="bg-surface-card border border-outline rounded-md p-2xl text-center space-y-sm">
+          <h2 className="font-title text-title-lg text-on-surface">No analyses found</h2>
+          <p className="font-body text-body-sm text-on-surface-variant">
+            No backend analysis jobs match your active filters yet.
+          </p>
+          <Link
+            to="/studio/upload"
+            className="inline-flex items-center min-h-10 px-md py-xs rounded-sm bg-primary text-on-primary font-label text-label-md"
+          >
+            Start New Analysis
+          </Link>
+        </div>
+      ) : (
+        <section className="bg-surface-card border border-outline rounded-md shadow-sm overflow-x-auto">
+          <table className="w-full text-left border-collapse">
+            <thead>
+              <tr className="border-b border-outline bg-surface font-label text-label-md text-text-muted">
+                <th className="py-sm px-md">Analysis ID</th>
+                <th className="py-sm px-md">Patient</th>
+                <th className="py-sm px-md">Mode</th>
+                <th className="py-sm px-md">Models</th>
+                <th className="py-sm px-md">Status</th>
+                <th className="py-sm px-md">Submitted</th>
+                <th className="py-sm px-md text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-outline font-body text-body-sm">
+              {items.map((job) => {
+                const mode = (job.request_config?.mode as string) || job.result?.mode || '—';
+                const models = job.result
+                  ? Object.keys(job.result.predictions)
+                  : ((job.request_config?.model_ids as string[]) ?? []);
+                const canReport =
+                  job.job_status === 'completed' || job.job_status === 'partial_success';
+                return (
+                  <tr key={job.analysis_id} className="hover:bg-surface-muted/40">
+                    <td className="py-sm px-md font-mono text-mono-sm">
+                      <Link
+                        to={`/results/${job.analysis_id}`}
+                        className="text-primary hover:underline font-medium"
+                      >
+                        {job.analysis_id}
+                      </Link>
+                    </td>
+                    <td className="py-sm px-md font-mono text-mono-sm text-on-surface-variant">
+                      {job.patient_id ? (
+                        <Link to={`/patients/${job.patient_id}`} className="hover:underline">
+                          {job.patient_id}
                         </Link>
-                      </td>
-                      <td className="px-md py-sm font-mono text-mono-sm text-on-surface-variant tabular-nums">
-                        {run.timestamp_utc.replace('T', ' ').slice(0, 16)}
-                      </td>
-                      <td className="px-md py-sm font-mono text-mono-sm">
-                        {run.patient_id ? (
-                          <Link to={`/patients/${run.patient_id}`} className="text-primary hover:underline">
-                            {run.patient_id}
-                          </Link>
-                        ) : (
-                          <span className="text-text-muted">Standalone</span>
-                        )}
-                      </td>
-                      <td className="px-md py-sm capitalize text-on-surface">{run.mode}</td>
-                      <td className="px-md py-sm font-mono text-mono-sm text-on-surface-variant">
-                        {modelIds.length > 0 ? modelIds.join(', ') : '—'}
-                      </td>
-                      <td className="px-md py-sm font-mono text-mono-sm text-on-surface-variant">
-                        {xaiList.length > 0 ? xaiList.join(', ') : '—'}
-                      </td>
-                      <td className="px-md py-sm tabular-nums">
-                        {primaryPred ? (
-                          <span>
-                            <span className="font-semibold text-on-surface">
-                              {primaryPred.predicted_class}
-                            </span>{' '}
-                            <span className="text-text-muted">
-                              ({((primaryPred.pneumonia_probability ?? 0) * 100).toFixed(1)}%)
-                            </span>
-                          </span>
-                        ) : (
-                          <span className="text-error">Blocked</span>
-                        )}
-                      </td>
-                      <td className="px-md py-sm">
-                        <StatusBadge
-                          tone={
-                            run.status === 'success'
-                              ? 'success'
-                              : run.status === 'partial_success'
-                                ? 'warning'
-                                : 'error'
-                          }
-                          label={run.status.replace('_', ' ')}
-                        />
-                      </td>
-                      <td className="px-md py-sm">
-                        <div className="flex items-center justify-end gap-xs">
-                          <Link
-                            to={`/results/${run.request_id}`}
-                            className="px-sm py-micro rounded-xs border border-outline bg-surface-card text-on-surface hover:bg-surface-muted font-label text-label-md"
-                          >
-                            Results
-                          </Link>
+                      ) : (
+                        'Standalone'
+                      )}
+                    </td>
+                    <td className="py-sm px-md capitalize text-on-surface">{mode}</td>
+                    <td className="py-sm px-md font-mono text-xs text-on-surface-variant">
+                      {models.length > 0 ? models.join(', ') : '—'}
+                    </td>
+                    <td className="py-sm px-md">
+                      <StatusBadge
+                        tone={
+                          job.job_status === 'completed'
+                            ? 'success'
+                            : job.job_status === 'partial_success'
+                              ? 'warning'
+                              : job.job_status === 'failed'
+                                ? 'error'
+                                : 'neutral'
+                        }
+                        label={job.job_status.replace('_', ' ')}
+                      />
+                    </td>
+                    <td className="py-sm px-md tabular-nums text-text-muted">
+                      {job.submitted_at.slice(0, 16).replace('T', ' ')} UTC
+                    </td>
+                    <td className="py-sm px-md">
+                      <div className="flex items-center justify-end gap-xs">
+                        <Link
+                          to={`/results/${job.analysis_id}`}
+                          aria-label={`Open ${job.analysis_id}`}
+                          className="inline-flex items-center gap-micro px-xs py-micro rounded-xs text-primary hover:bg-surface-muted font-label text-label-md"
+                        >
+                          <Eye className="w-4 h-4" aria-hidden="true" />
+                          <span>View</span>
+                        </Link>
+                        {canReport && (
                           <button
                             type="button"
-                            onClick={() => handleOpenOrGenerateReport(run.request_id)}
-                            title="Open or generate PDF report"
-                            className="inline-flex items-center gap-micro px-sm py-micro rounded-xs border border-outline bg-surface-card text-on-surface hover:bg-surface-muted font-label text-label-md"
+                            disabled={generateReportMutation.isPending}
+                            onClick={() => generateReportMutation.mutate(job.analysis_id)}
+                            className="inline-flex items-center gap-micro px-xs py-micro rounded-xs text-on-surface-variant hover:text-primary hover:bg-surface-muted font-label text-label-md"
                           >
-                            <FileText className="w-3.5 h-3.5" aria-hidden="true" />
-                            Report
+                            <FileText className="w-4 h-4" aria-hidden="true" />
+                            <span>PDF</span>
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => handleRepeatInStudio(run)}
-                            className="px-sm py-micro rounded-xs bg-primary-container text-on-primary-container hover:bg-primary/20 font-label text-label-md"
-                          >
-                            Repeat
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+
+          {total > pageSize && (
+            <div className="p-sm border-t border-outline flex items-center justify-between text-body-sm text-text-muted">
+              <span>
+                Showing {pageOffset + 1}–{Math.min(pageOffset + pageSize, total)} of {total}
+              </span>
+              <div className="flex items-center gap-xs">
+                <button
+                  type="button"
+                  disabled={pageOffset === 0}
+                  onClick={() => setPageOffset((o) => Math.max(0, o - pageSize))}
+                  className="px-sm py-micro rounded-sm border border-outline disabled:opacity-50"
+                >
+                  Previous
+                </button>
+                <button
+                  type="button"
+                  disabled={pageOffset + pageSize >= total}
+                  onClick={() => setPageOffset((o) => o + pageSize)}
+                  className="px-sm py-micro rounded-sm border border-outline disabled:opacity-50"
+                >
+                  Next
+                </button>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
     </AppShell>
   );
 }

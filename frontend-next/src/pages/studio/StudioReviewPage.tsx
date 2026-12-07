@@ -83,9 +83,16 @@ export function StudioReviewPage() {
     queryKey: ['analysis', user?.id, activeJobId],
     queryFn: ({ signal }) => fetchAnalysisJob(activeJobId as string, signal),
     enabled: Boolean(user?.id && activeJobId),
+    retry: (failureCount, error) => {
+      if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
+        return false;
+      }
+      return failureCount < 2;
+    },
     refetchInterval: (query) => {
+      if (query.state.error) return false;
       const status = query.state.data?.job_status;
-      if (!status || status === 'queued' || status === 'running') {
+      if (status === 'queued' || status === 'running') {
         return 1500;
       }
       return false;
