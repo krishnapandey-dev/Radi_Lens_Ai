@@ -75,7 +75,7 @@ export function StudioConfigurePage() {
       setActiveJobId(job.analysis_id);
       queryClient.setQueryData(['analysis', user?.id, job.analysis_id], job);
       void queryClient.invalidateQueries({ queryKey: ['analyses', user?.id] });
-      navigate('/studio/processing');
+      navigate(`/studio/processing?jobId=${encodeURIComponent(job.analysis_id)}`);
     },
   });
 

@@ -1,10 +1,11 @@
 import { FlaskConical, Loader2 } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { AppShell } from '../../components/ui/AppShell';
 import { RecordNotFoundState } from '../../components/ui/RecordNotFoundState';
 import { ResultsSubNav } from '../../components/ui/ResultsSubNav';
 import { StatusBadge } from '../../components/ui/StatusBadge';
+import { useAuth } from '../../context/AuthContext';
 import { useAnalysisWithArtifacts } from '../../hooks/useAnalysisQuery';
 
 interface QuadrantInput {
@@ -21,14 +22,45 @@ const QUADRANTS = [
 
 export function ExperimentalSeverityPage() {
   const { analysisId = '' } = useParams();
+  const { user } = useAuth();
   const { job, result, isLoading, error } = useAnalysisWithArtifacts(analysisId);
+  const storageKey = user?.id && analysisId ? `radilens:rale:${user.id}:${analysisId}` : null;
 
-  const [quadrants, setQuadrants] = useState<Record<string, QuadrantInput>>({
-    ru: { extent: 0, density: 1 },
-    rl: { extent: 0, density: 1 },
-    lu: { extent: 0, density: 1 },
-    ll: { extent: 0, density: 1 },
+  const [quadrants, setQuadrants] = useState<Record<string, QuadrantInput>>(() => {
+    if (storageKey) {
+      try {
+        const raw = localStorage.getItem(storageKey);
+        if (raw) {
+          const parsed = JSON.parse(raw) as { quadrants?: Record<string, QuadrantInput> };
+          if (parsed?.quadrants) return parsed.quadrants;
+        }
+      } catch {
+        // Ignore invalid stored RALE state
+      }
+    }
+    return {
+      ru: { extent: 0, density: 1 },
+      rl: { extent: 0, density: 1 },
+      lu: { extent: 0, density: 1 },
+      ll: { extent: 0, density: 1 },
+    };
   });
+
+  useEffect(() => {
+    if (!storageKey) return;
+    try {
+      localStorage.setItem(
+        storageKey,
+        JSON.stringify({
+          provenance: 'clinician_assessed',
+          updated_at: new Date().toISOString(),
+          quadrants,
+        }),
+      );
+    } catch {
+      // Ignore storage quota issues
+    }
+  }, [storageKey, quadrants]);
 
   if (isLoading) {
     return (

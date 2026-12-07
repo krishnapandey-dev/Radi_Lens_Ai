@@ -167,13 +167,17 @@ export function ResultsExplainabilityPage() {
     );
   }
 
+  const primaryModelId: ModelId = modelKeys.includes('davit_tiny')
+    ? 'davit_tiny'
+    : modelKeys[0] ?? 'davit_tiny';
+  const primaryPrediction = result.predictions[primaryModelId];
   const activePrediction = result.predictions[activeModel];
   const activeExplanation =
     result.explanations.find((e) => e.model_id === activeModel && e.technique === activeTech) ??
     result.explanations.find((e) => e.technique === activeTech) ??
     null;
 
-  const headlineClass = activePrediction?.predicted_class;
+  const headlineClass = primaryPrediction?.predicted_class;
   const headlineText =
     headlineClass === 'PNEUMONIA'
       ? 'Pneumonia suspected by AI.'
@@ -181,8 +185,8 @@ export function ResultsExplainabilityPage() {
         ? 'No pneumonia detected by AI.'
         : 'Inconclusive AI assessment.';
 
-  const pneuScore = activePrediction?.pneumonia_probability ?? 0;
-  const normScore = activePrediction?.normal_probability ?? 0;
+  const pneuScore = primaryPrediction?.pneumonia_probability ?? 0;
+  const normScore = primaryPrediction?.normal_probability ?? 0;
   const modeLabel = result.mode === 'deep' ? 'Deep Analysis' : result.mode === 'quick' ? 'Quick Analysis' : `${result.mode} Analysis`;
 
   return (
@@ -264,7 +268,7 @@ export function ResultsExplainabilityPage() {
       <section className="bg-surface-card border border-outline rounded-md p-md shadow-sm grid grid-cols-1 md:grid-cols-2 gap-md">
         <div>
           <div className="flex justify-between text-body-sm mb-micro">
-            <span className="font-medium text-on-surface">Pneumonia Model Score ({MODEL_DISPLAY[activeModel] ?? activeModel})</span>
+            <span className="font-medium text-on-surface">Pneumonia Model Score ({MODEL_DISPLAY[primaryModelId] ?? primaryModelId})</span>
             <span className="font-semibold tabular-nums">{(pneuScore * 100).toFixed(1)}%</span>
           </div>
           <div className="w-full h-2.5 bg-surface-muted rounded-full overflow-hidden">
