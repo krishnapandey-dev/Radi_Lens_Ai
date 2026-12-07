@@ -127,9 +127,17 @@ export function PatientFormPage() {
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (saveMutation.isPending) return;
     if (!fullName.trim()) {
       setFormError('Please enter the patient name.');
       return;
+    }
+    if (ageYears.trim()) {
+      const parsed = Number(ageYears.trim());
+      if (Number.isNaN(parsed) || !Number.isInteger(parsed) || parsed < 0 || parsed > 130) {
+        setFormError('Please enter a valid whole-number age between 0 and 130.');
+        return;
+      }
     }
     setFormError(null);
     saveMutation.mutate();

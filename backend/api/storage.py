@@ -100,6 +100,9 @@ class _StoredPatient:
     status: Literal["Active", "Archived"]
     created_at: str
     updated_at: str
+    full_name: str | None = None
+    age_years: int | None = None
+    gender: Literal["Female", "Male", "Other", "Unspecified"] | None = None
 
 
 @dataclass
@@ -334,6 +337,9 @@ class InMemoryStateStore:
         )
         return PatientRecord(
             patient_id=raw.patient_id,
+            full_name=raw.full_name,
+            age_years=raw.age_years,
+            gender=raw.gender,
             age_band=raw.age_band,
             sex=raw.sex,
             cohort=raw.cohort,
@@ -529,7 +535,7 @@ class InMemoryStateStore:
 
     def create_patient(self, user_id: str, payload: PatientCreateRequest) -> PatientRecord:
         with self._lock:
-            pid = payload.patient_id or f"PT-{int(uuid.uuid4().int % 900000) + 100000}"
+            pid = (payload.patient_id or f"PT-{int(uuid.uuid4().int % 900000) + 100000}").upper()
             key = (user_id, pid)
             if key in self._patients:
                 raise PatientConflictError(
@@ -539,6 +545,9 @@ class InMemoryStateStore:
             raw = _StoredPatient(
                 user_id=user_id,
                 patient_id=pid,
+                full_name=payload.full_name,
+                age_years=payload.age_years,
+                gender=payload.gender,
                 age_band=payload.age_band,
                 sex=payload.sex,
                 cohort=payload.cohort,
@@ -582,6 +591,12 @@ class InMemoryStateStore:
             raw = self._patients.get((user_id, patient_id.upper()))
             if raw is None:
                 return None
+            if patch.full_name is not None:
+                raw.full_name = patch.full_name
+            if patch.age_years is not None:
+                raw.age_years = patch.age_years
+            if patch.gender is not None:
+                raw.gender = patch.gender
             if patch.age_band is not None:
                 raw.age_band = patch.age_band
             if patch.sex is not None:
