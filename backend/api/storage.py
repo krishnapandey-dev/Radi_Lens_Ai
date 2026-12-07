@@ -557,17 +557,18 @@ class InMemoryStateStore:
                 updated_at=now,
             )
             self._patients[key] = raw
+            display_label = (payload.full_name or "").strip() or raw.patient_id
             self.add_activity(
                 user_id,
-                event="Created pseudonymous patient record",
+                event="Created patient record",
                 context=raw.patient_id,
                 status="Saved",
             )
             self.add_notification(
                 user_id,
                 kind="patient",
-                title=f"Patient Created — {raw.patient_id}",
-                message=f"Pseudonymous cohort record {raw.patient_id} ({raw.status}) registered.",
+                title=f"Patient Added — {display_label}",
+                message=f"Patient record for {display_label} ({raw.patient_id}) registered.",
                 related_id=raw.patient_id,
                 link_to=f"/patients/{raw.patient_id}",
             )

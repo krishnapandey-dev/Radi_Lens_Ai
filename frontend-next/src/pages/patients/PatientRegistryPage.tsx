@@ -11,7 +11,7 @@ import {
   UserPlus,
 } from 'lucide-react';
 import { useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { AppShell } from '../../components/ui/AppShell';
 import { StatusBadge } from '../../components/ui/StatusBadge';
 import { useAuth } from '../../context/AuthContext';
@@ -28,7 +28,8 @@ type SortOption = 'updated_at' | 'analysis_count' | 'patient_id';
 export function PatientRegistryPage() {
   const { user } = useAuth();
   const queryClient = useQueryClient();
-  const [searchQuery, setSearchQuery] = useState('');
+  const [searchParams] = useSearchParams();
+  const [searchQuery, setSearchQuery] = useState(searchParams.get('q') ?? '');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('All');
   const [sortBy, setSortBy] = useState<SortOption>('updated_at');
   const [pageOffset, setPageOffset] = useState(0);
@@ -85,14 +86,17 @@ export function PatientRegistryPage() {
 
   const items = patientsQuery.data?.items ?? [];
   const total = patientsQuery.data?.total ?? 0;
+  const deleteTargetPatient = deleteTargetId
+    ? items.find((p) => p.patient_id === deleteTargetId) ?? null
+    : null;
 
   return (
-    <AppShell breadcrumbs={[{ label: 'Dashboard', to: '/dashboard' }, { label: 'Patient Records' }]}>
+    <AppShell breadcrumbs={[{ label: 'Workspace', to: '/dashboard' }, { label: 'Patients' }]}>
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-md">
         <div>
-          <h1 className="font-headline text-headline-lg text-on-surface">Patient Registry</h1>
+          <h1 className="font-headline text-headline-lg text-on-surface">Patients</h1>
           <p className="font-body text-body-md text-on-surface-variant">
-            Pseudonymous research cohorts and linked chest radiograph histories persisted in PostgreSQL.
+            Manage patient records and linked chest X-ray analyses.
           </p>
         </div>
 
@@ -101,7 +105,7 @@ export function PatientRegistryPage() {
           className="inline-flex items-center gap-xs min-h-10 px-md py-xs rounded-sm bg-primary text-on-primary hover:bg-primary-hover font-label text-label-lg self-start"
         >
           <UserPlus className="w-4 h-4" aria-hidden="true" />
-          New Patient Record
+          New Patient
         </Link>
       </div>
 
@@ -119,8 +123,8 @@ export function PatientRegistryPage() {
               setSearchQuery(e.target.value);
               setPageOffset(0);
             }}
-            placeholder="Search by pseudonymous ID, cohort, or notes..."
-            aria-label="Search patient registry"
+            placeholder="Search by patient name or ID..."
+            aria-label="Search patients"
             className="w-full min-h-10 pl-9 pr-sm py-xs rounded-sm border border-outline bg-surface text-body-md text-on-surface focus:outline-none focus:border-primary"
           />
         </div>
@@ -190,16 +194,16 @@ export function PatientRegistryPage() {
           <div className="w-12 h-12 rounded-full bg-surface-muted flex items-center justify-center text-primary">
             <FolderPlus className="w-6 h-6" aria-hidden="true" />
           </div>
-          <h2 className="font-title text-title-lg text-on-surface">No patient records found</h2>
+          <h2 className="font-title text-title-lg text-on-surface">No patients found</h2>
           <p className="font-body text-body-sm text-on-surface-variant max-w-md">
-            Create a pseudonymous patient record (e.g., PT-0501) to group multi-visit chest radiographs, or adjust your active filters.
+            Add a patient record to link chest X-ray analyses over time, or adjust your active filters.
           </p>
           <Link
             to="/patients/new"
             className="mt-xs inline-flex items-center gap-xs min-h-10 px-md py-xs rounded-sm bg-primary text-on-primary hover:bg-primary-hover font-label text-label-lg"
           >
             <UserPlus className="w-4 h-4" aria-hidden="true" />
-            Create First Patient Record
+            New Patient
           </Link>
         </section>
       ) : (
@@ -207,9 +211,9 @@ export function PatientRegistryPage() {
           <table className="w-full text-left border-collapse">
             <thead>
               <tr className="border-b border-outline bg-surface font-label text-label-md text-text-muted">
-                <th className="py-sm px-md">Patient ID</th>
-                <th className="py-sm px-md">Age Band / Sex</th>
-                <th className="py-sm px-md">Cohort</th>
+                <th className="py-sm px-md">Patient</th>
+                <th className="py-sm px-md">Age</th>
+                <th className="py-sm px-md">Gender</th>
                 <th className="py-sm px-md">Analyses</th>
                 <th className="py-sm px-md">Status</th>
                 <th className="py-sm px-md">Last Updated</th>
@@ -217,17 +221,36 @@ export function PatientRegistryPage() {
               </tr>
             </thead>
             <tbody className="divide-y divide-outline font-body text-body-sm">
-              {items.map((patient) => (
+              {items.map((patient) => {
+                const displayName = patient.full_name?.trim() || 'Name not recorded';
+                const ageDisplay =
+                  patient.age_years !== null && patient.age_years !== undefined
+                    ? `${patient.age_years} yrs`
+                    : patient.age_band && patient.age_band !== 'Unspecified'
+                      ? patient.age_band
+                      : '—';
+                const genderDisplay =
+                  patient.gender && patient.gender !== 'Unspecified'
+                    ? patient.gender
+                    : patient.sex === 'F'
+                      ? 'Female'
+                      : patient.sex === 'M'
+                        ? 'Male'
+                        : 'Unspecified';
+                return (
                 <tr key={patient.patient_id} className="hover:bg-surface-muted/40">
-                  <td className="py-sm px-md font-mono text-mono-sm font-medium text-on-surface">
-                    <Link to={`/patients/${patient.patient_id}`} className="text-primary hover:underline">
-                      {patient.patient_id}
+                  <td className="py-sm px-md">
+                    <Link to={`/patients/${patient.patient_id}`} className="font-medium text-primary hover:underline block">
+                      {displayName}
                     </Link>
+                    <span className="font-mono text-xs text-text-muted">{patient.patient_id}</span>
+                  </td>
+                  <td className="py-sm px-md text-on-surface-variant tabular-nums">
+                    {ageDisplay}
                   </td>
                   <td className="py-sm px-md text-on-surface-variant">
-                    {patient.age_band} · {patient.sex}
+                    {genderDisplay}
                   </td>
-                  <td className="py-sm px-md text-on-surface-variant">{patient.cohort ?? 'General'}</td>
                   <td className="py-sm px-md tabular-nums font-medium text-on-surface">
                     {patient.analysis_count}
                   </td>
@@ -281,7 +304,8 @@ export function PatientRegistryPage() {
                     </div>
                   </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
 
@@ -323,10 +347,10 @@ export function PatientRegistryPage() {
         >
           <div className="bg-surface-card border border-outline rounded-md p-lg max-w-md w-full shadow-lg space-y-md">
             <h2 id="delete-patient-title" className="font-title text-title-lg text-on-surface">
-              Delete Patient {deleteTargetId}?
+              Delete {deleteTargetPatient?.full_name?.trim() || deleteTargetId}?
             </h2>
             <p className="font-body text-body-sm text-on-surface-variant">
-              This removes the pseudonymous patient record from PostgreSQL. Patients referenced by existing analyses cannot be deleted (409 Conflict).
+              This permanently removes this patient record ({deleteTargetId}). Patients with linked analyses cannot be deleted and can be archived instead.
             </p>
             <div className="flex justify-end gap-sm">
               <button

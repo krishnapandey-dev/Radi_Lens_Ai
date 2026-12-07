@@ -659,6 +659,7 @@ class PostgresStateStore:
                             payload.status,
                         ),
                     )
+                    display_label = (payload.full_name or "").strip() or pid
                     self._insert_activity(
                         conn, user_id, event="Created patient record", context=pid, status="Saved"
                     )
@@ -666,8 +667,8 @@ class PostgresStateStore:
                         conn,
                         user_id,
                         kind="patient",
-                        title=f"Patient Created — {pid}",
-                        message=f"Patient record {pid} ({payload.status}) registered.",
+                        title=f"Patient Added — {display_label}",
+                        message=f"Patient record for {display_label} ({pid}) registered.",
                         related_id=pid,
                         link_to=f"/patients/{pid}",
                     )

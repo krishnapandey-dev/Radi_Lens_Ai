@@ -5,6 +5,7 @@ import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { AppShell } from '../../components/ui/AppShell';
 import { StatusBadge } from '../../components/ui/StatusBadge';
 import { useAuth } from '../../context/AuthContext';
+import { usePatientNameMap } from '../../hooks/usePatientNameMap';
 import {
   ApiError,
   generateBackendReport,
@@ -20,6 +21,7 @@ export function AnalysisHistoryPage() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { user } = useAuth();
+  const { getPatientDisplay } = usePatientNameMap();
   const [searchParams] = useSearchParams();
 
   const [query, setQuery] = useState(searchParams.get('q') ?? '');
@@ -107,7 +109,7 @@ export function AnalysisHistoryPage() {
         <div>
           <h1 className="font-headline text-headline-lg text-on-surface">Analysis History</h1>
           <p className="font-body text-body-md text-on-surface-variant">
-            Browse, filter, and reopen real radiograph analyses persisted in PostgreSQL.
+            Browse, filter, and reopen saved chest X-ray analyses.
           </p>
         </div>
         <Link
@@ -308,10 +310,11 @@ export function AnalysisHistoryPage() {
                         {job.analysis_id}
                       </Link>
                     </td>
-                    <td className="py-sm px-md font-mono text-mono-sm text-on-surface-variant">
+                    <td className="py-sm px-md text-on-surface-variant">
                       {job.patient_id ? (
                         <Link to={`/patients/${job.patient_id}`} className="hover:underline">
-                          {job.patient_id}
+                          <span className="font-medium text-on-surface block">{getPatientDisplay(job.patient_id)}</span>
+                          <span className="font-mono text-xs text-text-muted">{job.patient_id}</span>
                         </Link>
                       ) : (
                         'Standalone'
