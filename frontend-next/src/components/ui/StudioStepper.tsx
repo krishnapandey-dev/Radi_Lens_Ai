@@ -1,10 +1,10 @@
 import { CheckCircle2 } from 'lucide-react';
 
 const STEPS = [
-  { step: 1, label: 'Image Upload' },
-  { step: 2, label: 'Configuration' },
-  { step: 3, label: 'Review & Analyze' },
-  { step: 4, label: 'Results & XAI' },
+  { step: 1, label: 'Upload' },
+  { step: 2, label: 'Analysis Type' },
+  { step: 3, label: 'Processing' },
+  { step: 4, label: 'Results' },
 ];
 
 export function StudioStepper({ currentStep }: { currentStep: 1 | 2 | 3 | 4 }) {

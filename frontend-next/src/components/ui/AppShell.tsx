@@ -39,10 +39,10 @@ interface NavItem {
 
 const NAV_ITEMS: NavItem[] = [
   { label: 'Overview', to: '/dashboard', icon: LayoutDashboard },
-  { label: 'AI Diagnostic Studio', to: '/studio/upload', icon: ScanLine },
-  { label: 'Patient Records', to: '/patients', icon: FolderKanban },
+  { label: 'X-ray Analysis', to: '/studio/upload', icon: ScanLine },
+  { label: 'Patients', to: '/patients', icon: FolderKanban },
   { label: 'Analysis History', to: '/history', icon: History },
-  { label: 'Reports', to: '/reports', icon: FileText },
+  { label: 'Analysis Reports', to: '/reports', icon: FileText },
   { label: 'Analytics', to: '/analytics', icon: BarChart3 },
   { label: 'Model Library', to: '/models', icon: Cpu },
   { label: 'Notifications', to: '/notifications', icon: Bell },

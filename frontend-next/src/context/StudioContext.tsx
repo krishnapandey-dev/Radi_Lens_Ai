@@ -40,6 +40,12 @@ interface StudioContextValue {
   setLinkageMode: React.Dispatch<React.SetStateAction<PatientLinkageMode>>;
   selectedPatientId: string;
   setSelectedPatientId: React.Dispatch<React.SetStateAction<string>>;
+  newPatientName: string;
+  setNewPatientName: React.Dispatch<React.SetStateAction<string>>;
+  newPatientAge: string;
+  setNewPatientAge: React.Dispatch<React.SetStateAction<string>>;
+  newPatientGender: 'Female' | 'Male' | 'Other' | 'Unspecified';
+  setNewPatientGender: React.Dispatch<React.SetStateAction<'Female' | 'Male' | 'Other' | 'Unspecified'>>;
   newPatientAlias: string;
   setNewPatientAlias: React.Dispatch<React.SetStateAction<string>>;
   newPatientAgeBand: string;
@@ -73,15 +79,15 @@ export const EMPTY_UPLOAD: UploadedImageState = {
 };
 
 const DEFAULT_CONFIG: AnalysisRequest = {
-  mode: 'comparative',
-  model_ids: ['resnet18', 'densenet121', 'vgg16', 'davit_tiny'],
-  primary_model_id: 'densenet121',
+  mode: 'quick',
+  model_ids: ['davit_tiny'],
+  primary_model_id: 'davit_tiny',
   explanations: ['gradcam'],
-  run_segmentation: true,
+  run_segmentation: false,
   use_lung_focused_input: false,
   target_class_index: null,
   save_artifacts: true,
-  compute_attribution_proxy: true,
+  compute_attribution_proxy: false,
   attribution_proxy_threshold: 0.5,
 };
 
@@ -93,6 +99,9 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [linkageMode, setLinkageMode] = useState<PatientLinkageMode>('standalone');
   const [selectedPatientId, setSelectedPatientId] = useState('');
+  const [newPatientName, setNewPatientName] = useState('');
+  const [newPatientAge, setNewPatientAge] = useState('');
+  const [newPatientGender, setNewPatientGender] = useState<'Female' | 'Male' | 'Other' | 'Unspecified'>('Unspecified');
   const [newPatientAlias, setNewPatientAlias] = useState('PT-0501');
   const [newPatientAgeBand, setNewPatientAgeBand] = useState('40–49');
   const [config, setConfig] = useState<AnalysisRequest>(DEFAULT_CONFIG);
@@ -198,6 +207,12 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         setLinkageMode,
         selectedPatientId,
         setSelectedPatientId,
+        newPatientName,
+        setNewPatientName,
+        newPatientAge,
+        setNewPatientAge,
+        newPatientGender,
+        setNewPatientGender,
         newPatientAlias,
         setNewPatientAlias,
         newPatientAgeBand,
