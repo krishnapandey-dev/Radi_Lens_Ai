@@ -189,6 +189,30 @@ export function ResultsExplainabilityPage() {
   const normScore = primaryPrediction?.normal_probability ?? 0;
   const modeLabel = result.mode === 'deep' ? 'Deep Analysis' : result.mode === 'quick' ? 'Quick Analysis' : `${result.mode} Analysis`;
 
+  const pneuVotes = result.comparison?.vote_counts?.PNEUMONIA ?? 0;
+  const normVotes = result.comparison?.vote_counts?.NORMAL ?? 0;
+  const isTwoTwoSplit = pneuVotes === 2 && normVotes === 2;
+  const agreementLabel = !result.comparison || modelKeys.length <= 1
+    ? 'Single-Model Run'
+    : result.comparison.unanimous_agreement
+      ? `Unanimous (${pneuVotes > 0 ? `${pneuVotes} Pneumonia` : `${normVotes} Normal`})`
+      : isTwoTwoSplit
+        ? '2–2 Model Split (Disagreement)'
+        : `Partial Disagreement (${pneuVotes} Pneumonia, ${normVotes} Normal)`;
+
+  const raleSummary =
+    result.severity?.rale_inspired_score_out_of_16 !== null &&
+    result.severity?.rale_inspired_score_out_of_16 !== undefined
+      ? `${result.severity.rale_inspired_score_out_of_16.toFixed(1)} / 16 (Experimental)`
+      : 'Unavailable';
+  const severitySummary =
+    result.severity?.severity_category &&
+    result.severity.severity_category !== 'UNAVAILABLE_EXPERIMENTAL'
+      ? result.severity.severity_category
+      : 'Unavailable';
+  const regAttr = activeExplanation?.regional_attribution ?? null;
+  const explainedTarget = activeExplanation?.explained_target_class ?? headlineClass ?? 'PNEUMONIA';
+
   return (
     <AppShell
       breadcrumbs={[
@@ -259,7 +283,10 @@ export function ResultsExplainabilityPage() {
         <div className="p-md rounded-sm bg-warning-container/60 border border-warning/30 flex items-start gap-xs" role="status">
           <AlertTriangle className="w-5 h-5 text-on-warning-container mt-micro shrink-0" aria-hidden="true" />
           <p className="font-body text-body-sm text-on-warning-container">
-            <strong>Models Disagreed:</strong> Individual AI models produced different assessments on this chest X-ray. Review the Model Comparison tab for details.
+            <strong>{isTwoTwoSplit ? '2–2 Model Split:' : 'Models Disagreed:'}</strong>{' '}
+            {isTwoTwoSplit
+              ? `2 models predicted PNEUMONIA and 2 models predicted NORMAL. The primary assessment reflects ${MODEL_DISPLAY[primaryModelId] ?? primaryModelId} and should not be interpreted as unanimous agreement.`
+              : 'Individual AI models produced different assessments on this chest X-ray. Review the Model Comparison tab for details.'}
           </p>
         </div>
       )}
@@ -307,7 +334,8 @@ export function ResultsExplainabilityPage() {
               availableTechniques={allTechs}
               selectedTechnique={activeTech}
               onSelectTechnique={setSelectedTech}
-              targetClass={activeExplanation?.explained_target_class ?? headlineClass ?? 'PNEUMONIA'}
+              targetClass={explainedTarget}
+              selectedModelPneumoniaScore={activePrediction?.pneumonia_probability ?? null}
             />
           )}
         </div>
@@ -317,21 +345,66 @@ export function ResultsExplainabilityPage() {
           {activeExplanation && activeTech ? (
             <>
               <p className="font-body text-body-sm text-on-surface-variant">
-                Colored regions highlight areas of the chest X-ray that influenced the AI assessment. They are not confirmed disease boundaries.
+                {explainedTarget === 'NORMAL'
+                  ? 'Colored regions highlight areas of the chest X-ray that supported the NORMAL (non-pneumonia) classification. This is not pneumonia lesion localization.'
+                  : 'Colored regions highlight areas of the chest X-ray that influenced the PNEUMONIA assessment. They are not confirmed disease boundaries.'}
               </p>
               <dl className="space-y-xs font-body text-body-sm pt-xs border-t border-outline">
                 <div className="flex justify-between gap-xs">
-                  <dt className="text-text-muted">Model</dt>
+                  <dt className="text-text-muted">Overall AI Assessment</dt>
+                  <dd className="font-medium text-on-surface">{headlineText}</dd>
+                </div>
+                <div className="flex justify-between gap-xs">
+                  <dt className="text-text-muted">Primary Model Score</dt>
+                  <dd className="font-medium text-on-surface tabular-nums">
+                    {(pneuScore * 100).toFixed(1)}% ({MODEL_DISPLAY[primaryModelId] ?? primaryModelId})
+                  </dd>
+                </div>
+                <div className="flex justify-between gap-xs">
+                  <dt className="text-text-muted">Normal-Class Score</dt>
+                  <dd className="font-medium text-on-surface tabular-nums">{(normScore * 100).toFixed(1)}%</dd>
+                </div>
+                <div className="flex justify-between gap-xs">
+                  <dt className="text-text-muted">Model Agreement</dt>
+                  <dd className="font-medium text-on-surface">{agreementLabel}</dd>
+                </div>
+                <div className="flex justify-between gap-xs">
+                  <dt className="text-text-muted">RALE Score</dt>
+                  <dd className="font-medium text-on-surface">{raleSummary}</dd>
+                </div>
+                <div className="flex justify-between gap-xs">
+                  <dt className="text-text-muted">Pneumonia Severity</dt>
+                  <dd className="font-medium text-on-surface">{severitySummary}</dd>
+                </div>
+                <div className="flex justify-between gap-xs pt-xs border-t border-outline">
+                  <dt className="text-text-muted">Explanation Model</dt>
                   <dd className="font-medium text-on-surface">{MODEL_DISPLAY[activeModel] ?? activeModel}</dd>
                 </div>
                 <div className="flex justify-between gap-xs">
-                  <dt className="text-text-muted">Method</dt>
-                  <dd className="font-medium text-on-surface">{TECH_META[activeTech].label}</dd>
+                  <dt className="text-text-muted">Method &amp; Target</dt>
+                  <dd className="font-medium text-on-surface">
+                    {TECH_META[activeTech].label} · {explainedTarget}
+                  </dd>
                 </div>
                 <div>
                   <dt className="text-text-muted">Method Type</dt>
                   <dd className="text-on-surface-variant">{TECH_META[activeTech].methodType}</dd>
                 </div>
+                {regAttr && regAttr.status === 'success' && (
+                  <div className="pt-xs border-t border-outline space-y-micro">
+                    <dt className="text-text-muted">Regional AI Attention</dt>
+                    <dd className="text-on-surface">
+                      <span className="block">
+                        Highest focus: <strong>{regAttr.highest_attribution_region}</strong>
+                      </span>
+                      <span className="block text-xs text-on-surface-variant tabular-nums">
+                        Left Lung {((regAttr.left_lung_contribution_fraction ?? 0) * 100).toFixed(1)}% · Right Lung{' '}
+                        {((regAttr.right_lung_contribution_fraction ?? 0) * 100).toFixed(1)}% · Inside Lungs{' '}
+                        {((regAttr.inside_lung_fraction ?? 0) * 100).toFixed(1)}%
+                      </span>
+                    </dd>
+                  </div>
+                )}
               </dl>
             </>
           ) : (

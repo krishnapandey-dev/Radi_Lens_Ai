@@ -190,10 +190,10 @@ class InferenceWorker:
                 self._record_failure(task, "Uploaded image record is missing for caller.")
                 return
 
-            if upload.review_status != "approved" or upload.reviewed_sha256 != upload.sha256:
+            if upload.review_status not in ("auto_accepted", "approved") or upload.reviewed_sha256 != upload.sha256:
                 self._record_failure(
                     task,
-                    "Upload has not passed trusted reviewer approval for its exact SHA-256 digest.",
+                    "Upload has not passed suitability validation for its exact SHA-256 digest.",
                 )
                 return
 

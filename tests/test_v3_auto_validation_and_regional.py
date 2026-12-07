@@ -1,0 +1,137 @@
+"""Focused tests for V3 automatic upload validation and regional lung attribution."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+from backend.ml.pipeline import RadiLensPipeline
+from backend.ml.regional_attribution import compute_regional_lung_attribution
+from backend.schemas import SpatialTransform, XAITechnique
+
+
+def _sample_transform(w: int = 100, h: int = 100) -> SpatialTransform:
+    return SpatialTransform(
+        encoded_width=w,
+        encoded_height=h,
+        exif_transposed=False,
+        normalized_width=w,
+        normalized_height=h,
+        resize_strategy="direct_bilinear",
+        resized_width=w,
+        resized_height=h,
+        scale_x=1.0,
+        scale_y=1.0,
+        crop_box=(0, 0, w, h),
+        padding_box=(0, 0, 0, 0),
+        classifier_width=w,
+        classifier_height=h,
+        observed_region_in_normalized=(0.0, 0.0, float(w), float(h)),
+        observed_area_fraction=1.0,
+    )
+
+
+def test_regional_lung_attribution_math_and_signed_separation():
+    h, w = 100, 100
+    # Radiological convention: patient's right lung on image left (x < 50), patient's left lung on image right (x >= 50)
+    right_mask = np.zeros((h, w), dtype=np.uint8)
+    left_mask = np.zeros((h, w), dtype=np.uint8)
+    right_mask[10:90, 10:45] = 1
+    left_mask[10:90, 55:90] = 1
+
+    # Raw signed attribution map (e.g. LIME/SHAP):
+    # Strongest positive evidence in Left Lower (y >= 50, x >= 55)
+    # Negative evidence in Right Upper (y < 50, x < 45)
+    # Some outside-lung positive evidence in corner (0:10, 0:10)
+    raw = np.zeros((h, w), dtype=np.float32)
+    raw[55:85, 60:85] = 2.0   # Left Lower positive
+    raw[15:40, 15:40] = -1.5  # Right Upper negative
+    raw[15:40, 60:85] = 0.5   # Left Upper positive
+    raw[0:5, 0:5] = 1.0       # Outside lung positive
+
+    res = compute_regional_lung_attribution(
+        left_mask=left_mask,
+        right_mask=right_mask,
+        raw_attribution_map=raw,
+        transform=_sample_transform(w, h),
+        model_id="davit_tiny",
+        technique=XAITechnique.SHAP,
+        explained_target_class="PNEUMONIA",
+        attribution_type="signed_contribution",
+    )
+
+    assert res.status == "success"
+    assert res.highest_attribution_region == "Left Lower Lung"
+    assert abs((res.left_lung_contribution_fraction or 0.0) + (res.right_lung_contribution_fraction or 0.0) - 1.0) < 1e-4
+    q_sum = (
+        (res.left_upper_contribution_fraction or 0.0)
+        + (res.left_lower_contribution_fraction or 0.0)
+        + (res.right_upper_contribution_fraction or 0.0)
+        + (res.right_lower_contribution_fraction or 0.0)
+    )
+    assert abs(q_sum - 1.0) < 1e-4
+    assert abs((res.inside_lung_fraction or 0.0) + (res.outside_lung_fraction or 0.0) - 1.0) < 1e-4
+    assert res.has_negative_evidence is True
+    assert (res.right_lung_negative_fraction or 0.0) > 0.99
+
+
+def test_regional_lung_attribution_handles_missing_and_zero():
+    missing = compute_regional_lung_attribution(
+        left_mask=None,
+        right_mask=None,
+        raw_attribution_map=np.ones((10, 10), dtype=np.float32),
+        transform=_sample_transform(10, 10),
+        model_id="resnet18",
+        technique=XAITechnique.GRADCAM,
+        explained_target_class="NORMAL",
+        attribution_type="non_negative_activation",
+    )
+    assert missing.status == "unavailable"
+
+    mask = np.ones((20, 20), dtype=np.uint8)
+    zero = compute_regional_lung_attribution(
+        left_mask=mask,
+        right_mask=np.zeros((20, 20), dtype=np.uint8),
+        raw_attribution_map=np.zeros((20, 20), dtype=np.float32),
+        transform=_sample_transform(20, 20),
+        model_id="resnet18",
+        technique=XAITechnique.GRADCAM,
+        explained_target_class="NORMAL",
+        attribution_type="non_negative_activation",
+    )
+    assert zero.status == "unavailable"
+
+
+def test_auto_upload_validation_accepts_frontal_cxr_and_rejects_negatives():
+    pipeline = RadiLensPipeline()
+
+    # 1. Real frontal CXR -> auto_accepted
+    cxr_path = Path("data/public_eval/00000001_000.png")
+    raw_bytes = cxr_path.read_bytes()
+    sha = hashlib.sha256(raw_bytes).hexdigest()
+    cxr_img = Image.open(io.BytesIO(raw_bytes))
+    accepted = pipeline.validate_uploaded_image(cxr_img, sha256=sha)
+    assert accepted.accepted is True
+    assert accepted.review_status == "auto_accepted"
+    assert accepted.validated_sha256 == sha
+
+    # 2. Color photograph -> auto_rejected
+    color_arr = np.zeros((256, 256, 3), dtype=np.uint8)
+    color_arr[:, :, 0] = 220
+    color_arr[:, :, 1] = 80
+    color_arr[:, :, 2] = 40
+    color_res = pipeline.validate_uploaded_image(Image.fromarray(color_arr, mode="RGB"), sha256="a" * 64)
+    assert color_res.accepted is False
+    assert color_res.review_status == "auto_rejected"
+
+    # 3. Synthetic grayscale non-CXR pattern -> auto_rejected
+    rng = np.random.default_rng(7)
+    yy, xx = np.mgrid[0:256, 0:256]
+    synth_gray = np.clip(128 + 60 * np.sin(xx / 20.0) * np.cos(yy / 20.0) + rng.normal(0, 10, (256, 256)), 0, 255).astype(np.uint8)
+    gray_res = pipeline.validate_uploaded_image(Image.fromarray(synth_gray, mode="L"), sha256="b" * 64)
+    assert gray_res.accepted is False
+    assert gray_res.review_status == "auto_rejected"

@@ -11,7 +11,7 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { AppShell } from '../../components/ui/AppShell';
 import { StatusBadge } from '../../components/ui/StatusBadge';
@@ -24,9 +24,7 @@ import {
   ApiError,
   createBackendPatient,
   deleteUpload,
-  fetchUpload,
   listBackendPatients,
-  submitUploadReview,
   uploadRadiograph,
 } from '../../services/apiClient';
 import type { PatientGender, PublicUploadResponse } from '../../types/radiology';
@@ -34,7 +32,7 @@ import type { PatientGender, PublicUploadResponse } from '../../types/radiology'
 export function StudioUploadPage() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const { user, profile } = useAuth();
+  const { user } = useAuth();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const {
     upload,
@@ -64,28 +62,6 @@ export function StudioUploadPage() {
     enabled: Boolean(user?.id),
   });
 
-  useEffect(() => {
-    if (!upload.uploadId || upload.reviewStatus !== 'pending_review') return;
-    const timer = window.setInterval(async () => {
-      try {
-        const latest = await fetchUpload(upload.uploadId as string);
-        setUpload((prev) =>
-          prev.uploadId === latest.upload_id
-            ? {
-                ...prev,
-                reviewStatus: latest.review_status,
-                reviewedSha256: latest.reviewed_sha256,
-                reviewerNote: latest.reviewer_note,
-              }
-            : prev,
-        );
-      } catch {
-        // Ignore transient poll errors
-      }
-    }, 5000);
-    return () => window.clearInterval(timer);
-  }, [upload.uploadId, upload.reviewStatus, setUpload]);
-
   const uploadMutation = useMutation({
     mutationFn: (file: File) => uploadRadiograph(file),
     onSuccess: (res: PublicUploadResponse) => {
@@ -107,7 +83,8 @@ export function StudioUploadPage() {
         reviewerNote: res.reviewer_note,
         isUploading: false,
         uploadError: null,
-        reviewerAcknowledged: res.review_status === 'approved',
+        reviewerAcknowledged:
+          res.review_status === 'auto_accepted' || res.review_status === 'approved',
       });
     },
     onError: (err: unknown) => {
@@ -137,28 +114,6 @@ export function StudioUploadPage() {
     onError: (err: unknown) => {
       const detail = err instanceof ApiError ? err.detail : 'Unable to remove image.';
       setUpload((prev) => ({ ...prev, uploadError: detail }));
-    },
-  });
-
-  const reviewMutation = useMutation({
-    mutationFn: (params: {
-      uploadId: string;
-      decision: 'approved' | 'rejected';
-      expectedSha256: string;
-    }) =>
-      submitUploadReview(params.uploadId, {
-        decision: params.decision,
-        expected_sha256: params.expectedSha256,
-        note: 'Confirmed frontal chest X-ray',
-      }),
-    onSuccess: (updated) => {
-      setUpload((prev) => ({
-        ...prev,
-        reviewStatus: updated.review_status,
-        reviewedSha256: updated.reviewed_sha256,
-        reviewerNote: updated.reviewer_note,
-        reviewerAcknowledged: updated.review_status === 'approved',
-      }));
     },
   });
 
@@ -295,8 +250,13 @@ export function StudioUploadPage() {
     navigate('/studio/configure');
   };
 
+  const isUploadAccepted =
+    upload.reviewStatus === 'auto_accepted' || upload.reviewStatus === 'approved';
   const hasValidUpload =
-    Boolean(upload.uploadId) && upload.validationError === null && !upload.isUploading;
+    Boolean(upload.uploadId) &&
+    upload.validationError === null &&
+    !upload.isUploading &&
+    isUploadAccepted;
   const patientValid =
     linkageMode === 'standalone' ||
     (linkageMode === 'existing' &&
@@ -307,11 +267,9 @@ export function StudioUploadPage() {
 
   const statusLabel = upload.validationError
     ? 'This image could not be processed'
-    : upload.reviewStatus === 'approved'
-      ? 'Image ready for analysis'
-      : upload.reviewStatus === 'rejected'
-        ? 'Please upload a frontal chest X-ray'
-        : 'This image requires additional confirmation';
+    : isUploadAccepted
+      ? 'Image validated & ready for analysis'
+      : 'Please upload a frontal chest X-ray';
 
   return (
     <AppShell
@@ -421,15 +379,9 @@ export function StudioUploadPage() {
                 <div className="flex flex-wrap items-center justify-between gap-sm">
                   <div className="flex items-center gap-xs">
                     <StatusBadge
-                      tone={
-                        upload.reviewStatus === 'approved'
-                          ? 'success'
-                          : upload.reviewStatus === 'rejected'
-                            ? 'error'
-                            : 'warning'
-                      }
+                      tone={isUploadAccepted ? 'success' : 'error'}
                       label={statusLabel}
-                      icon={upload.reviewStatus === 'approved' ? CheckCircle2 : AlertCircle}
+                      icon={isUploadAccepted ? CheckCircle2 : AlertCircle}
                     />
                   </div>
 
@@ -460,29 +412,6 @@ export function StudioUploadPage() {
                   </div>
                 </div>
 
-                {profile?.is_reviewer && upload.reviewStatus === 'pending_review' && upload.sha256 && (
-                  <div className="p-sm rounded-sm bg-surface border border-outline flex flex-wrap items-center justify-between gap-sm">
-                    <span className="font-body text-body-sm text-on-surface-variant">
-                      Reviewer confirmation required before analysis:
-                    </span>
-                    <div className="flex items-center gap-xs">
-                      <button
-                        type="button"
-                        disabled={reviewMutation.isPending}
-                        onClick={() =>
-                          reviewMutation.mutate({
-                            uploadId: upload.uploadId as string,
-                            decision: 'approved',
-                            expectedSha256: upload.sha256 as string,
-                          })
-                        }
-                        className="min-h-9 px-md rounded-sm bg-primary text-on-primary font-label text-label-md hover:bg-primary-hover"
-                      >
-                        Confirm Frontal X-ray
-                      </button>
-                    </div>
-                  </div>
-                )}
               </div>
             )}
           </article>

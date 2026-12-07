@@ -172,9 +172,16 @@ class PostgresStateStore:
             size_bytes=int(row["size_bytes"]),
             sha256=row["sha256"],
             content_type=row.get("content_type") or "application/octet-stream",
-            review_status=row.get("decision") or "pending_review",
-            reviewed_sha256=row.get("expected_sha256"),
-            reviewer_note=row.get("review_note"),
+            review_status=row.get("decision") or row.get("validation_status") or "pending_review",
+            reviewed_sha256=row.get("expected_sha256") or row.get("validated_sha256"),
+            reviewer_note=row.get("review_note") or row.get("validation_message"),
+            validation_source=(
+                "human_reviewer"
+                if row.get("decision")
+                else (row.get("validation_source") or "pending")
+            ),
+            validation_method=row.get("validation_method"),
+            validation_policy_version=row.get("validation_policy_version"),
             created_at=_iso(row["created_at"]),
         )
 
@@ -184,8 +191,9 @@ class PostgresStateStore:
                 conn.execute(
                     """
                     INSERT INTO public.uploads
-                        (upload_id, user_id, original_filename, storage_provider, storage_key, content_type, detected_format, width, height, size_bytes, sha256)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        (upload_id, user_id, original_filename, storage_provider, storage_key, content_type, detected_format, width, height, size_bytes, sha256,
+                         validation_status, validation_source, validation_method, validation_policy_version, validated_sha256, validation_message)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     """,
                     (
                         record.upload_id,
@@ -199,6 +207,12 @@ class PostgresStateStore:
                         record.height,
                         record.size_bytes,
                         record.sha256,
+                        record.review_status,
+                        record.validation_source,
+                        record.validation_method,
+                        record.validation_policy_version,
+                        record.reviewed_sha256,
+                        record.reviewer_note,
                     ),
                 )
 

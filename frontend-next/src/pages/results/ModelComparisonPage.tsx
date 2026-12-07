@@ -8,6 +8,13 @@ import { StatusBadge } from '../../components/ui/StatusBadge';
 import { useAnalysisWithArtifacts } from '../../hooks/useAnalysisQuery';
 import type { ModelPrediction } from '../../types/radiology';
 
+const MODEL_DISPLAY: Record<string, string> = {
+  davit_tiny: 'DaViT-Tiny',
+  densenet121: 'DenseNet121',
+  resnet18: 'ResNet18',
+  vgg16: 'VGG16',
+};
+
 export function ModelComparisonPage() {
   const { analysisId = '' } = useParams();
   const { job, result, isLoading, error } = useAnalysisWithArtifacts(analysisId);
@@ -39,8 +46,8 @@ export function ModelComparisonPage() {
   );
 
   const chartData = predictions.map((p) => ({
-    model: p.model_id,
-    score: p.pneumonia_probability ?? 0,
+    model: MODEL_DISPLAY[p.model_id] ?? p.model_id,
+    scorePct: Number(((p.pneumonia_probability ?? 0) * 100).toFixed(1)),
     predicted: p.predicted_class ?? 'NORMAL',
   }));
 
@@ -78,7 +85,9 @@ export function ModelComparisonPage() {
               ? 'Single-Model Run'
               : result.comparison?.unanimous_agreement
                 ? 'Unanimous Agreement'
-                : 'Partial Disagreement'}
+                : pneuVotes === normVotes && pneuVotes > 0
+                  ? '2–2 Model Split'
+                  : 'Partial Disagreement'}
           </span>
           <p className="font-body text-body-sm text-on-surface-variant mt-micro tabular-nums">
             {pneuVotes} PNEUMONIA · {normVotes} NORMAL ({predictions.length} model
@@ -88,7 +97,7 @@ export function ModelComparisonPage() {
         <article className="bg-surface-card border border-outline rounded-md p-md shadow-sm">
           <span className="font-label text-label-md text-text-muted block">Pneumonia Score Range</span>
           <span className="font-title text-title-lg text-on-surface tabular-nums">
-            {minScore.toFixed(3)} – {maxScore.toFixed(3)}
+            {(minScore * 100).toFixed(1)}% – {(maxScore * 100).toFixed(1)}%
           </span>
           <p className="font-body text-body-sm text-on-surface-variant mt-micro">
             Raw softmax probability spread across models
@@ -111,10 +120,13 @@ export function ModelComparisonPage() {
           <ResponsiveContainer width="100%" height="100%">
             <BarChart data={chartData} layout="vertical" margin={{ top: 4, right: 24, left: 24, bottom: 4 }}>
               <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" horizontal={false} />
-              <XAxis type="number" domain={[0, 1]} tick={{ fontSize: 12, fill: '#64748B' }} />
-              <YAxis type="category" dataKey="model" tick={{ fontSize: 12, fill: '#0F172A' }} width={90} />
-              <Tooltip contentStyle={{ borderRadius: '8px', borderColor: '#E2E8F0', fontSize: '12px' }} />
-              <Bar dataKey="score" name="P(PNEUMONIA)" radius={[0, 4, 4, 0]} maxBarSize={26}>
+              <XAxis type="number" domain={[0, 100]} unit="%" tick={{ fontSize: 12, fill: '#64748B' }} />
+              <YAxis type="category" dataKey="model" tick={{ fontSize: 12, fill: '#0F172A' }} width={100} />
+              <Tooltip
+                formatter={(val) => [`${val}%`, 'Pneumonia Score']}
+                contentStyle={{ borderRadius: '8px', borderColor: '#E2E8F0', fontSize: '12px' }}
+              />
+              <Bar dataKey="scorePct" name="Pneumonia Score" radius={[0, 4, 4, 0]} maxBarSize={26}>
                 {chartData.map((entry) => (
                   <Cell
                     key={entry.model}

@@ -379,16 +379,41 @@ async def create_upload(
 
     raw_bytes = b"".join(chunks)
     validation, decoded_img = validate_and_load_image(raw_bytes, config=cfg)
-    if decoded_img is not None:
-        decoded_img.close()
 
     if not validation.valid or not validation.detected_format:
+        if decoded_img is not None:
+            decoded_img.close()
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=validation.error or "Uploaded image failed validation.",
+            detail=validation.error or "Please upload a valid, uncorrupted JPEG or PNG chest X-ray image.",
         )
 
     sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    review_status = "pending_review"
+    reviewed_sha256: str | None = None
+    reviewer_note: str | None = None
+    validation_source = "pending"
+    validation_method: str | None = None
+    validation_policy_version: str | None = None
+
+    try:
+        if decoded_img is not None and hasattr(pipeline, "validate_uploaded_image"):
+            auto_decision = pipeline.validate_uploaded_image(decoded_img, sha256=sha256)
+            if not auto_decision.accepted:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=auto_decision.user_message,
+                )
+            review_status = auto_decision.review_status
+            reviewed_sha256 = auto_decision.validated_sha256
+            reviewer_note = auto_decision.user_message
+            validation_source = auto_decision.validation_source
+            validation_method = auto_decision.method
+            validation_policy_version = auto_decision.policy_version
+    finally:
+        if decoded_img is not None:
+            decoded_img.close()
+
     upload_id = f"upl_{uuid.uuid4().hex[:12]}"
     ext = "jpg" if validation.detected_format == "JPEG" else "png"
     media_type = "image/jpeg" if validation.detected_format == "JPEG" else "image/png"
@@ -409,7 +434,12 @@ async def create_upload(
                 size_bytes=validation.file_size_bytes or len(raw_bytes),
                 sha256=sha256,
                 content_type=media_type,
-                review_status="pending_review",
+                review_status=review_status,  # type: ignore[arg-type]
+                reviewed_sha256=reviewed_sha256,
+                reviewer_note=reviewer_note,
+                validation_source=validation_source,  # type: ignore[arg-type]
+                validation_method=validation_method,
+                validation_policy_version=validation_policy_version,
             )
             try:
                 store.save_upload(current_user.user_id, record)
@@ -820,12 +850,11 @@ def submit_analysis(
             detail=f"Upload '{payload.upload_id}' was not found.",
         )
 
-    if upload.review_status != "approved" or upload.reviewed_sha256 != upload.sha256:
+    if upload.review_status not in ("auto_accepted", "approved") or upload.reviewed_sha256 != upload.sha256:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=(
-                f"Upload '{payload.upload_id}' has review_status='{upload.review_status}'. "
-                "Trusted reviewer approval bound to the exact SHA-256 digest is required before inference."
+                "This image has not passed chest X-ray suitability validation for its exact file digest."
             ),
         )
 
