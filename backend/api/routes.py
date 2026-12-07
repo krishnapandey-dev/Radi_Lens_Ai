@@ -1,24 +1,35 @@
-"""FastAPI v1 endpoints for RadiLens Core AI and User-Isolated SaaS services."""
+"""FastAPI v1 endpoints for RadiLens Core AI, R2 Storage, and User-Isolated SaaS services."""
 
 from __future__ import annotations
 
-import hashlib
-import uuid
+from contextlib import ExitStack
 from datetime import datetime, timezone
+import hashlib
 from pathlib import Path
+import tempfile
 from typing import Literal
+import uuid
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile, status
-from fastapi.responses import FileResponse
+from fastapi.responses import StreamingResponse
 from pydantic import ValidationError
 
 from backend.api.analytics import (
-    build_research_export_zip,
+    build_research_export_spool,
     compute_analytics_summary,
     compute_dashboard_summary,
     compute_storage_usage,
 )
 from backend.api.config import ApiSettings
+from backend.api.object_storage import (
+    ObjectNotFoundError,
+    ObjectStorage,
+    ObjectStorageError,
+    StorageQuotaExceededError,
+    StorageQuotaManager,
+    build_report_key,
+    build_upload_key,
+)
 from backend.api.pdf_reports import generate_analysis_pdf_report
 from backend.api.schemas import (
     AnalyticsResponse,
@@ -52,15 +63,16 @@ from backend.api.schemas import (
 from backend.api.security import (
     AuthenticatedUser,
     get_api_settings,
-    is_path_within,
     require_authenticated_user,
     require_trusted_reviewer,
 )
 from backend.api.storage import (
     PatientConflictError,
     StateRepository,
+    StoredArtifactRecord,
     StoredReportRecord,
     StoredUploadRecord,
+    UploadConflictError,
 )
 from backend.api.worker import InferenceWorker, QueueFullError, QueuedInferenceTask
 from backend.ml.architectures import resolve_device
@@ -86,6 +98,14 @@ def _get_worker(request: Request) -> InferenceWorker:
 
 def _get_pipeline(request: Request):
     return request.app.state.pipeline
+
+
+def _get_storage(request: Request) -> ObjectStorage:
+    return request.app.state.storage
+
+
+def _get_quota(request: Request) -> StorageQuotaManager:
+    return request.app.state.quota
 
 
 def _build_model_metadata(pipeline, model_id: str) -> ModelMetadataItem:
@@ -204,6 +224,7 @@ def get_health(
     pipeline = _get_pipeline(request)
     worker = _get_worker(request)
     store = _get_store(request)
+    storage = _get_storage(request)
     device = resolve_device(pipeline.config.device_preference).type
     return HealthResponse(
         status="ok" if worker.is_alive else "degraded",
@@ -215,6 +236,7 @@ def get_health(
         worker_alive=worker.is_alive,
         models_registered=len(pipeline.registry.supported_models),
         persistence_mode=store.persistence_mode,
+        storage_provider=storage.provider_name,
     )
 
 
@@ -331,6 +353,8 @@ async def create_upload(
 ) -> PublicUploadResponse:
     pipeline = _get_pipeline(request)
     store = _get_store(request)
+    storage = _get_storage(request)
+    quota = _get_quota(request)
     cfg = pipeline.config
 
     max_bytes = cfg.max_image_bytes
@@ -364,30 +388,45 @@ async def create_upload(
     sha256 = hashlib.sha256(raw_bytes).hexdigest()
     upload_id = f"upl_{uuid.uuid4().hex[:12]}"
     ext = "jpg" if validation.detected_format == "JPEG" else "png"
+    media_type = "image/jpeg" if validation.detected_format == "JPEG" else "image/png"
+    object_key = build_upload_key(current_user.user_id, upload_id, ext)
 
-    uploads_dir = Path(settings.uploads_dir)
-    uploads_dir.mkdir(parents=True, exist_ok=True)
-    stored_path = uploads_dir / f"{upload_id}.{ext}"
-    if not is_path_within(stored_path, uploads_dir):
+    try:
+        with quota.reserve(store, current_user.user_id, len(raw_bytes)):
+            storage.put_bytes(object_key, raw_bytes, content_type=media_type)
+            record = StoredUploadRecord(
+                upload_id=upload_id,
+                user_id=current_user.user_id,
+                original_filename=Path(file.filename or f"{upload_id}.{ext}").name,
+                stored_path=Path(object_key),
+                storage_provider=storage.provider_name,
+                detected_format=validation.detected_format,
+                width=validation.encoded_width or 0,
+                height=validation.encoded_height or 0,
+                size_bytes=validation.file_size_bytes or len(raw_bytes),
+                sha256=sha256,
+                review_status="pending_review",
+            )
+            try:
+                store.save_upload(current_user.user_id, record)
+            except Exception:
+                # Roll back stored binary if metadata persistence fails
+                try:
+                    storage.delete_object(object_key)
+                except Exception:
+                    pass
+                raise
+    except StorageQuotaExceededError as exc:
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to resolve private upload destination.",
-        )
-    stored_path.write_bytes(raw_bytes)
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=str(exc),
+        ) from exc
+    except ObjectStorageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=sanitize_error_message(exc, "upload_storage"),
+        ) from exc
 
-    record = StoredUploadRecord(
-        upload_id=upload_id,
-        user_id=current_user.user_id,
-        original_filename=Path(file.filename or f"{upload_id}.{ext}").name,
-        stored_path=stored_path,
-        detected_format=validation.detected_format,
-        width=validation.encoded_width or 0,
-        height=validation.encoded_height or 0,
-        size_bytes=validation.file_size_bytes or len(raw_bytes),
-        sha256=sha256,
-        review_status="pending_review",
-    )
-    store.save_upload(current_user.user_id, record)
     return record.to_public(settings.api_prefix)
 
 
@@ -412,21 +451,64 @@ def get_upload_image(
     upload_id: str,
     request: Request,
     current_user: AuthenticatedUser = Depends(require_authenticated_user),
-    settings: ApiSettings = Depends(get_api_settings),
-) -> FileResponse:
+) -> StreamingResponse:
     record = _get_store(request).get_upload(current_user.user_id, upload_id)
     if record is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Upload '{upload_id}' was not found.",
         )
-    if not is_path_within(record.stored_path, settings.uploads_dir) or not record.stored_path.is_file():
+    storage = _get_storage(request)
+    try:
+        stream = storage.iter_stream(str(record.stored_path))
+    except ObjectNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Stored image for upload '{upload_id}' is unavailable.",
-        )
+        ) from exc
+    except ObjectStorageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=sanitize_error_message(exc, "upload_stream"),
+        ) from exc
+
     media_type = "image/jpeg" if record.detected_format == "JPEG" else "image/png"
-    return FileResponse(path=record.stored_path, media_type=media_type)
+    return StreamingResponse(stream, media_type=media_type)
+
+
+@router.delete(
+    "/uploads/{upload_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    tags=["Uploads"],
+)
+def delete_upload(
+    upload_id: str,
+    request: Request,
+    current_user: AuthenticatedUser = Depends(require_authenticated_user),
+) -> Response:
+    store = _get_store(request)
+    storage = _get_storage(request)
+    try:
+        removed = store.delete_upload(current_user.user_id, upload_id)
+    except UploadConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+    if removed is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Upload '{upload_id}' was not found.",
+        )
+    try:
+        storage.delete_object(str(removed.stored_path))
+    except ObjectStorageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Upload metadata deleted, but object removal failed: {sanitize_error_message(exc, 'upload_delete')}",
+        ) from exc
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.post(
@@ -806,9 +888,9 @@ def get_analysis_artifact(
     artifact_id: str,
     request: Request,
     current_user: AuthenticatedUser = Depends(require_authenticated_user),
-) -> FileResponse:
+) -> StreamingResponse:
     store = _get_store(request)
-    pipeline = _get_pipeline(request)
+    storage = _get_storage(request)
     if store.get_job(current_user.user_id, analysis_id) is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -820,17 +902,24 @@ def get_analysis_artifact(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Artifact '{artifact_id}' was not found for analysis '{analysis_id}'.",
         )
-    outputs_root = Path(pipeline.config.outputs_dir)
-    if not is_path_within(record.file_path, outputs_root) or not record.file_path.is_file():
+    try:
+        stream = storage.iter_stream(str(record.file_path))
+    except ObjectNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Artifact '{artifact_id}' is unavailable on disk.",
-        )
-    return FileResponse(path=record.file_path, media_type=record.item.media_type)
+            detail=f"Artifact '{artifact_id}' is unavailable in private storage.",
+        ) from exc
+    except ObjectStorageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=sanitize_error_message(exc, "artifact_stream"),
+        ) from exc
+
+    return StreamingResponse(stream, media_type=record.item.media_type)
 
 
 # ---------------------------------------------------------------------------
-# PDF Reports
+# PDF Reports (Materialize Temp Artifacts -> ReportLab -> Upload to R2 -> Cleanup)
 # ---------------------------------------------------------------------------
 
 
@@ -839,22 +928,16 @@ def _generate_and_store_pdf(
     user_id: str,
     report_id: str,
     store: StateRepository,
+    storage: ObjectStorage,
+    quota: StorageQuotaManager,
     settings: ApiSettings,
     job: AnalysisJobResponse,
     existing: StoredReportRecord | None = None,
 ) -> StoredReportRecord:
-    reports_root = Path(settings.reports_dir)
-    reports_root.mkdir(parents=True, exist_ok=True)
-    pdf_path = reports_root / f"{report_id}.pdf"
-    if not is_path_within(pdf_path, reports_root):
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to resolve private report path.",
-        )
-
+    report_key = build_report_key(user_id, report_id)
     now = datetime.now(timezone.utc).isoformat()
     patient = store.get_patient(user_id, job.patient_id) if job.patient_id else None
-    artifacts = store.get_artifacts(user_id, job.analysis_id)
+    stored_artifacts = store.get_artifacts(user_id, job.analysis_id)
 
     record_meta = (
         existing.report
@@ -870,26 +953,73 @@ def _generate_and_store_pdf(
         )
     )
 
+    preferred_kinds = {
+        "normalized_image",
+        "segmentation_overlay",
+        "xai_overlay",
+        "xai_heatmap",
+        "xai_positive_overlay",
+        "xai_negative_overlay",
+        "segmentation_combined_mask",
+    }
+
     try:
-        generate_analysis_pdf_report(
-            output_path=pdf_path,
-            report=record_meta,
-            job=job,
-            patient=patient,
-            artifacts=artifacts,
-        )
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            pdf_tmp_path = Path(tmp_dir) / f"{report_id}.pdf"
+            temp_artifacts: list[StoredArtifactRecord] = []
+
+            with ExitStack() as stack:
+                for art in stored_artifacts:
+                    if art.item.kind not in preferred_kinds or len(temp_artifacts) >= 6:
+                        continue
+                    try:
+                        local_png = stack.enter_context(
+                            storage.materialize_temp_file(str(art.file_path), suffix=".png")
+                        )
+                        temp_artifacts.append(
+                            StoredArtifactRecord(
+                                item=art.item,
+                                file_path=local_png,
+                                storage_provider=art.storage_provider,
+                                size_bytes=art.size_bytes,
+                            )
+                        )
+                    except ObjectStorageError:
+                        # Skip unavailable optional visual without crashing report generation
+                        continue
+
+                generate_analysis_pdf_report(
+                    output_path=pdf_tmp_path,
+                    report=record_meta,
+                    job=job,
+                    patient=patient,
+                    artifacts=temp_artifacts,
+                )
+
+            pdf_size = pdf_tmp_path.stat().st_size
+            with quota.reserve(store, user_id, pdf_size):
+                uploaded_size = storage.put_file(
+                    report_key, pdf_tmp_path, content_type="application/pdf"
+                )
+
         if existing is not None:
             updated = store.update_report(
-                user_id, report_id, status="ready", error=None, file_path=pdf_path
+                user_id,
+                report_id,
+                status="ready",
+                error=None,
+                file_path=Path(report_key),
+                size_bytes=uploaded_size,
             )
             assert updated is not None
             stored = updated
         else:
             stored = StoredReportRecord(
                 report=record_meta,
-                file_path=pdf_path,
+                file_path=Path(report_key),
                 user_id=user_id,
-                size_bytes=pdf_path.stat().st_size if pdf_path.is_file() else 0,
+                storage_provider=storage.provider_name,
+                size_bytes=uploaded_size,
             )
             store.save_report(user_id, stored)
 
@@ -909,16 +1039,27 @@ def _generate_and_store_pdf(
             status="Completed",
         )
         return stored
+    except StorageQuotaExceededError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=str(exc),
+        ) from exc
     except Exception as exc:
         err = sanitize_error_message(exc, "pdf_generation")
         if existing is not None:
-            store.update_report(user_id, report_id, status="failed", error=err, file_path=pdf_path)
+            store.update_report(user_id, report_id, status="failed", error=err, file_path=Path(report_key))
         else:
             record_meta.status = "failed"
             record_meta.error = err
             store.save_report(
                 user_id,
-                StoredReportRecord(report=record_meta, file_path=pdf_path, user_id=user_id),
+                StoredReportRecord(
+                    report=record_meta,
+                    file_path=Path(report_key),
+                    user_id=user_id,
+                    storage_provider=storage.provider_name,
+                    size_bytes=0,
+                ),
             )
         store.add_activity(
             user_id,
@@ -962,6 +1103,9 @@ def create_report(
     settings: ApiSettings = Depends(get_api_settings),
 ) -> ReportRecord:
     store = _get_store(request)
+    storage = _get_storage(request)
+    quota = _get_quota(request)
+
     job = store.get_job(current_user.user_id, payload.analysis_id)
     if job is None:
         raise HTTPException(
@@ -976,7 +1120,7 @@ def create_report(
 
     if not payload.force_regenerate:
         existing_ready = store.find_ready_report_for_analysis(current_user.user_id, payload.analysis_id)
-        if existing_ready is not None:
+        if existing_ready is not None and storage.exists(str(existing_ready.file_path)):
             return existing_ready.report
 
     report_id = f"rpt_{uuid.uuid4().hex[:12]}"
@@ -984,6 +1128,8 @@ def create_report(
         user_id=current_user.user_id,
         report_id=report_id,
         store=store,
+        storage=storage,
+        quota=quota,
         settings=settings,
         job=job,
     )
@@ -1010,8 +1156,7 @@ def download_report_pdf(
     report_id: str,
     request: Request,
     current_user: AuthenticatedUser = Depends(require_authenticated_user),
-    settings: ApiSettings = Depends(get_api_settings),
-) -> FileResponse:
+) -> StreamingResponse:
     rec = _get_store(request).get_report(current_user.user_id, report_id)
     if rec is None:
         raise HTTPException(
@@ -1023,15 +1168,24 @@ def download_report_pdf(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Report '{report_id}' is not ready (status={rec.report.status}).",
         )
-    if not is_path_within(rec.file_path, settings.reports_dir) or not rec.file_path.is_file():
+    storage = _get_storage(request)
+    try:
+        stream = storage.iter_stream(str(rec.file_path))
+    except ObjectNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"PDF file for report '{report_id}' is unavailable on disk.",
-        )
-    return FileResponse(
-        path=rec.file_path,
+            detail=f"PDF object for report '{report_id}' is unavailable in private storage.",
+        ) from exc
+    except ObjectStorageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=sanitize_error_message(exc, "report_stream"),
+        ) from exc
+
+    return StreamingResponse(
+        stream,
         media_type="application/pdf",
-        filename=f"{report_id}.pdf",
+        headers={"Content-Disposition": f'attachment; filename="{report_id}.pdf"'},
     )
 
 
@@ -1043,6 +1197,9 @@ def retry_report(
     settings: ApiSettings = Depends(get_api_settings),
 ) -> ReportRecord:
     store = _get_store(request)
+    storage = _get_storage(request)
+    quota = _get_quota(request)
+
     rec = store.get_report(current_user.user_id, report_id)
     if rec is None:
         raise HTTPException(
@@ -1059,6 +1216,8 @@ def retry_report(
         user_id=current_user.user_id,
         report_id=report_id,
         store=store,
+        storage=storage,
+        quota=quota,
         settings=settings,
         job=job,
         existing=rec,
@@ -1075,17 +1234,24 @@ def delete_report(
     report_id: str,
     request: Request,
     current_user: AuthenticatedUser = Depends(require_authenticated_user),
-    settings: ApiSettings = Depends(get_api_settings),
 ) -> Response:
     store = _get_store(request)
+    storage = _get_storage(request)
     removed = store.delete_report(current_user.user_id, report_id)
     if removed is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Report '{report_id}' was not found.",
         )
-    if is_path_within(removed.file_path, settings.reports_dir) and removed.file_path.is_file():
-        removed.file_path.unlink(missing_ok=True)
+    try:
+        if removed.report.status == "ready":
+            storage.delete_object(str(removed.file_path))
+    except ObjectStorageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Report metadata deleted, but object removal failed: {sanitize_error_message(exc, 'report_delete')}",
+        ) from exc
+
     store.add_activity(
         current_user.user_id,
         event=f"Deleted report ({report_id})",
@@ -1126,7 +1292,7 @@ def get_analytics(
 
 
 # ---------------------------------------------------------------------------
-# Notifications, Settings, Activity, Storage & Export (User-Isolated)
+# Notifications, Settings, Activity, Storage & Bounded Export
 # ---------------------------------------------------------------------------
 
 
@@ -1231,12 +1397,11 @@ def get_storage_usage(
     current_user: AuthenticatedUser = Depends(require_authenticated_user),
     settings: ApiSettings = Depends(get_api_settings),
 ) -> StorageUsageResponse:
-    pipeline = _get_pipeline(request)
     return compute_storage_usage(
         _get_store(request),
         current_user.user_id,
         settings,
-        Path(pipeline.config.outputs_dir),
+        _get_storage(request).provider_name,
     )
 
 
@@ -1245,23 +1410,43 @@ def export_research_bundle(
     request: Request,
     current_user: AuthenticatedUser = Depends(require_authenticated_user),
     settings: ApiSettings = Depends(get_api_settings),
-) -> Response:
+) -> StreamingResponse:
     store = _get_store(request)
-    pipeline = _get_pipeline(request)
-    zip_bytes = build_research_export_zip(
-        store=store,
-        user_id=current_user.user_id,
-        settings=settings,
-        outputs_dir=Path(pipeline.config.outputs_dir),
-    )
+    storage = _get_storage(request)
+    try:
+        spool = build_research_export_spool(
+            store=store,
+            storage=storage,
+            user_id=current_user.user_id,
+            settings=settings,
+        )
+    except StorageQuotaExceededError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=str(exc),
+        ) from exc
+    except ObjectStorageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=sanitize_error_message(exc, "export_storage"),
+        ) from exc
+
     store.add_activity(
         current_user.user_id,
         event="Exported research workspace bundle",
-        context="research_records.zip",
+        context="radilens_research_export.zip",
         status="Completed",
     )
-    return Response(
-        content=zip_bytes,
+
+    def _stream_and_close():
+        try:
+            while chunk := spool.read(65536):
+                yield chunk
+        finally:
+            spool.close()
+
+    return StreamingResponse(
+        _stream_and_close(),
         media_type="application/zip",
         headers={"Content-Disposition": 'attachment; filename="radilens_research_export.zip"'},
     )

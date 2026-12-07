@@ -182,6 +182,7 @@ def test_supabase_jwt_validation_and_disabled_operator_token(tmp_path: Path):
         operator_token="should-be-ignored",
         supabase_url="https://demo.supabase.co",
         supabase_jwt_audience="authenticated",
+        storage_provider="local",
         uploads_dir=tmp_path / "outputs" / "private_uploads",
         reports_dir=tmp_path / "outputs" / "private_reports",
     )
@@ -237,6 +238,7 @@ def test_reviewer_gating_cross_user_isolation_and_phase3_fixes(tmp_path: Path):
         auth_mode="supabase",
         enable_local_operator_mode=False,
         supabase_url="https://demo.supabase.co",
+        storage_provider="local",
         uploads_dir=tmp_path / "outputs" / "private_uploads",
         reports_dir=tmp_path / "outputs" / "private_reports",
     )
@@ -290,10 +292,12 @@ def test_reviewer_gating_cross_user_isolation_and_phase3_fixes(tmp_path: Path):
             == 200
         )
 
-        # Phase 3 defect fix #1: delete file from disk -> worker handles OSError/missing safely and stays alive!
+        # Phase 3 defect fix #1: delete object from storage -> worker handles missing object safely and stays alive!
         up_missing = client.post("/api/v1/uploads", headers=alice_headers, files={"file": ("m.png", _png_bytes(36, 36), "image/png")}).json()
         client.post(f"/api/v1/operator/uploads/{up_missing['upload_id']}/review", headers=rev_headers, json={"decision": "approved", "expected_sha256": up_missing["sha256"]})
-        (settings.uploads_dir / f"{up_missing['upload_id']}.png").unlink()
+        up_rec = app.state.store.get_upload("alice", up_missing["upload_id"])
+        assert up_rec is not None
+        app.state.storage.delete_object(up_rec.storage_key)
         sub_missing = client.post("/api/v1/analyses", headers=alice_headers, json={"upload_id": up_missing["upload_id"], "mode": "quick"}).json()
         failed_missing = _wait_job(client, sub_missing["analysis_id"], alice_headers)
         assert failed_missing["job_status"] == "failed"
@@ -341,6 +345,7 @@ def test_postgres_persistence_restart_reconciliation_and_rls(tmp_path: Path):
         enable_local_operator_mode=False,
         supabase_url="https://demo.supabase.co",
         database_url=test_dsn,
+        storage_provider="local",
         uploads_dir=tmp_path / "outputs" / "private_uploads",
         reports_dir=tmp_path / "outputs" / "private_reports",
     )
