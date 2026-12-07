@@ -1,256 +1,192 @@
-import { ArrowRight, Cpu, Layers, X } from 'lucide-react';
+import { useQuery } from '@tanstack/react-query';
+import { ArrowRight, Cpu, Layers, Loader2, X } from 'lucide-react';
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { AppShell } from '../../components/ui/AppShell';
 import { StatusBadge } from '../../components/ui/StatusBadge';
 import { useStudio } from '../../context/StudioContext';
-import { CLASSIFIERS, XAI_METHODS } from '../../mocks/mockData';
-import type { ClassifierInfo } from '../../types/radiology';
-
-const EXTRA_MODEL_SPECS: Record<
-  ClassifierInfo['id'],
-  { version: string; params: string; preprocessing: string; provenance: string; limitations: string }
-> = {
-  resnet18: {
-    version: 'v2.1.0-cpu',
-    params: '11.2M parameters',
-    preprocessing: '224×224 Direct Bilinear, ImageNet RGB mean/std normalization',
-    provenance: 'Research-stage chest radiograph binary checkpoint (SHA-256 verified on backend)',
-    limitations: 'Lower spatial capacity than DenseNet121; raw softmax scores are uncalibrated.',
-  },
-  densenet121: {
-    version: 'v2.1.0-cpu',
-    params: '7.0M parameters',
-    preprocessing: '224×224 Direct Bilinear, ImageNet RGB mean/std normalization',
-    provenance: 'Research-stage chest radiograph binary checkpoint (SHA-256 verified on backend)',
-    limitations: 'Dense skip connections can amplify border artifacts if non-frontal inputs are forced.',
-  },
-  vgg16: {
-    version: 'v2.1.0-cpu',
-    params: '134.3M parameters',
-    preprocessing: '224×224 Direct Bilinear, ImageNet RGB mean/std normalization',
-    provenance: 'Research-stage chest radiograph binary checkpoint (SHA-256 verified on backend)',
-    limitations: 'High parameter footprint; slower CPU latency and higher sensitivity to contrast shifts.',
-  },
-  davit_tiny: {
-    version: 'v2.1.0-cpu',
-    params: '27.5M parameters',
-    preprocessing: '224×224 Resize-256 Center-Crop-224 (verify exact training transform)',
-    provenance: 'Dual Attention Vision Transformer binary checkpoint (SHA-256 verified on backend)',
-    limitations: 'Attention-based attribution maps differ structurally from convolutional Grad-CAM.',
-  },
-};
+import { fetchCapabilities, fetchModels } from '../../services/apiClient';
+import type { ModelId, ModelMetadataItem } from '../../types/radiology';
 
 export function ModelLibraryPage() {
   const navigate = useNavigate();
   const { setConfig } = useStudio();
-  const [selectedModel, setSelectedModel] = useState<ClassifierInfo | null>(null);
+  const [selectedModel, setSelectedModel] = useState<ModelMetadataItem | null>(null);
 
-  const handleUseInStudio = (model: ClassifierInfo) => {
+  const modelsQuery = useQuery({
+    queryKey: ['models'],
+    queryFn: ({ signal }) => fetchModels(signal),
+    staleTime: 60_000,
+  });
+
+  const capabilitiesQuery = useQuery({
+    queryKey: ['capabilities'],
+    queryFn: ({ signal }) => fetchCapabilities(signal),
+    staleTime: 60_000,
+  });
+
+  const handleUseInStudio = (model: ModelMetadataItem) => {
+    const mid = model.model_id as ModelId;
     setConfig((prev) => ({
       ...prev,
-      primary_model_id: model.id,
-      model_ids: prev.mode === 'comparative' ? prev.model_ids : [model.id],
+      primary_model_id: mid,
+      model_ids: prev.mode === 'comparative' ? prev.model_ids : [mid],
     }));
     navigate('/studio/configure');
   };
 
+  const models = modelsQuery.data ?? [];
+  const xaiMethods = capabilitiesQuery.data?.xai_methods ?? [];
+
   return (
     <AppShell breadcrumbs={[{ label: 'Dashboard', to: '/dashboard' }, { label: 'Model Library' }]}>
       <div>
-        <h1 className="font-headline text-headline-lg text-on-surface">
-          Model & Explainability Library
-        </h1>
+        <h1 className="font-headline text-headline-lg text-on-surface">Model Library</h1>
         <p className="font-body text-body-md text-on-surface-variant">
-          Registered CPU-compatible pneumonia classifiers and supported attribution methods in RadiLens V2.
+          Registered chest radiograph classifiers, checkpoint availability, preprocessing specs, and supported explainability methods.
         </p>
       </div>
 
-      {/* Classifier Grid */}
-      <section className="flex flex-col gap-sm">
-        <div className="flex items-center gap-xs">
-          <Cpu className="w-5 h-5 text-primary" aria-hidden="true" />
-          <h2 className="font-title text-title-lg text-on-surface">
-            Pneumonia Classifiers (4 Registered Checkpoints)
-          </h2>
+      {modelsQuery.isLoading ? (
+        <div className="bg-surface-card border border-outline rounded-md p-xl flex items-center justify-center gap-sm text-on-surface-variant">
+          <Loader2 className="w-5 h-5 animate-spin text-primary" aria-hidden="true" />
+          <span>Loading model registry from backend...</span>
         </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-md">
-          {CLASSIFIERS.map((model) => {
-            const spec = EXTRA_MODEL_SPECS[model.id];
-            return (
-              <article
-                key={model.id}
-                className="bg-surface-card border border-outline rounded-md p-lg shadow-sm flex flex-col justify-between gap-md"
-              >
-                <div className="flex flex-col gap-xs">
-                  <div className="flex items-center justify-between gap-sm">
-                    <h3 className="font-title text-title-lg text-on-surface">{model.name}</h3>
-                    <span className="font-mono text-mono-sm px-xs py-micro rounded-full bg-surface-muted text-on-surface-variant">
-                      {model.id}
-                    </span>
-                  </div>
-                  <p className="font-label text-label-md text-primary">{model.architecture}</p>
-                  <p className="font-body text-body-sm text-on-surface-variant">{model.summary}</p>
-                </div>
-
-                <div className="grid grid-cols-3 gap-xs p-sm rounded-sm bg-surface border border-outline font-body text-body-sm tabular-nums">
-                  <div>
-                    <span className="block text-text-muted text-label-md">Input</span>
-                    <span className="font-mono text-mono-sm text-on-surface">{model.inputSize}</span>
-                  </div>
-                  <div>
-                    <span className="block text-text-muted text-label-md">Threshold</span>
-                    <span className="font-mono text-mono-sm text-on-surface">
-                      {model.defaultThreshold.toFixed(2)}
-                    </span>
-                  </div>
-                  <div>
-                    <span className="block text-text-muted text-label-md">Footprint</span>
-                    <span className="font-mono text-mono-sm text-on-surface">{spec.params.split(' ')[0]}</span>
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center justify-between gap-sm pt-xs border-t border-outline">
-                  <button
-                    type="button"
-                    onClick={() => setSelectedModel(model)}
-                    className="min-h-10 px-md py-xs rounded-sm border border-outline bg-surface-card text-on-surface hover:bg-surface-muted font-label text-label-lg"
-                  >
-                    Inspect Details
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleUseInStudio(model)}
-                    className="inline-flex items-center gap-xs min-h-10 px-md py-xs rounded-sm bg-primary text-on-primary hover:bg-primary-hover font-label text-label-lg"
-                  >
-                    Use in New Analysis
-                    <ArrowRight className="w-4 h-4" aria-hidden="true" />
-                  </button>
-                </div>
-              </article>
-            );
-          })}
-        </div>
-      </section>
-
-      {/* Explainability Library */}
-      <section className="flex flex-col gap-sm">
-        <div className="flex items-center gap-xs">
-          <Layers className="w-5 h-5 text-primary" aria-hidden="true" />
-          <h2 className="font-title text-title-lg text-on-surface">
-            Explainability Methods (4 Supported Techniques)
-          </h2>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-md">
-          {XAI_METHODS.map((xai) => (
-            <article
-              key={xai.id}
-              className="bg-surface-card border border-outline rounded-md p-md shadow-sm flex flex-col gap-xs"
-            >
-              <div className="flex items-center justify-between gap-sm">
-                <h3 className="font-title text-title-md text-on-surface">{xai.name}</h3>
-                <StatusBadge
-                  tone={xai.attributionType === 'signed_contribution' ? 'primary' : 'neutral'}
-                  label={
-                    xai.attributionType === 'signed_contribution'
-                      ? 'Signed Contribution'
-                      : 'Non-Negative Activation'
-                  }
-                />
-              </div>
-              <p className="font-body text-body-sm text-on-surface-variant">{xai.summary}</p>
-              <p className="font-mono text-mono-sm text-text-muted pt-xs">
-                ID: {xai.id} · Quick mode: {xai.supportedInQuick ? 'Supported' : 'Detailed/Comparative only'}
-              </p>
-            </article>
-          ))}
-        </div>
-      </section>
-
-      {/* Slide-over Inspection Drawer */}
-      {selectedModel && (
-        <div className="fixed inset-0 z-50 bg-on-surface/40 flex justify-end">
-          <aside
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="model-drawer-title"
-            className="w-full max-w-lg bg-surface-card h-full border-l border-outline shadow-xl p-lg flex flex-col justify-between overflow-y-auto"
+      ) : modelsQuery.isError ? (
+        <div className="bg-error-container/40 border border-error/40 rounded-md p-lg text-on-error-container flex items-center justify-between">
+          <span>Failed to load model metadata from backend.</span>
+          <button
+            type="button"
+            onClick={() => void modelsQuery.refetch()}
+            className="px-sm py-micro rounded-sm border border-on-error-container/40 font-label text-label-md"
           >
-            <div className="flex flex-col gap-md">
-              <div className="flex items-start justify-between gap-sm pb-md border-b border-outline">
-                <div>
-                  <span className="font-mono text-mono-sm text-primary">{selectedModel.id}</span>
-                  <h2 id="model-drawer-title" className="font-headline text-headline-md text-on-surface">
-                    {selectedModel.name}
-                  </h2>
-                  <p className="font-body text-body-sm text-on-surface-variant">
-                    {selectedModel.architecture}
-                  </p>
+            Retry
+          </button>
+        </div>
+      ) : (
+        <section className="grid grid-cols-1 md:grid-cols-2 gap-md">
+          {models.map((model) => (
+            <article
+              key={model.model_id}
+              className="bg-surface-card border border-outline rounded-md p-lg shadow-sm flex flex-col justify-between gap-md"
+            >
+              <div className="space-y-sm">
+                <div className="flex items-start justify-between gap-sm">
+                  <div>
+                    <div className="flex items-center gap-xs">
+                      <Cpu className="w-5 h-5 text-primary" aria-hidden="true" />
+                      <h2 className="font-title text-title-lg text-on-surface">{model.display_name}</h2>
+                    </div>
+                    <p className="font-mono text-mono-sm text-text-muted mt-micro">
+                      {model.model_id} · {model.architecture_label ?? model.timm_model_name ?? 'Classifier'}
+                    </p>
+                  </div>
+                  <StatusBadge
+                    tone={model.checkpoint_available ? 'success' : 'error'}
+                    label={model.checkpoint_available ? 'Checkpoint Ready' : 'Missing'}
+                  />
                 </div>
+
+                <dl className="grid grid-cols-2 gap-xs text-body-sm pt-xs border-t border-outline">
+                  <div>
+                    <dt className="text-text-muted">Version</dt>
+                    <dd className="font-mono text-on-surface">{model.model_version}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-text-muted">Input Size</dt>
+                    <dd className="tabular-nums text-on-surface">
+                      {model.preprocessing.input_size.join('×')} ({model.preprocessing.color_mode})
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-text-muted">Default Threshold</dt>
+                    <dd className="tabular-nums text-on-surface">{model.default_threshold.toFixed(2)}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-text-muted">Parameters</dt>
+                    <dd className="tabular-nums text-on-surface">
+                      {model.parameter_count ? `${(model.parameter_count / 1e6).toFixed(1)}M` : '—'}
+                    </dd>
+                  </div>
+                </dl>
+
+                {xaiMethods.length > 0 && (
+                  <div className="flex flex-wrap gap-micro pt-xs">
+                    {xaiMethods.map((tech) => (
+                      <span
+                        key={tech}
+                        className="px-xs py-micro rounded-xs bg-surface-muted font-mono text-xs text-on-surface-variant"
+                      >
+                        {tech}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex items-center justify-between gap-sm pt-sm border-t border-outline">
                 <button
                   type="button"
-                  aria-label="Close model details"
-                  onClick={() => setSelectedModel(null)}
-                  className="inline-flex items-center justify-center w-9 h-9 rounded-sm border border-outline text-on-surface hover:bg-surface-muted"
+                  onClick={() => setSelectedModel(model)}
+                  className="inline-flex items-center gap-micro font-label text-label-md text-primary hover:underline"
                 >
-                  <X className="w-4 h-4" aria-hidden="true" />
+                  <Layers className="w-4 h-4" aria-hidden="true" />
+                  <span>Inspect Specs</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!model.checkpoint_available}
+                  onClick={() => handleUseInStudio(model)}
+                  className="inline-flex items-center gap-xs min-h-9 px-md rounded-sm bg-primary text-on-primary hover:bg-primary-hover disabled:opacity-50 font-label text-label-md"
+                >
+                  <span>Use in Studio</span>
+                  <ArrowRight className="w-4 h-4" aria-hidden="true" />
                 </button>
               </div>
+            </article>
+          ))}
+        </section>
+      )}
 
-              <dl className="flex flex-col gap-sm text-body-sm">
-                <div className="p-sm rounded-sm bg-surface border border-outline">
-                  <dt className="font-label text-label-md text-text-muted">Version & Parameters</dt>
-                  <dd className="font-mono text-mono-sm text-on-surface mt-micro">
-                    {EXTRA_MODEL_SPECS[selectedModel.id].version} ·{' '}
-                    {EXTRA_MODEL_SPECS[selectedModel.id].params}
-                  </dd>
-                </div>
-
-                <div className="p-sm rounded-sm bg-surface border border-outline">
-                  <dt className="font-label text-label-md text-text-muted">Preprocessing Pipeline</dt>
-                  <dd className="text-on-surface mt-micro">
-                    {EXTRA_MODEL_SPECS[selectedModel.id].preprocessing}
-                  </dd>
-                </div>
-
-                <div className="p-sm rounded-sm bg-surface border border-outline">
-                  <dt className="font-label text-label-md text-text-muted">Checkpoint Provenance</dt>
-                  <dd className="text-on-surface mt-micro">
-                    {EXTRA_MODEL_SPECS[selectedModel.id].provenance}
-                  </dd>
-                </div>
-
-                <div className="p-sm rounded-sm bg-warning-container/60 border border-warning/30">
-                  <dt className="font-label text-label-md text-on-warning-container">
-                    Scientific Limitations
-                  </dt>
-                  <dd className="text-on-warning-container mt-micro">
-                    {EXTRA_MODEL_SPECS[selectedModel.id].limitations}
-                  </dd>
-                </div>
-              </dl>
-            </div>
-
-            <div className="pt-md border-t border-outline flex justify-end gap-sm">
+      {selectedModel && (
+        <div
+          className="fixed inset-0 z-50 bg-on-surface/40 flex items-center justify-center p-md"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="bg-surface-card border border-outline rounded-md p-lg max-w-lg w-full shadow-lg space-y-md">
+            <div className="flex items-center justify-between">
+              <h2 className="font-title text-title-lg text-on-surface">{selectedModel.display_name}</h2>
               <button
                 type="button"
                 onClick={() => setSelectedModel(null)}
-                className="min-h-10 px-md py-xs rounded-sm border border-outline bg-surface-card text-on-surface hover:bg-surface-muted font-label text-label-lg"
+                aria-label="Close specifications"
+                className="p-micro rounded-xs hover:bg-surface-muted"
               >
-                Close
-              </button>
-              <button
-                type="button"
-                onClick={() => handleUseInStudio(selectedModel)}
-                className="inline-flex items-center gap-xs min-h-10 px-md py-xs rounded-sm bg-primary text-on-primary hover:bg-primary-hover font-label text-label-lg"
-              >
-                Use in New Analysis
-                <ArrowRight className="w-4 h-4" aria-hidden="true" />
+                <X className="w-5 h-5" aria-hidden="true" />
               </button>
             </div>
-          </aside>
+            <dl className="space-y-xs text-body-sm">
+              <div>
+                <dt className="text-text-muted">Metadata Source</dt>
+                <dd className="font-mono text-on-surface">{selectedModel.metadata_source}</dd>
+              </div>
+              <div>
+                <dt className="text-text-muted">Resize Strategy</dt>
+                <dd className="font-mono text-on-surface">{selectedModel.preprocessing.resize_strategy}</dd>
+              </div>
+              <div>
+                <dt className="text-text-muted">Checkpoint SHA-256</dt>
+                <dd className="font-mono text-xs break-all text-on-surface">{selectedModel.expected_sha256}</dd>
+              </div>
+              <div>
+                <dt className="text-text-muted">Research Limitations</dt>
+                <dd className="text-on-surface-variant">
+                  {selectedModel.preprocessing.notes || 'Research-stage binary classifier; raw softmax outputs are not calibrated clinical probabilities.'}
+                </dd>
+              </div>
+            </dl>
+          </div>
         </div>
       )}
     </AppShell>

@@ -1,9 +1,8 @@
-import { CLASSIFIERS, DEMO_ANALYSES, ENGINE_LIMITS, MOCK_PATIENTS } from '../mocks/mockData';
+import { CLASSIFIERS, ENGINE_LIMITS } from '../mocks/mockData';
 import type {
   AnalysisRequest,
   AnalysisResponse,
   ExplanationResult,
-  MockPatientRecord,
   ModelId,
   ModelPrediction,
   XAITechnique,
@@ -82,18 +81,6 @@ export function validateStudioPrerequisites(params: {
 }
 
 let nextAnalysisSequence = 1000;
-
-export async function listMockPatients(): Promise<MockPatientRecord[]> {
-  return MOCK_PATIENTS;
-}
-
-export async function listMockAnalyses(): Promise<AnalysisResponse[]> {
-  return Object.values(DEMO_ANALYSES);
-}
-
-export async function getMockAnalysisById(analysisId: string): Promise<AnalysisResponse | null> {
-  return DEMO_ANALYSES[analysisId] ?? null;
-}
 
 export function validateImageMetadata(
   file: File,

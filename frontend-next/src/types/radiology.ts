@@ -441,3 +441,154 @@ export interface PaginatedPatientsResponse {
   limit: number;
   offset: number;
 }
+
+// ---------------------------------------------------------------------------
+// FastAPI Phase 5.2 Complete SaaS Workspace Contracts
+// ---------------------------------------------------------------------------
+
+export interface PatientUpdateRequest {
+  age_band?: string | null;
+  sex?: 'F' | 'M' | 'Unspecified' | null;
+  cohort?: string | null;
+  notes?: string | null;
+  status?: PatientStatus | null;
+}
+
+export interface BackendReportRecord {
+  report_id: string;
+  analysis_id: string;
+  patient_id: string | null;
+  status: 'ready' | 'failed';
+  created_at: string;
+  updated_at: string;
+  error: string | null;
+  pdf_url: string;
+}
+
+export interface PaginatedReportsResponse {
+  items: BackendReportRecord[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface BackendNotificationRecord {
+  notification_id: string;
+  kind: 'completed' | 'partial' | 'failed' | 'report' | 'patient';
+  title: string;
+  message: string;
+  timestamp: string;
+  read: boolean;
+  related_id: string | null;
+  link_to: string | null;
+}
+
+export interface NotificationListResponse {
+  items: BackendNotificationRecord[];
+  total: number;
+  unread_count: number;
+  limit: number;
+  offset: number;
+}
+
+export interface ActivityEventRecord {
+  event_id: string;
+  timestamp_utc: string;
+  event: string;
+  context: string;
+  status: 'Completed' | 'Saved' | 'Verified' | 'Failed';
+}
+
+export interface PaginatedActivityResponse {
+  items: ActivityEventRecord[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface BackendSettingsState {
+  display_name: string;
+  email: string;
+  institution: string;
+  research_role: string;
+  default_mode: AnalysisMode;
+  preferred_model: ModelId;
+  default_xai: XAITechnique;
+  notify_analysis_complete: boolean;
+  notify_disagreement: boolean;
+  notify_report_ready: boolean;
+  persistence_note: string;
+}
+
+export interface BackendSettingsUpdateRequest {
+  display_name?: string | null;
+  email?: string | null;
+  institution?: string | null;
+  research_role?: string | null;
+  default_mode?: AnalysisMode | null;
+  preferred_model?: ModelId | null;
+  default_xai?: XAITechnique | null;
+  notify_analysis_complete?: boolean | null;
+  notify_disagreement?: boolean | null;
+  notify_report_ready?: boolean | null;
+}
+
+export interface ActivitySeriesPoint {
+  date: string;
+  total: number;
+  completed: number;
+  partial_success: number;
+  failed: number;
+}
+
+export interface UsageCountItem {
+  key: string;
+  count: number;
+}
+
+export interface DashboardResponse {
+  total_patients: number;
+  active_patients: number;
+  total_analyses: number;
+  completed_analyses: number;
+  partial_analyses: number;
+  failed_analyses: number;
+  in_progress_analyses: number;
+  pneumonia_flagged_analyses: number;
+  reports_generated: number;
+  recent_analyses: AnalysisJobResponse[];
+  activity_series: ActivitySeriesPoint[];
+  model_usage: UsageCountItem[];
+  empty: boolean;
+}
+
+export interface AnalyticsResponse {
+  total_analyses: number;
+  status_breakdown: Record<string, number>;
+  median_latency_ms: number | null;
+  agreement_rate_pct: number | null;
+  xai_success_rate_pct: number | null;
+  model_usage: UsageCountItem[];
+  xai_usage: UsageCountItem[];
+  prediction_distribution: Record<string, number>;
+  activity_series: ActivitySeriesPoint[];
+  evaluation_metrics_available: boolean;
+  evaluation_metrics_notice: string;
+  empty: boolean;
+}
+
+export interface StorageUsageResponse {
+  upload_files: number;
+  upload_bytes: number;
+  artifact_files: number;
+  artifact_bytes: number;
+  report_files: number;
+  report_bytes: number;
+  total_bytes: number;
+  per_user_budget_bytes: number;
+  global_budget_bytes: number;
+  global_used_bytes: number;
+  storage_provider: 'r2' | 'local';
+  persistence_mode: 'in_memory_development_only' | 'postgresql';
+  persistence_warning: string;
+}
