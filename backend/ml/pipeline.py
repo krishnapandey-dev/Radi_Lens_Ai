@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import gc
+import logging
 import time
 import uuid
 from pathlib import Path
 from typing import Callable
+
+logger = logging.getLogger(__name__)
 
 import numpy as np
 from pydantic import ValidationError
@@ -340,6 +343,47 @@ class RadiLensPipeline:
     AUTO_VALIDATION_METHOD = "cxr_auto_validation_v1"
     AUTO_VALIDATION_POLICY_VERSION = "2026-12-08.v1"
 
+    @staticmethod
+    def _check_bilateral_lung_gate(
+        seg_bundle: SegmentationBundle,
+    ) -> tuple[bool, list[str], dict[str, object]]:
+        """Shared bilateral anatomical lung gate used by both upload and inference validation."""
+        q = seg_bundle.result.quality
+        if (
+            seg_bundle.result.status != "success"
+            or q is None
+            or not q.left_lung_present
+            or not q.right_lung_present
+            or not q.plausible_coverage
+            or not q.plausible_geometry
+            or seg_bundle.left_mask is None
+            or seg_bundle.right_mask is None
+        ):
+            return (
+                False,
+                list(q.warnings if q else []) + [f"Segmentation status={seg_bundle.result.status}"],
+                {"segmentation_status": seg_bundle.result.status},
+            )
+
+        left_xs = np.where(seg_bundle.left_mask > 0)[1]
+        right_xs = np.where(seg_bundle.right_mask > 0)[1]
+        if left_xs.size == 0 or right_xs.size == 0 or float(np.mean(left_xs)) <= float(np.mean(right_xs)):
+            return (
+                False,
+                ["Anatomical left/right lung horizontal separation check failed."],
+                {"segmentation_status": seg_bundle.result.status},
+            )
+
+        return (
+            True,
+            [],
+            {
+                "combined_lung_coverage": q.combined_lung_coverage,
+                "left_lung_coverage": q.left_lung_coverage,
+                "right_lung_coverage": q.right_lung_coverage,
+            },
+        )
+
     def validate_uploaded_image(
         self,
         image,
@@ -411,43 +455,22 @@ class RadiLensPipeline:
             )
 
         seg_bundle = self.segmenter.segment(image, save_artifacts=False)
-        q = seg_bundle.result.quality
-        if (
-            seg_bundle.result.status != "success"
-            or q is None
-            or not q.left_lung_present
-            or not q.right_lung_present
-            or not q.plausible_coverage
-            or not q.plausible_geometry
-            or seg_bundle.left_mask is None
-            or seg_bundle.right_mask is None
-        ):
-            return UploadValidationDecision(
-                accepted=False,
-                review_status="auto_rejected",
-                method=self.AUTO_VALIDATION_METHOD,
-                policy_version=self.AUTO_VALIDATION_POLICY_VERSION,
-                validated_sha256=sha256,
-                user_message="Unable to detect clear bilateral lung fields in this image. Please upload a valid frontal chest X-ray.",
-                reasons=list(q.warnings if q else []) + [f"Segmentation status={seg_bundle.result.status}"],
-                checks={
-                    "frontal_score": frontal_score,
-                    "segmentation_status": seg_bundle.result.status,
-                },
+        lung_ok, lung_reasons, lung_checks = self._check_bilateral_lung_gate(seg_bundle)
+        if not lung_ok:
+            msg = (
+                "Lung field orientation could not be verified as a standard frontal chest X-ray."
+                if "separation" in " ".join(lung_reasons).lower()
+                else "Unable to detect clear bilateral lung fields in this image. Please upload a valid frontal chest X-ray."
             )
-
-        left_xs = np.where(seg_bundle.left_mask > 0)[1]
-        right_xs = np.where(seg_bundle.right_mask > 0)[1]
-        if left_xs.size == 0 or right_xs.size == 0 or float(np.mean(left_xs)) <= float(np.mean(right_xs)):
             return UploadValidationDecision(
                 accepted=False,
                 review_status="auto_rejected",
                 method=self.AUTO_VALIDATION_METHOD,
                 policy_version=self.AUTO_VALIDATION_POLICY_VERSION,
                 validated_sha256=sha256,
-                user_message="Lung field orientation could not be verified as a standard frontal chest X-ray.",
-                reasons=["Anatomical left/right lung horizontal separation check failed."],
-                checks={"frontal_score": frontal_score, "segmentation_status": seg_bundle.result.status},
+                user_message=msg,
+                reasons=lung_reasons,
+                checks={"frontal_score": frontal_score, **lung_checks},
             )
 
         return UploadValidationDecision(
@@ -462,9 +485,7 @@ class RadiLensPipeline:
             ],
             checks={
                 "frontal_score": frontal_score,
-                "combined_lung_coverage": q.combined_lung_coverage,
-                "left_lung_coverage": q.left_lung_coverage,
-                "right_lung_coverage": q.right_lung_coverage,
+                **lung_checks,
             },
         )
 
@@ -477,6 +498,7 @@ class RadiLensPipeline:
         candidate_coordinate_frame: str | None = None,
         *,
         trusted_reviewed_input: bool = False,
+        auto_validated_input: bool = False,
         progress_callback: Callable[[str, int, int, int], None] | None = None,
     ) -> AnalysisResponse:
         """Run controlled research inference. trusted_reviewed_input is a trusted caller argument, never an upload/request field."""
@@ -601,24 +623,61 @@ class RadiLensPipeline:
         # The caller must have verified the exact supplied input as a frontal CXR
         # (or explicitly supplied a controlled synthetic test fixture). Do not expose
         # this argument as a client-controlled API or AnalysisRequest field.
+        seg_bundle: SegmentationBundle | None = None
         if (suitability.outcome == SuitabilityOutcome.REJECTED
                 or suitability.radiographic_verification_status == "VERIFIER_UNAVAILABLE_FAIL_CLOSED"):
             suitability.permitted_to_proceed = False
-        elif trusted_reviewed_input is not True:
+        elif trusted_reviewed_input is True:
+            if suitability.outcome == SuitabilityOutcome.UNCERTAIN:
+                suitability.permitted_to_proceed = bool(
+                    suitability.permitted_to_proceed and self.config.allow_uncertain_inputs
+                )
+                if suitability.permitted_to_proceed:
+                    suitability.reasons.append("Trusted caller confirmed input for controlled research only.")
+        elif auto_validated_input is True:
+            frontal_score = (
+                suitability.verifier_scores.get("uncalibrated_frontal_score")
+                if suitability.verifier_scores
+                else None
+            )
+            if frontal_score is None or frontal_score < 0.85:
+                suitability.permitted_to_proceed = False
+                suitability.reasons.append(
+                    f"Automatic validation gate failed: frontal view score ({frontal_score}) below 0.85."
+                )
+            else:
+                seg_bundle = self.segmenter.segment(
+                    original_img,
+                    save_artifacts=req.save_artifacts if req.run_segmentation else False,
+                    artifact_prefix=req_id,
+                )
+                lung_ok, lung_reasons, _ = self._check_bilateral_lung_gate(seg_bundle)
+                if lung_ok:
+                    suitability.outcome = SuitabilityOutcome.ACCEPTED
+                    suitability.permitted_to_proceed = True
+                    suitability.assessment_method = self.AUTO_VALIDATION_METHOD
+                    suitability.radiographic_verification_status = "AUTO_ACCEPTED_MULTI_GATE_POLICY"
+                    suitability.reasons.append(
+                        f"Passed unified server-side automatic validation policy ({self.AUTO_VALIDATION_METHOD} {self.AUTO_VALIDATION_POLICY_VERSION})."
+                    )
+                else:
+                    suitability.permitted_to_proceed = False
+                    suitability.reasons.extend(lung_reasons)
+        else:
             suitability.permitted_to_proceed = False
             suitability.reasons.append("Trusted per-image frontal chest radiograph confirmation is required.")
-        elif suitability.outcome == SuitabilityOutcome.UNCERTAIN:
-            suitability.permitted_to_proceed = bool(
-                suitability.permitted_to_proceed and self.config.allow_uncertain_inputs
-            )
-            if suitability.permitted_to_proceed:
-                suitability.reasons.append("Trusted caller confirmed input for controlled research only.")
         unvalidated_research = True
 
         if not suitability.permitted_to_proceed:
             ops["failed"].append("suitability_gate")
             ops["skipped"].extend(op for op in ops["requested"] if op not in ("validation", "suitability"))
             reason = "; ".join(suitability.reasons) or f"Input suitability outcome is {suitability.outcome.value}."
+            logger.warning("Suitability gate blocked inference (%s): %s", suitability.outcome.value, reason)
+            user_err = (
+                "Automatic X-ray verification is currently unavailable. Please try again shortly."
+                if suitability.radiographic_verification_status == "VERIFIER_UNAVAILABLE_FAIL_CLOSED"
+                else "This image could not be verified as a valid frontal chest X-ray for automated analysis. Please upload a clear frontal chest radiograph in JPEG or PNG format."
+            )
             return AnalysisResponse(
                 request_id=req_id,
                 mode=req.mode,
@@ -630,7 +689,7 @@ class RadiLensPipeline:
                 suitability=suitability,
                 operations_summary=ops,
                 total_latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-                errors=[f"Suitability gate blocked inference ({suitability.outcome.value}): {reason}"],
+                errors=[user_err],
             )
 
         if suitability.outcome == SuitabilityOutcome.UNCERTAIN:
@@ -639,13 +698,13 @@ class RadiLensPipeline:
             )
 
         # 3. Lung segmentation & quality gating
-        seg_bundle: SegmentationBundle | None = None
         if req.run_segmentation:
-            seg_bundle = self.segmenter.segment(
-                original_img,
-                save_artifacts=req.save_artifacts,
-                artifact_prefix=req_id,
-            )
+            if seg_bundle is None:
+                seg_bundle = self.segmenter.segment(
+                    original_img,
+                    save_artifacts=req.save_artifacts,
+                    artifact_prefix=req_id,
+                )
             seg_result = seg_bundle.result
             if seg_result.status == "success":
                 ops["executed"].append("segmentation")

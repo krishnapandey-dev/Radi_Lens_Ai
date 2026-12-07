@@ -81,10 +81,17 @@ export function StudioUploadPage() {
         reviewStatus: res.review_status,
         reviewedSha256: res.reviewed_sha256,
         reviewerNote: res.reviewer_note,
+        validationSource: res.validation_source ?? 'pending',
+        validationMethod: res.validation_method ?? null,
+        validationPolicyVersion: res.validation_policy_version ?? null,
         isUploading: false,
         uploadError: null,
         reviewerAcknowledged:
-          res.review_status === 'auto_accepted' || res.review_status === 'approved',
+          res.review_status === 'approved' ||
+          (res.review_status === 'auto_accepted' &&
+            res.validation_source === 'auto_policy' &&
+            Boolean(res.validation_method) &&
+            Boolean(res.validation_policy_version)),
       });
     },
     onError: (err: unknown) => {
@@ -262,7 +269,13 @@ export function StudioUploadPage() {
   };
 
   const isUploadAccepted =
-    upload.reviewStatus === 'auto_accepted' || upload.reviewStatus === 'approved';
+    Boolean(upload.sha256) &&
+    upload.reviewedSha256 === upload.sha256 &&
+    (upload.reviewStatus === 'approved' ||
+      (upload.reviewStatus === 'auto_accepted' &&
+        upload.validationSource === 'auto_policy' &&
+        Boolean(upload.validationMethod) &&
+        Boolean(upload.validationPolicyVersion)));
   const hasValidUpload =
     Boolean(upload.uploadId) &&
     upload.validationError === null &&
