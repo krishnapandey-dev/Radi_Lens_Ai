@@ -13,7 +13,7 @@ from fastapi.responses import JSONResponse
 from jwt import PyJWKClient
 import uvicorn
 
-from backend.api.config import ApiSettings
+from backend.api.config import ApiSettings, load_private_env
 from backend.api.postgres_store import PostgresStateStore
 from backend.api.routes import router as api_v1_router
 from backend.api.schemas import ApiErrorResponse
@@ -34,11 +34,18 @@ def create_app(
     engine_config: EngineConfig | None = None,
 ) -> FastAPI:
     """Create and configure the RadiLens FastAPI application."""
+    load_private_env()
     settings = api_settings or ApiSettings()
     cfg = engine_config or get_default_config()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        if store is None and settings.auth_mode == "supabase" and not settings.database_url:
+            raise RuntimeError(
+                "DATABASE_URL is required when RADILENS_AUTH_MODE=supabase; "
+                "refusing to fall back to in-memory persistence."
+            )
+
         active_pipeline = pipeline if pipeline is not None else RadiLensPipeline(config=cfg)
         if store is not None:
             active_store: StateRepository = store
