@@ -223,3 +223,97 @@ def test_generated_patient_id_creation_editing_and_linkage_in_postgres():
                 conn.execute("DELETE FROM public.notifications WHERE user_id = %s", (uid,))
                 conn.execute("DELETE FROM public.user_profiles WHERE user_id = %s", (uid,))
         store.close()
+
+
+def test_rale_inspired_extent_thresholds_boundaries_and_guards():
+    from backend.ml.severity import (
+        categorize_attention_extent,
+        compute_rale_inspired_attribution_extent,
+        score_region_extent,
+    )
+
+    # Exact threshold boundaries
+    assert score_region_extent(0.0) == 0
+    assert score_region_extent(0.01) == 1
+    assert score_region_extent(24.99) == 1
+    assert score_region_extent(25.0) == 2
+    assert score_region_extent(49.99) == 2
+    assert score_region_extent(50.0) == 3
+    assert score_region_extent(75.0) == 3
+    assert score_region_extent(75.01) == 4
+    assert score_region_extent(100.0) == 4
+
+    assert categorize_attention_extent(0.0) == "No positive attention coverage"
+    assert categorize_attention_extent(0.1) == "Low"
+    assert categorize_attention_extent(24.99) == "Low"
+    assert categorize_attention_extent(25.0) == "Moderate"
+    assert categorize_attention_extent(49.99) == "Moderate"
+    assert categorize_attention_extent(50.0) == "High"
+
+    # Deterministic 100x100 lung masks: 4 regions of 20x20 = 400 pixels each
+    h, w = 100, 100
+    right_mask = np.zeros((h, w), dtype=np.uint8)
+    left_mask = np.zeros((h, w), dtype=np.uint8)
+    right_mask[10:50, 10:30] = 1   # y in 10..49 -> midpoint 29.5 -> upper (10..29)=20x20, lower (30..49)=20x20
+    left_mask[10:50, 70:90] = 1    # same: upper 20x20, lower 20x20
+
+    raw = np.zeros((h, w), dtype=np.float32)
+    # Right Upper (10:30, 10:30): 0% highlighted -> 0 pts
+    # Right Lower (30:50, 10:30): 10% highlighted (40 px) -> 1 pt
+    raw[30:32, 10:30] = 1.0
+    # Left Upper (10:30, 70:90): 50% highlighted (200 px) -> 3 pts
+    raw[10:20, 70:90] = 1.0
+    # Left Lower (30:50, 70:90): 80% highlighted (320 px) -> 4 pts
+    raw[30:46, 70:90] = 1.0
+
+    ext = compute_rale_inspired_attribution_extent(
+        left_mask=left_mask,
+        right_mask=right_mask,
+        raw_attribution_map=raw,
+        transform=_sample_transform(w, h),
+        model_id="davit_tiny",
+        explained_target_class="PNEUMONIA",
+        segmentation_status="success",
+        threshold=0.5,
+        model_disagreement_present=True,
+    )
+    assert ext.status == "success"
+    assert ext.total_extent_score == 8  # 0 + 1 + 3 + 4
+    assert ext.overall_attention_coverage_percentage == 35.0  # (0+40+200+320)/1600 = 35%
+    assert ext.attention_extent_level == "Moderate"
+    assert ext.model_disagreement_present is True
+    assert ext.source_classifier == "davit_tiny"
+
+    # NORMAL-target explanation must be rejected
+    normal_ext = compute_rale_inspired_attribution_extent(
+        left_mask=left_mask,
+        right_mask=right_mask,
+        raw_attribution_map=raw,
+        transform=_sample_transform(w, h),
+        model_id="davit_tiny",
+        explained_target_class="NORMAL",
+    )
+    assert normal_ext.status == "unavailable"
+
+    # Zero attribution -> unavailable
+    zero_ext = compute_rale_inspired_attribution_extent(
+        left_mask=left_mask,
+        right_mask=right_mask,
+        raw_attribution_map=np.zeros((h, w), dtype=np.float32),
+        transform=_sample_transform(w, h),
+        model_id="davit_tiny",
+        explained_target_class="PNEUMONIA",
+    )
+    assert zero_ext.status == "unavailable"
+
+    # Missing/degraded mask -> unavailable
+    degraded_ext = compute_rale_inspired_attribution_extent(
+        left_mask=None,
+        right_mask=right_mask,
+        raw_attribution_map=raw,
+        transform=_sample_transform(w, h),
+        model_id="davit_tiny",
+        explained_target_class="PNEUMONIA",
+        segmentation_status="degraded",
+    )
+    assert degraded_ext.status == "unavailable"

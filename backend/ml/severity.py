@@ -7,8 +7,11 @@ from typing import Protocol
 import numpy as np
 
 from backend.ml.geometry import inverse_map_to_original
+from backend.ml.regional_attribution import partition_lung_quadrants
 from backend.schemas import (
     AttributionCoverageProxyResult,
+    RaleInspiredExtentResult,
+    RegionalExtentBreakdown,
     SeverityResult,
     SpatialTransform,
     XAITechnique,
@@ -37,6 +40,219 @@ class SeverityMethodology(Protocol):
         segmentation_status: str = "success",
     ) -> SeverityResult:
         """Compute severity metrics from lung and candidate affected-region masks."""
+
+
+def score_region_extent(coverage_pct: float) -> int:
+    """Map regional attention coverage percentage to 0-4 RALE-inspired extent points."""
+    if coverage_pct <= 0.0:
+        return 0
+    if coverage_pct < 25.0:
+        return 1
+    if coverage_pct < 50.0:
+        return 2
+    if coverage_pct <= 75.0:
+        return 3
+    return 4
+
+
+def categorize_attention_extent(overall_coverage_pct: float) -> str:
+    """Map overall lung attention coverage percentage to experimental descriptive bands."""
+    if overall_coverage_pct <= 0.0:
+        return "No positive attention coverage"
+    if overall_coverage_pct < 25.0:
+        return "Low"
+    if overall_coverage_pct < 50.0:
+        return "Moderate"
+    return "High"
+
+
+def compute_rale_inspired_attribution_extent(
+    *,
+    left_mask: np.ndarray | None,
+    right_mask: np.ndarray | None,
+    raw_attribution_map: np.ndarray | None,
+    transform: SpatialTransform | None,
+    model_id: str,
+    explained_target_class: str,
+    segmentation_status: str = "success",
+    threshold: float = 0.5,
+    model_disagreement_present: bool = False,
+) -> RaleInspiredExtentResult:
+    """Compute experimental RALE-inspired attribution extent (0-16) from pneumonia-target Grad-CAM."""
+    base_limitations = [
+        "Adaptation inspired by Warren et al. (2018) RALE (0-48) and RadiLens draft Section 3.2.6 / Table 4.4 (0-16); not an exact reproduction of clinical RALE.",
+        "Measures post-hoc pneumonia-target Grad-CAM attention coverage inside anatomical lung masks, not confirmed radiographic opacity or clinical pneumonia severity.",
+        "Descriptive bands (Low / Moderate / High) are experimental attention categories, not clinically validated severity thresholds.",
+    ]
+    if model_disagreement_present:
+        base_limitations.append(
+            f"Classifier outputs disagreed; this extent measurement reflects the selected primary model ({model_id}) rather than multi-model or clinical consensus."
+        )
+
+    if explained_target_class.strip().upper() != "PNEUMONIA":
+        return RaleInspiredExtentResult(
+            status="unavailable",
+            source_classifier=model_id,
+            target_class=explained_target_class,
+            attribution_threshold=round(float(threshold), 4),
+            model_disagreement_present=model_disagreement_present,
+            unavailable_reason=(
+                f"Expected PNEUMONIA-target Grad-CAM attribution, got '{explained_target_class}'; "
+                "NORMAL-target maps cannot be used for pneumonia-related attention extent."
+            ),
+            limitations=base_limitations,
+        )
+
+    if segmentation_status != "success" or left_mask is None or right_mask is None:
+        return RaleInspiredExtentResult(
+            status="unavailable",
+            source_classifier=model_id,
+            target_class="PNEUMONIA",
+            attribution_threshold=round(float(threshold), 4),
+            model_disagreement_present=model_disagreement_present,
+            unavailable_reason=(
+                f"Valid anatomical left/right lung masks are unavailable (segmentation_status='{segmentation_status}')."
+            ),
+            limitations=base_limitations,
+        )
+
+    if raw_attribution_map is None or transform is None:
+        return RaleInspiredExtentResult(
+            status="unavailable",
+            source_classifier=model_id,
+            target_class="PNEUMONIA",
+            attribution_threshold=round(float(threshold), 4),
+            model_disagreement_present=model_disagreement_present,
+            unavailable_reason="Primary classifier pneumonia-target Grad-CAM attribution map is unavailable.",
+            limitations=base_limitations,
+        )
+
+    left_raw = np.asarray(left_mask) > 0
+    right_raw = np.asarray(right_mask) > 0
+    if left_raw.ndim != 2 or right_raw.ndim != 2 or left_raw.shape != right_raw.shape:
+        return RaleInspiredExtentResult(
+            status="unavailable",
+            source_classifier=model_id,
+            target_class="PNEUMONIA",
+            attribution_threshold=round(float(threshold), 4),
+            model_disagreement_present=model_disagreement_present,
+            unavailable_reason="Anatomical lung masks have incompatible or non-2D dimensions.",
+            limitations=base_limitations,
+        )
+
+    quadrants, _left_reg, _right_reg, combined_bool, orientation_desc = partition_lung_quadrants(
+        left_raw, right_raw
+    )
+    total_lung_pixels = int(np.sum(combined_bool))
+    if total_lung_pixels == 0:
+        return RaleInspiredExtentResult(
+            status="unavailable",
+            source_classifier=model_id,
+            target_class="PNEUMONIA",
+            attribution_threshold=round(float(threshold), 4),
+            model_disagreement_present=model_disagreement_present,
+            unavailable_reason="Combined anatomical lung mask is empty.",
+            limitations=base_limitations,
+        )
+
+    for rname, rmask in quadrants.items():
+        if int(np.sum(rmask)) == 0:
+            return RaleInspiredExtentResult(
+                status="unavailable",
+                source_classifier=model_id,
+                target_class="PNEUMONIA",
+                attribution_threshold=round(float(threshold), 4),
+                model_disagreement_present=model_disagreement_present,
+                unavailable_reason=f"Anatomical lung region '{rname}' is empty; cannot compute 4-region extent.",
+                limitations=base_limitations,
+            )
+
+    arr = np.asarray(raw_attribution_map, dtype=np.float32)
+    if arr.ndim != 2 or not np.isfinite(arr).all():
+        return RaleInspiredExtentResult(
+            status="unavailable",
+            source_classifier=model_id,
+            target_class="PNEUMONIA",
+            attribution_threshold=round(float(threshold), 4),
+            model_disagreement_present=model_disagreement_present,
+            unavailable_reason="Grad-CAM attribution map is non-2D or contains non-finite values.",
+            limitations=base_limitations,
+        )
+
+    aligned, observed_mask = inverse_map_to_original(arr, transform, interpolation="continuous")
+    if aligned.shape != combined_bool.shape:
+        return RaleInspiredExtentResult(
+            status="unavailable",
+            source_classifier=model_id,
+            target_class="PNEUMONIA",
+            attribution_threshold=round(float(threshold), 4),
+            model_disagreement_present=model_disagreement_present,
+            unavailable_reason="Aligned Grad-CAM map shape does not match lung mask shape.",
+            limitations=base_limitations,
+        )
+
+    aligned = np.where(observed_mask, np.nan_to_num(aligned, nan=0.0), 0.0)
+    pos_aligned = np.maximum(aligned, 0.0)
+    if float(np.sum(pos_aligned[combined_bool])) <= 1e-12:
+        return RaleInspiredExtentResult(
+            status="unavailable",
+            source_classifier=model_id,
+            target_class="PNEUMONIA",
+            attribution_threshold=round(float(threshold), 4),
+            model_disagreement_present=model_disagreement_present,
+            unavailable_reason="Zero valid positive pneumonia-target attribution mass inside anatomical lung masks.",
+            limitations=base_limitations,
+        )
+
+    lo = float(np.min(arr))
+    hi = float(np.max(arr))
+    span = max(hi - lo, 1e-8)
+    norm_aligned = np.clip((pos_aligned - lo) / span, 0.0, 1.0)
+    active_mask = observed_mask & (norm_aligned >= threshold)
+
+    regional_scores: list[RegionalExtentBreakdown] = []
+    total_score = 0
+    for rname, rmask in quadrants.items():
+        r_total = int(np.sum(rmask))
+        r_highlighted = int(np.sum(rmask & active_mask))
+        cov_pct = (100.0 * r_highlighted) / r_total
+        pts = score_region_extent(cov_pct)
+        total_score += pts
+        regional_scores.append(
+            RegionalExtentBreakdown(
+                region_name=rname,
+                highlighted_pixels=r_highlighted,
+                total_pixels=r_total,
+                attention_coverage_percentage=round(cov_pct, 2),
+                extent_score=pts,
+            )
+        )
+
+    overall_highlighted = int(np.sum(combined_bool & active_mask))
+    overall_cov_pct = (100.0 * overall_highlighted) / total_lung_pixels
+    level = categorize_attention_extent(overall_cov_pct)
+
+    provenance_note = (
+        f"Computed from {model_id} PNEUMONIA-target Grad-CAM at threshold {threshold:.2f} "
+        f"({orientation_desc})."
+    )
+    if model_disagreement_present:
+        provenance_note += f" Models disagreed; reflects {model_id} only."
+
+    return RaleInspiredExtentResult(
+        status="success",
+        total_extent_score=total_score,
+        overall_attention_coverage_percentage=round(overall_cov_pct, 2),
+        attention_extent_level=level,
+        regional_scores=regional_scores,
+        source_classifier=model_id,
+        target_class="PNEUMONIA",
+        technique=XAITechnique.GRADCAM,
+        attribution_threshold=round(float(threshold), 4),
+        model_disagreement_present=model_disagreement_present,
+        provenance_note=provenance_note,
+        limitations=base_limitations,
+    )
 
 
 def compute_attribution_coverage_proxy(
