@@ -177,6 +177,36 @@ export interface AttributionCoverageProxyResult {
   disclaimer: string;
 }
 
+export interface RegionalExtentBreakdown {
+  region_name: string;
+  highlighted_pixels: number;
+  total_pixels: number;
+  attention_coverage_percentage: number;
+  extent_score: number;
+}
+
+export interface RaleInspiredExtentResult {
+  status: 'success' | 'unavailable' | 'failed';
+  experimental: boolean;
+  methodology_verified: boolean;
+  methodology_version: string;
+  reference_citation: string;
+  total_extent_score: number | null;
+  max_extent_score: number;
+  overall_attention_coverage_percentage: number | null;
+  attention_extent_level: string | null;
+  regional_scores: RegionalExtentBreakdown[];
+  source_classifier: string | null;
+  target_class: string;
+  technique: XAITechnique;
+  attribution_threshold: number;
+  model_disagreement_present: boolean;
+  provenance_note: string | null;
+  unavailable_reason: string | null;
+  limitations: string[];
+  disclaimer: string;
+}
+
 export interface SeverityResult {
   status: 'success' | 'unavailable' | 'failed';
   experimental: boolean;
@@ -184,6 +214,7 @@ export interface SeverityResult {
   methodology_verified: boolean;
   affected_lung_percentage: number | null;
   rale_inspired_score_out_of_16: number | null;
+  rale_inspired_extent?: RaleInspiredExtentResult | null;
   severity_category: string;
   candidate_mask_source: string | null;
   attribution_proxy: AttributionCoverageProxyResult | null;

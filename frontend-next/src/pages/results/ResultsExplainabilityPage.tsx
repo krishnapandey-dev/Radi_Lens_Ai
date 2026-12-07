@@ -200,11 +200,18 @@ export function ResultsExplainabilityPage() {
         ? '2–2 Model Split (Disagreement)'
         : `Partial Disagreement (${pneuVotes} Pneumonia, ${normVotes} Normal)`;
 
+  const raleExt = result.severity?.rale_inspired_extent ?? null;
   const raleSummary =
-    result.severity?.rale_inspired_score_out_of_16 !== null &&
-    result.severity?.rale_inspired_score_out_of_16 !== undefined
-      ? `${result.severity.rale_inspired_score_out_of_16.toFixed(1)} / 16 (Experimental)`
-      : 'Unavailable';
+    raleExt?.status === 'success' && raleExt.total_extent_score !== null
+      ? `${raleExt.total_extent_score} / 16 (${raleExt.attention_extent_level ?? 'Experimental'})`
+      : result.severity?.rale_inspired_score_out_of_16 !== null &&
+          result.severity?.rale_inspired_score_out_of_16 !== undefined
+        ? `${result.severity.rale_inspired_score_out_of_16.toFixed(1)} / 16 (Experimental)`
+        : 'Unavailable';
+  const attentionCoverageSummary =
+    raleExt?.status === 'success' && raleExt.overall_attention_coverage_percentage !== null
+      ? `${raleExt.overall_attention_coverage_percentage.toFixed(1)}%`
+      : null;
   const severitySummary =
     result.severity?.severity_category &&
     result.severity.severity_category !== 'UNAVAILABLE_EXPERIMENTAL'
@@ -369,9 +376,15 @@ export function ResultsExplainabilityPage() {
                   <dd className="font-medium text-on-surface">{agreementLabel}</dd>
                 </div>
                 <div className="flex justify-between gap-xs">
-                  <dt className="text-text-muted">RALE Score</dt>
+                  <dt className="text-text-muted">RALE-Inspired Extent</dt>
                   <dd className="font-medium text-on-surface">{raleSummary}</dd>
                 </div>
+                {attentionCoverageSummary && (
+                  <div className="flex justify-between gap-xs">
+                    <dt className="text-text-muted">Pneumonia Attention Coverage</dt>
+                    <dd className="font-medium text-on-surface tabular-nums">{attentionCoverageSummary}</dd>
+                  </div>
+                )}
                 <div className="flex justify-between gap-xs">
                   <dt className="text-text-muted">Pneumonia Severity</dt>
                   <dd className="font-medium text-on-surface">{severitySummary}</dd>
