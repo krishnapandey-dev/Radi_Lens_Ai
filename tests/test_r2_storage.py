@@ -480,3 +480,116 @@ def test_phase42_migration_profile_safety_and_grants():
         with psycopg.connect(LOCAL_PG_SUPER_DSN, autocommit=True) as sconn:
             sconn.execute(f'DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)')
             sconn.execute(f"DROP ROLE IF EXISTS {test_role}")
+
+
+def test_recoverable_object_deletion_and_failed_write_compensation(tmp_path: Path):
+    from backend.api.object_storage import drain_pending_object_deletions, safe_delete_object_or_enqueue
+
+    fake_s3 = FakeR2Client()
+    r2 = R2ObjectStorage(
+        bucket_name="radilens-private",
+        access_key_id="k",
+        secret_access_key="s",
+        endpoint_url="https://acct.r2.cloudflarestorage.com",
+        client=fake_s3,
+    )
+    store = InMemoryStateStore()
+    r2.put_bytes("users/alice/uploads/upl_1.png", b"png-bytes", content_type="image/png")
+
+    # Simulate transient delete failure
+    orig_delete = fake_s3.delete_object
+    def _failing_delete(**kwargs):
+        raise RuntimeError("R2 delete outage")
+    fake_s3.delete_object = _failing_delete  # type: ignore[method-assign]
+
+    deleted_now = safe_delete_object_or_enqueue(store, r2, "users/alice/uploads/upl_1.png", reason="upload_delete")
+    assert deleted_now is False
+    pending = store.list_pending_object_deletions()
+    assert len(pending) == 1
+    assert pending[0]["storage_key"] == "users/alice/uploads/upl_1.png"
+
+    # Recovery succeeds when R2 comes back
+    fake_s3.delete_object = orig_delete  # type: ignore[method-assign]
+    resolved = drain_pending_object_deletions(store, r2)
+    assert resolved == 1
+    assert store.list_pending_object_deletions() == []
+    assert ("radilens-private", "users/alice/uploads/upl_1.png") not in fake_s3.objects
+
+
+def test_report_regeneration_preserves_previous_valid_report_on_failure(tmp_path: Path):
+    priv, pub = _make_rsa_pair()
+    cfg = EngineConfig(models_dir=tmp_path / "models", outputs_dir=tmp_path / "outputs")
+    fake_s3 = FakeR2Client()
+    r2 = R2ObjectStorage(
+        bucket_name="radilens-private",
+        access_key_id="k",
+        secret_access_key="s",
+        endpoint_url="https://acct.r2.cloudflarestorage.com",
+        client=fake_s3,
+    )
+    store = InMemoryStateStore()
+    store.ensure_user_profile(user_id="rev-1", email="rev@org.edu")
+    store.grant_reviewer("rev-1", granted_by="system")
+
+    app = create_app(
+        pipeline=_SaaSTestPipeline(cfg),
+        store=store,
+        api_settings=ApiSettings(
+            auth_mode="supabase",
+            enable_local_operator_mode=False,
+            supabase_url="https://demo.supabase.co",
+            storage_provider="r2",
+            r2_bucket_name="radilens-private",
+            uploads_dir=tmp_path / "uploads",
+            reports_dir=tmp_path / "reports",
+        ),
+        engine_config=cfg,
+        storage=r2,
+    )
+    alice_hdr = {"Authorization": f"Bearer {_mint_rs256_token(priv, kid='k1', sub='alice', email='alice@org.edu')}"}
+    rev_hdr = {"Authorization": f"Bearer {_mint_rs256_token(priv, kid='k1', sub='rev-1', email='rev@org.edu')}"}
+
+    with TestClient(app) as client:
+        app.state.jwks_client = _StaticJWKSClient(pub, kid="k1")
+        up = client.post("/api/v1/uploads", headers=alice_hdr, files={"file": ("cxr.png", _png_bytes(), "image/png")}).json()
+        client.post(
+            f"/api/v1/operator/uploads/{up['upload_id']}/review",
+            headers=rev_hdr,
+            json={"decision": "approved", "expected_sha256": up["sha256"]},
+        )
+        sub = client.post("/api/v1/analyses", headers=alice_hdr, json={"upload_id": up["upload_id"], "mode": "quick"}).json()
+        anl_id = sub["analysis_id"]
+        assert _wait_job(client, anl_id, alice_hdr)["job_status"] == "completed"
+
+        rep = client.post("/api/v1/reports", headers=alice_hdr, json={"analysis_id": anl_id}).json()
+        rep_id = rep["report_id"]
+        orig_rec = store.get_report("alice", rep_id)
+        assert orig_rec is not None
+        orig_key = str(orig_rec.file_path)
+
+        # Simulate R2 put failure during report regeneration -> previous valid report MUST remain intact
+        orig_put = fake_s3.put_object
+        def _failing_put(**kwargs):
+            raise RuntimeError("R2 write outage")
+        fake_s3.put_object = _failing_put  # type: ignore[method-assign]
+        retry_fail = client.post(f"/api/v1/reports/{rep_id}/retry", headers=alice_hdr)
+        assert retry_fail.status_code == 502
+
+        still_ready = store.get_report("alice", rep_id)
+        assert still_ready is not None
+        assert still_ready.report.status == "ready"
+        assert str(still_ready.file_path) == orig_key
+        dl = client.get(f"/api/v1/reports/{rep_id}/pdf", headers=alice_hdr)
+        assert dl.status_code == 200
+        assert dl.content.startswith(b"%PDF")
+
+        # Now allow R2 put to succeed -> new versioned key is written and old key is cleaned up
+        fake_s3.put_object = orig_put  # type: ignore[method-assign]
+        retry_ok = client.post(f"/api/v1/reports/{rep_id}/retry", headers=alice_hdr)
+        assert retry_ok.status_code == 200
+        updated_rec = store.get_report("alice", rep_id)
+        assert updated_rec is not None
+        assert updated_rec.report.status == "ready"
+        assert str(updated_rec.file_path) != orig_key
+        assert ("radilens-private", orig_key) not in fake_s3.objects
+        assert ("radilens-private", str(updated_rec.file_path)) in fake_s3.objects

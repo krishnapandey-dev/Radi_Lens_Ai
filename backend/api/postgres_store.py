@@ -171,6 +171,7 @@ class PostgresStateStore:
             height=int(row["height"]),
             size_bytes=int(row["size_bytes"]),
             sha256=row["sha256"],
+            content_type=row.get("content_type") or "application/octet-stream",
             review_status=row.get("decision") or "pending_review",
             reviewed_sha256=row.get("expected_sha256"),
             reviewer_note=row.get("review_note"),
@@ -183,8 +184,8 @@ class PostgresStateStore:
                 conn.execute(
                     """
                     INSERT INTO public.uploads
-                        (upload_id, user_id, original_filename, storage_provider, storage_key, detected_format, width, height, size_bytes, sha256)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        (upload_id, user_id, original_filename, storage_provider, storage_key, content_type, detected_format, width, height, size_bytes, sha256)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     """,
                     (
                         record.upload_id,
@@ -192,6 +193,7 @@ class PostgresStateStore:
                         record.original_filename,
                         record.storage_provider,
                         str(record.stored_path),
+                        record.content_type,
                         record.detected_format,
                         record.width,
                         record.height,
@@ -238,6 +240,46 @@ class PostgresStateStore:
                 (user_id,),
             ).fetchall()
             return [self._row_to_upload(r) for r in rows]
+
+    def list_pending_uploads_for_review(self, *, limit: int = 50) -> list[StoredUploadRecord]:
+        with self._pool.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT u.*, r.decision, r.expected_sha256, r.note AS review_note
+                FROM public.uploads u
+                LEFT JOIN LATERAL (
+                    SELECT decision, expected_sha256, note
+                    FROM public.image_reviews ir
+                    WHERE ir.upload_id = u.upload_id
+                    ORDER BY ir.reviewed_at DESC
+                    LIMIT 1
+                ) r ON true
+                WHERE r.decision IS NULL
+                ORDER BY u.created_at DESC
+                LIMIT %s
+                """,
+                (limit,),
+            ).fetchall()
+            return [self._row_to_upload(r) for r in rows]
+
+    def get_pending_upload_for_review(self, upload_id: str) -> StoredUploadRecord | None:
+        with self._pool.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT u.*, r.decision, r.expected_sha256, r.note AS review_note
+                FROM public.uploads u
+                LEFT JOIN LATERAL (
+                    SELECT decision, expected_sha256, note
+                    FROM public.image_reviews ir
+                    WHERE ir.upload_id = u.upload_id
+                    ORDER BY ir.reviewed_at DESC
+                    LIMIT 1
+                ) r ON true
+                WHERE u.upload_id = %s AND r.decision IS NULL
+                """,
+                (upload_id,),
+            ).fetchone()
+            return self._row_to_upload(row) if row else None
 
     def delete_upload(self, user_id: str, upload_id: str) -> StoredUploadRecord | None:
         existing = self.get_upload(user_id, upload_id)
@@ -481,8 +523,8 @@ class PostgresStateStore:
                     conn.execute(
                         """
                         INSERT INTO public.artifact_metadata
-                            (artifact_id, analysis_id, user_id, kind, label, model_id, technique, target_class, media_type, storage_provider, storage_key, size_bytes)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                            (artifact_id, analysis_id, user_id, kind, label, model_id, technique, target_class, media_type, content_type, storage_provider, storage_key, size_bytes)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                         """,
                         (
                             rec.item.artifact_id,
@@ -493,6 +535,7 @@ class PostgresStateStore:
                             rec.item.model_id,
                             rec.item.technique,
                             rec.item.target_class,
+                            rec.item.media_type,
                             rec.item.media_type,
                             rec.storage_provider,
                             str(rec.file_path),
@@ -673,8 +716,8 @@ class PostgresStateStore:
                 conn.execute(
                     """
                     INSERT INTO public.pdf_reports
-                        (report_id, analysis_id, user_id, patient_id, status, storage_provider, storage_key, size_bytes, error)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        (report_id, analysis_id, user_id, patient_id, status, storage_provider, storage_key, content_type, size_bytes, error)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     """,
                     (
                         record.report.report_id,
@@ -684,6 +727,7 @@ class PostgresStateStore:
                         record.report.status,
                         record.storage_provider,
                         str(record.file_path),
+                        "application/pdf",
                         sz,
                         record.report.error,
                     ),
@@ -734,6 +778,7 @@ class PostgresStateStore:
                     SET status = COALESCE(%s, status),
                         error = %s,
                         storage_key = COALESCE(%s, storage_key),
+                        content_type = 'application/pdf',
                         size_bytes = COALESCE(%s, size_bytes),
                         updated_at = now()
                     WHERE user_id = %s AND report_id = %s
@@ -826,6 +871,51 @@ class PostgresStateStore:
                 )
                 for r in rows
             ]
+
+    def enqueue_object_deletion(self, storage_key: str, *, reason: str, last_error: str | None = None) -> str:
+        deletion_id = f"del_{uuid.uuid4().hex[:12]}"
+        with self._pool.connection() as conn:
+            with conn.transaction():
+                conn.execute(
+                    """
+                    INSERT INTO public.pending_object_deletions (deletion_id, storage_key, reason, last_error)
+                    VALUES (%s, %s, %s, %s)
+                    """,
+                    (deletion_id, storage_key, reason, last_error),
+                )
+        return deletion_id
+
+    def list_pending_object_deletions(self, *, limit: int = 25) -> list[dict[str, Any]]:
+        with self._pool.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT deletion_id, storage_key, reason, attempts, last_error
+                FROM public.pending_object_deletions
+                ORDER BY created_at ASC
+                LIMIT %s
+                """,
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def mark_object_deletion_resolved(self, deletion_id: str) -> None:
+        with self._pool.connection() as conn:
+            with conn.transaction():
+                conn.execute("DELETE FROM public.pending_object_deletions WHERE deletion_id = %s", (deletion_id,))
+
+    def record_object_deletion_attempt(self, deletion_id: str, *, error: str) -> None:
+        with self._pool.connection() as conn:
+            with conn.transaction():
+                conn.execute(
+                    """
+                    UPDATE public.pending_object_deletions
+                    SET attempts = attempts + 1,
+                        last_error = %s,
+                        last_attempt_at = now()
+                    WHERE deletion_id = %s
+                    """,
+                    (error, deletion_id),
+                )
 
     def set_notification_read(self, user_id: str, notification_id: str, read: bool) -> NotificationRecord | None:
         with self._pool.connection() as conn:
@@ -1005,3 +1095,48 @@ class PostgresStateStore:
                 )
                 for r in rows
             ]
+
+    def enqueue_object_deletion(self, storage_key: str, *, reason: str, last_error: str | None = None) -> str:
+        deletion_id = f"del_{uuid.uuid4().hex[:12]}"
+        with self._pool.connection() as conn:
+            with conn.transaction():
+                conn.execute(
+                    """
+                    INSERT INTO public.pending_object_deletions (deletion_id, storage_key, reason, last_error)
+                    VALUES (%s, %s, %s, %s)
+                    """,
+                    (deletion_id, storage_key, reason, last_error),
+                )
+        return deletion_id
+
+    def list_pending_object_deletions(self, *, limit: int = 25) -> list[dict[str, Any]]:
+        with self._pool.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT deletion_id, storage_key, reason, attempts, last_error
+                FROM public.pending_object_deletions
+                ORDER BY created_at ASC
+                LIMIT %s
+                """,
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def mark_object_deletion_resolved(self, deletion_id: str) -> None:
+        with self._pool.connection() as conn:
+            with conn.transaction():
+                conn.execute("DELETE FROM public.pending_object_deletions WHERE deletion_id = %s", (deletion_id,))
+
+    def record_object_deletion_attempt(self, deletion_id: str, *, error: str) -> None:
+        with self._pool.connection() as conn:
+            with conn.transaction():
+                conn.execute(
+                    """
+                    UPDATE public.pending_object_deletions
+                    SET attempts = attempts + 1,
+                        last_error = %s,
+                        last_attempt_at = now()
+                    WHERE deletion_id = %s
+                    """,
+                    (error, deletion_id),
+                )

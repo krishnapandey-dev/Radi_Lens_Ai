@@ -37,7 +37,7 @@ from backend.schemas import (
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-MIGRATION_SQL = PROJECT_ROOT / "supabase" / "migrations" / "202612070001_initial_radilens_schema.sql"
+MIGRATION_DIR = PROJECT_ROOT / "supabase" / "migrations"
 LOCAL_PG_SUPER_DSN = os.getenv("RADILENS_TEST_PG_DSN", "postgresql://postgres@localhost:5432/postgres")
 
 
@@ -351,7 +351,7 @@ def test_postgres_persistence_restart_reconciliation_and_rls(tmp_path: Path):
     )
 
     try:
-        sql_text = MIGRATION_SQL.read_text(encoding="utf-8")
+        migration_files = sorted(MIGRATION_DIR.glob("*.sql"))
         with psycopg.connect(test_dsn, autocommit=True) as dconn:
             # Test-only `auth.uid()` shim & `authenticated` role isolated to ephemeral test DB
             dconn.execute("CREATE SCHEMA IF NOT EXISTS auth")
@@ -368,7 +368,8 @@ def test_postgres_persistence_restart_reconciliation_and_rls(tmp_path: Path):
             )
             dconn.execute("DO $$ BEGIN CREATE ROLE authenticated NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$;")
             dconn.execute("GRANT USAGE ON SCHEMA auth TO authenticated, PUBLIC")
-            dconn.execute(sql_text)
+            for mig in migration_files:
+                dconn.execute(mig.read_text(encoding="utf-8"))
             dconn.execute(f"DO $$ BEGIN CREATE ROLE {test_role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE IN ROLE authenticated; EXCEPTION WHEN duplicate_object THEN NULL; END $$;")
             dconn.execute(f"GRANT USAGE ON SCHEMA public TO {test_role}")
 

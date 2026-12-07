@@ -1,4 +1,12 @@
-import { CheckCircle2, FileText, Info, Plus, AlertTriangle, XCircle } from 'lucide-react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  FileText,
+  Info,
+  Loader2,
+  Plus,
+  XCircle,
+} from 'lucide-react';
 import { useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { XaiViewport } from '../../components/imaging/XaiViewport';
@@ -6,34 +14,82 @@ import { AppShell } from '../../components/ui/AppShell';
 import { RecordNotFoundState } from '../../components/ui/RecordNotFoundState';
 import { ResultsSubNav } from '../../components/ui/ResultsSubNav';
 import { StatusBadge } from '../../components/ui/StatusBadge';
-import { useStudio } from '../../context/StudioContext';
+import { useAnalysisWithArtifacts } from '../../hooks/useAnalysisQuery';
+import { useAuthenticatedImage } from '../../hooks/useAuthenticatedImage';
 import type { ModelId, XAITechnique } from '../../types/radiology';
 
 export function ResultsExplainabilityPage() {
   const { analysisId = '' } = useParams();
-  const { analyses } = useStudio();
-  const analysis = analysisId ? analyses[analysisId] : undefined;
+  const { job, result, artifacts, isLoading, error } = useAnalysisWithArtifacts(analysisId);
 
-  const modelKeys = (analysis ? Object.keys(analysis.predictions) : []) as ModelId[];
-  const [selectedModel, setSelectedModel] = useState<ModelId>(modelKeys[0] ?? 'densenet121');
+  const modelKeys = (result ? Object.keys(result.predictions) : []) as ModelId[];
+  const [selectedModel, setSelectedModel] = useState<ModelId>('densenet121');
   const activeModel = modelKeys.includes(selectedModel) ? selectedModel : modelKeys[0] ?? 'densenet121';
 
-  const modelExplanations = analysis
-    ? analysis.explanations.filter((e) => e.model_id === activeModel)
+  const modelExplanations = result
+    ? result.explanations.filter((e) => e.model_id === activeModel)
     : [];
   const allTechs = Array.from(
     new Set(
-      (modelExplanations.length > 0 ? modelExplanations : analysis?.explanations ?? []).map(
+      (modelExplanations.length > 0 ? modelExplanations : result?.explanations ?? []).map(
         (e) => e.technique,
       ),
     ),
   ) as XAITechnique[];
 
-  const [selectedTech, setSelectedTech] = useState<XAITechnique>(allTechs[0] ?? 'gradcam');
+  const [selectedTech, setSelectedTech] = useState<XAITechnique>('gradcam');
   const activeTech: XAITechnique | null =
     allTechs.length === 0 ? null : allTechs.includes(selectedTech) ? selectedTech : allTechs[0];
 
-  if (!analysis) {
+  // Resolve authenticated base radiograph + active XAI artifact URL
+  const baseArtifact =
+    artifacts.find((a) => a.kind === 'normalized_image') ?? null;
+  const baseImagePath =
+    baseArtifact?.url ??
+    (job?.upload_id ? `/api/v1/uploads/${encodeURIComponent(job.upload_id)}/image` : null);
+  const baseImg = useAuthenticatedImage(baseImagePath);
+
+  const activeXaiArtifact = activeTech
+    ? artifacts.find(
+        (a) =>
+          (a.kind === 'xai_overlay' ||
+            a.kind === 'xai_heatmap' ||
+            a.kind === 'xai_positive_overlay') &&
+          a.model_id === activeModel &&
+          a.technique === activeTech,
+      ) ??
+      artifacts.find(
+        (a) =>
+          (a.kind === 'xai_overlay' || a.kind === 'xai_heatmap') &&
+          a.technique === activeTech,
+      ) ??
+      null
+    : null;
+  const xaiImg = useAuthenticatedImage(activeXaiArtifact?.url ?? null);
+
+  if (isLoading) {
+    return (
+      <AppShell breadcrumbs={[{ label: 'RadiLens', to: '/dashboard' }, { label: 'Loading Analysis' }]}>
+        <div className="bg-surface-card border border-outline rounded-md p-xl flex items-center justify-center gap-sm text-on-surface-variant">
+          <Loader2 className="w-5 h-5 animate-spin text-primary" aria-hidden="true" />
+          <span>Loading analysis {analysisId}...</span>
+        </div>
+      </AppShell>
+    );
+  }
+
+  if (error?.status === 401 || error?.status === 403) {
+    return (
+      <AppShell breadcrumbs={[{ label: 'RadiLens', to: '/dashboard' }, { label: 'Unauthorized' }]}>
+        <div className="bg-error-container/40 border border-error/40 rounded-md p-lg text-on-error-container">
+          <h1 className="font-title text-title-lg mb-xs">Access Denied</h1>
+          <p className="font-body text-body-sm">{error.detail}</p>
+        </div>
+      </AppShell>
+    );
+  }
+
+  if (!job || error?.status === 404) {
     return (
       <RecordNotFoundState
         recordType="Analysis"
@@ -44,10 +100,60 @@ export function ResultsExplainabilityPage() {
     );
   }
 
-  const activePrediction = analysis.predictions[activeModel];
+  if (job.job_status === 'queued' || job.job_status === 'running') {
+    return (
+      <AppShell
+        breadcrumbs={[
+          { label: 'RadiLens', to: '/dashboard' },
+          { label: 'Analyses', to: '/history' },
+          { label: job.analysis_id },
+        ]}
+      >
+        <div className="bg-surface-card border border-outline rounded-md p-xl flex flex-col items-center gap-sm text-center">
+          <Loader2 className="w-8 h-8 animate-spin text-primary" aria-hidden="true" />
+          <h1 className="font-title text-title-lg text-on-surface">
+            Analysis {job.analysis_id} is {job.job_status}
+          </h1>
+          <p className="font-body text-body-sm text-on-surface-variant">
+            Polling FastAPI backend until inference completes...
+          </p>
+        </div>
+      </AppShell>
+    );
+  }
+
+  if (job.job_status === 'failed' || !result) {
+    return (
+      <AppShell
+        breadcrumbs={[
+          { label: 'RadiLens', to: '/dashboard' },
+          { label: 'Analyses', to: '/history' },
+          { label: job.analysis_id },
+        ]}
+      >
+        <div className="bg-error-container/40 border border-error/40 rounded-md p-lg text-on-error-container space-y-sm">
+          <div className="flex items-center gap-xs">
+            <XCircle className="w-5 h-5" aria-hidden="true" />
+            <h1 className="font-title text-title-lg">Analysis Failed — {job.analysis_id}</h1>
+          </div>
+          <p className="font-body text-body-sm">
+            {job.error || result?.errors?.[0] || 'Inference failed without a result payload.'}
+          </p>
+          <Link
+            to="/studio/upload"
+            className="inline-flex items-center gap-xs min-h-10 px-md py-xs rounded-sm bg-primary text-on-primary font-label text-label-md"
+          >
+            Start New Analysis
+          </Link>
+        </div>
+      </AppShell>
+    );
+  }
+
+  const activePrediction = result.predictions[activeModel];
   const activeExplanation =
-    analysis.explanations.find((e) => e.model_id === activeModel && e.technique === activeTech) ??
-    analysis.explanations.find((e) => e.technique === activeTech) ??
+    result.explanations.find((e) => e.model_id === activeModel && e.technique === activeTech) ??
+    result.explanations.find((e) => e.technique === activeTech) ??
     null;
 
   const techLabelMap: Record<XAITechnique, string> = {
@@ -62,55 +168,55 @@ export function ResultsExplainabilityPage() {
       breadcrumbs={[
         { label: 'RadiLens', to: '/dashboard' },
         { label: 'Analyses', to: '/history' },
-        { label: analysis.request_id },
+        { label: job.analysis_id },
       ]}
     >
       {/* Results Header */}
       <div className="bg-surface-card border border-outline rounded-md p-md lg:p-lg shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-md">
         <div className="flex flex-col gap-micro">
           <div className="flex flex-wrap items-center gap-xs">
-            <h1 className="font-headline text-headline-md text-on-surface font-mono">{analysis.request_id}</h1>
+            <h1 className="font-headline text-headline-md text-on-surface font-mono">{job.analysis_id}</h1>
             <StatusBadge
               tone={
-                analysis.status === 'success'
+                result.status === 'success'
                   ? 'success'
-                  : analysis.status === 'partial_success'
+                  : result.status === 'partial_success'
                     ? 'warning'
                     : 'error'
               }
               label={
-                analysis.status === 'success'
+                result.status === 'success'
                   ? 'Completed'
-                  : analysis.status === 'partial_success'
+                  : result.status === 'partial_success'
                     ? 'Partial Success'
                     : 'Failed'
               }
               icon={
-                analysis.status === 'success'
+                result.status === 'success'
                   ? CheckCircle2
-                  : analysis.status === 'partial_success'
+                  : result.status === 'partial_success'
                     ? AlertTriangle
                     : XCircle
               }
             />
             <span className="font-mono text-mono-sm text-on-surface-variant bg-surface-muted px-xs py-micro rounded-xs">
-              {analysis.patient_id ? `Patient: ${analysis.patient_id}` : 'Standalone'}
+              {job.patient_id ? `Patient: ${job.patient_id}` : 'Standalone'}
             </span>
-            <StatusBadge tone="warning" label={analysis.demo_label} icon={Info} />
+            <StatusBadge tone="neutral" label="Research Decision Support Only" icon={Info} />
           </div>
           <p className="font-body text-body-sm text-text-muted tabular-nums">
-            {analysis.timestamp_utc.slice(0, 16).replace('T', ' ')} UTC ·{' '}
-            <span className="capitalize">{analysis.mode}</span> Mode · Total latency:{' '}
-            {analysis.total_latency_ms.toLocaleString()} ms · Unvalidated research output
+            {result.timestamp_utc.slice(0, 16).replace('T', ' ')} UTC ·{' '}
+            <span className="capitalize">{result.mode}</span> Mode · Total latency:{' '}
+            {result.total_latency_ms.toLocaleString()} ms · Device: {result.device_used}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-xs">
           <Link
-            to={`/reports/RPT-${analysis.request_id}/preview`}
+            to={`/reports`}
             className="inline-flex items-center gap-xs min-h-10 px-md py-xs rounded-sm border border-outline bg-surface-card text-on-surface font-label text-label-md hover:bg-surface-muted"
           >
             <FileText className="w-[18px] h-[18px]" aria-hidden="true" />
-            <span>Export Report</span>
+            <span>Reports</span>
           </Link>
           <Link
             to="/studio/upload"
@@ -123,11 +229,16 @@ export function ResultsExplainabilityPage() {
       </div>
 
       {/* Warnings / Partial Success */}
-      {analysis.status === 'partial_success' && (
+      {(result.status === 'partial_success' || result.warnings.length > 0 || result.errors.length > 0) && (
         <div className="p-md rounded-sm bg-warning-container/70 border border-warning/30 flex items-start gap-xs" role="status">
           <AlertTriangle className="w-5 h-5 text-on-warning-container mt-micro shrink-0" aria-hidden="true" />
-          <div className="font-body text-body-sm text-on-warning-container">
-            <span className="font-semibold">Partial Success:</span> Classifier predictions completed, while one or more auxiliary stages reported warnings ({analysis.warnings.join(' ')}).
+          <div className="font-body text-body-sm text-on-warning-container space-y-micro">
+            <span className="font-semibold block">
+              {result.status === 'partial_success' ? 'Partial Success Warnings' : 'Execution Notices'}
+            </span>
+            {[...result.warnings, ...result.errors].map((msg, i) => (
+              <p key={i}>{msg}</p>
+            ))}
           </div>
         </div>
       )}
@@ -171,24 +282,26 @@ export function ResultsExplainabilityPage() {
         <div className="bg-surface-card border border-outline rounded-sm p-sm">
           <span className="font-label text-label-md text-text-muted block">Applied Threshold</span>
           <span className="font-body text-body-sm text-on-surface tabular-nums">
-            {activePrediction?.applied_threshold?.toFixed(2) ?? '0.50'} (default)
+            {activePrediction?.applied_threshold?.toFixed(2) ?? '0.50'}
           </span>
         </div>
         <div className="bg-surface-card border border-outline rounded-sm p-sm">
           <span className="font-label text-label-md text-text-muted block">Inference Latency</span>
           <span className="font-body text-body-sm text-on-surface tabular-nums">
-            {activePrediction?.latency_ms ?? 0} ms · {activePrediction?.model_version ?? 'demo'}
+            {activePrediction?.latency_ms?.toFixed(1) ?? 0} ms · {activePrediction?.model_version ?? 'v2'}
           </span>
         </div>
       </section>
 
-      <ResultsSubNav analysisId={analysis.request_id} />
+      <ResultsSubNav analysisId={job.analysis_id} />
 
       {/* Explainability Workspace */}
       <section className="grid grid-cols-1 lg:grid-cols-12 gap-md">
         <div className="lg:col-span-8">
           <XaiViewport
-            imagePreviewUrl={analysis.image_preview_url}
+            realMode
+            imagePreviewUrl={baseImg.objectUrl}
+            xaiOverlayUrl={xaiImg.objectUrl}
             availableModels={modelKeys.length > 0 ? modelKeys : ['densenet121']}
             selectedModel={activeModel}
             onSelectModel={setSelectedModel}
@@ -218,7 +331,7 @@ export function ResultsExplainabilityPage() {
                 </div>
                 <div className="flex justify-between gap-xs pb-xs border-b border-outline">
                   <dt className="text-text-muted">Execution Time</dt>
-                  <dd className="tabular-nums text-on-surface">{activeExplanation.execution_time_ms ?? 0} ms</dd>
+                  <dd className="tabular-nums text-on-surface">{activeExplanation.execution_time_ms?.toFixed(1) ?? 0} ms</dd>
                 </div>
                 <div className="flex justify-between gap-xs pb-xs border-b border-outline">
                   <dt className="text-text-muted">Preprocessing</dt>
@@ -227,7 +340,7 @@ export function ResultsExplainabilityPage() {
                 <div className="flex justify-between gap-xs pb-xs border-b border-outline">
                   <dt className="text-text-muted">Observed Coverage</dt>
                   <dd className="tabular-nums text-on-surface">
-                    {activeExplanation.observed_region_coverage
+                    {activeExplanation.observed_region_coverage !== null
                       ? `${Math.round(activeExplanation.observed_region_coverage * 100)}% aligned`
                       : 'N/A'}
                   </dd>
@@ -242,6 +355,10 @@ export function ResultsExplainabilityPage() {
                         : 'N/A (Gradient-based)'}
                   </dd>
                 </div>
+                <div className="flex justify-between gap-xs pb-xs border-b border-outline">
+                  <dt className="text-text-muted">Saved Artifacts</dt>
+                  <dd className="tabular-nums text-on-surface">{artifacts.length} file(s)</dd>
+                </div>
               </dl>
 
               <div className="p-sm rounded-sm bg-surface border border-outline">
@@ -250,13 +367,13 @@ export function ResultsExplainabilityPage() {
                 </span>
                 <p className="font-body text-body-sm text-on-surface-variant">
                   {activeExplanation.scientific_limitations[0] ??
-                    'Spatial heatmaps reflect gradient or perturbation sensitivity and can highlight non-pathological correlations.'}
+                    activeExplanation.attribution_disclaimer}
                 </p>
               </div>
             </>
           ) : (
             <p className="font-body text-body-sm text-text-muted">
-              No explanation artifact was requested in this run.
+              No explanation artifact was generated in this run.
             </p>
           )}
         </aside>

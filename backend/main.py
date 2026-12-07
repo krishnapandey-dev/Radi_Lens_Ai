@@ -19,6 +19,7 @@ from backend.api.object_storage import (
     ObjectStorage,
     R2ObjectStorage,
     StorageQuotaManager,
+    drain_pending_object_deletions,
 )
 from backend.api.postgres_store import PostgresStateStore
 from backend.api.routes import router as api_v1_router
@@ -86,6 +87,13 @@ def create_app(
         reconciled = active_store.reconcile_interrupted_jobs()
         if reconciled:
             logger.warning("Reconciled %d interrupted job(s) to failed on startup.", reconciled)
+
+        try:
+            drained = drain_pending_object_deletions(active_store, active_storage, limit=25)
+            if drained:
+                logger.info("Drained %d pending object deletion(s) on startup.", drained)
+        except Exception:
+            logger.warning("Failed to drain pending object deletions on startup.", exc_info=True)
 
         quota = StorageQuotaManager(
             per_user_budget_bytes=settings.per_user_storage_budget_bytes,

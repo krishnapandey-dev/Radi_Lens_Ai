@@ -1,3 +1,4 @@
+import { useQueryClient } from '@tanstack/react-query';
 import type { Session, User } from '@supabase/supabase-js';
 import {
   createContext,
@@ -15,6 +16,7 @@ import {
   isSupabaseConfigured,
   supabase,
 } from '../lib/supabaseClient';
+import { registerSessionExpiredListener } from '../services/apiClient';
 
 export interface AuthenticatedProfile {
   user_id: string;
@@ -70,6 +72,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [profileError, setProfileError] = useState<string | null>(null);
   const [passwordRecoveryPending, setPasswordRecoveryPending] = useState(false);
 
+  const queryClient = useQueryClient();
   const requestSeqRef = useRef(0);
   const activeUserIdRef = useRef<string | null>(null);
 
@@ -79,9 +82,24 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setProfile(null);
     setProfileStatus('idle');
     setProfileError(null);
-  }, []);
+    queryClient.clear();
+  }, [queryClient]);
+
+  useEffect(() => {
+    registerSessionExpiredListener(() => {
+      setProfile(null);
+      setProfileStatus('expired');
+      setProfileError('Your authentication session expired or was rejected by the server.');
+      queryClient.clear();
+    });
+    return () => registerSessionExpiredListener(null);
+  }, [queryClient]);
 
   const fetchBackendProfile = useCallback(async (accessToken: string, expectedUserId: string) => {
+    const prevUserId = activeUserIdRef.current;
+    if (prevUserId && prevUserId !== expectedUserId) {
+      queryClient.clear();
+    }
     const seq = ++requestSeqRef.current;
     activeUserIdRef.current = expectedUserId;
     setProfileStatus('loading');
