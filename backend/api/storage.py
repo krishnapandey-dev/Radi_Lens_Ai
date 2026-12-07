@@ -32,6 +32,10 @@ class PatientConflictError(ValueError):
     """Raised when creating a duplicate patient or deleting a patient with linked analyses."""
 
 
+class UploadConflictError(ValueError):
+    """Raised when deleting an upload that is referenced by an analysis job."""
+
+
 @dataclass
 class StoredUploadRecord:
     upload_id: str
@@ -48,6 +52,10 @@ class StoredUploadRecord:
     reviewed_sha256: str | None = None
     reviewer_note: str | None = None
     created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+
+    @property
+    def storage_key(self) -> str:
+        return str(self.stored_path)
 
     def to_public(self, api_prefix: str) -> PublicUploadResponse:
         return PublicUploadResponse(
@@ -118,6 +126,8 @@ class StateRepository(Protocol):
     def save_upload(self, user_id: str, record: StoredUploadRecord) -> None: ...
     def get_upload(self, user_id: str, upload_id: str) -> StoredUploadRecord | None: ...
     def list_uploads(self, user_id: str) -> list[StoredUploadRecord]: ...
+    def delete_upload(self, user_id: str, upload_id: str) -> StoredUploadRecord | None: ...
+    def get_storage_totals(self, user_id: str) -> tuple[int, int]: ...
     def set_upload_review(
         self,
         upload_id: str,
@@ -167,6 +177,7 @@ class StateRepository(Protocol):
         status: ReportStatus | None = None,
         error: str | None = None,
         file_path: Path | None = None,
+        size_bytes: int | None = None,
     ) -> StoredReportRecord | None: ...
     def delete_report(self, user_id: str, report_id: str) -> StoredReportRecord | None: ...
 
@@ -327,6 +338,40 @@ class InMemoryStateStore:
     def list_uploads(self, user_id: str) -> list[StoredUploadRecord]:
         with self._lock:
             return [r for r in self._uploads.values() if r.user_id == user_id]
+
+    def delete_upload(self, user_id: str, upload_id: str) -> StoredUploadRecord | None:
+        with self._lock:
+            rec = self._uploads.get(upload_id)
+            if rec is None or rec.user_id != user_id:
+                return None
+            linked = sum(
+                1 for owner_id, j in self._jobs.values() if owner_id == user_id and j.upload_id == upload_id
+            )
+            if linked > 0:
+                raise UploadConflictError(
+                    f"Cannot delete upload '{upload_id}' referenced by {linked} analysis job(s)."
+                )
+            return self._uploads.pop(upload_id)
+
+    def get_storage_totals(self, user_id: str) -> tuple[int, int]:
+        with self._lock:
+            user_bytes = 0
+            global_bytes = 0
+            for u in self._uploads.values():
+                global_bytes += u.size_bytes
+                if u.user_id == user_id:
+                    user_bytes += u.size_bytes
+            for (owner_id, _aid), bucket in self._artifacts.items():
+                for art in bucket.values():
+                    global_bytes += art.size_bytes
+                    if owner_id == user_id:
+                        user_bytes += art.size_bytes
+            for rep in self._reports.values():
+                if rep.report.status == "ready":
+                    global_bytes += rep.size_bytes
+                    if rep.user_id == user_id:
+                        user_bytes += rep.size_bytes
+            return user_bytes, global_bytes
 
     def set_upload_review(
         self,
@@ -546,7 +591,6 @@ class InMemoryStateStore:
                     rec.user_id == user_id
                     and rec.report.analysis_id == analysis_id
                     and rec.report.status == "ready"
-                    and rec.file_path.is_file()
                 ):
                     return rec
             return None
@@ -564,6 +608,7 @@ class InMemoryStateStore:
         status: ReportStatus | None = None,
         error: str | None = None,
         file_path: Path | None = None,
+        size_bytes: int | None = None,
     ) -> StoredReportRecord | None:
         with self._lock:
             rec = self._reports.get(report_id)
@@ -574,6 +619,9 @@ class InMemoryStateStore:
             rec.report.error = error
             if file_path is not None:
                 rec.file_path = file_path
+            if size_bytes is not None:
+                rec.size_bytes = size_bytes
+            elif file_path is not None:
                 rec.size_bytes = file_path.stat().st_size if file_path.is_file() else 0
             rec.report.updated_at = datetime.now(timezone.utc).isoformat()
             return rec

@@ -33,6 +33,7 @@ from backend.api.storage import (
     StoredArtifactRecord,
     StoredReportRecord,
     StoredUploadRecord,
+    UploadConflictError,
 )
 from backend.schemas import AnalysisMode, AnalysisResponse, ModelId, XAITechnique
 
@@ -237,6 +238,45 @@ class PostgresStateStore:
                 (user_id,),
             ).fetchall()
             return [self._row_to_upload(r) for r in rows]
+
+    def delete_upload(self, user_id: str, upload_id: str) -> StoredUploadRecord | None:
+        existing = self.get_upload(user_id, upload_id)
+        if existing is None:
+            return None
+        with self._pool.connection() as conn:
+            try:
+                with conn.transaction():
+                    res = conn.execute(
+                        "DELETE FROM public.uploads WHERE user_id = %s AND upload_id = %s",
+                        (user_id, upload_id),
+                    )
+                    if (res.rowcount or 0) == 0:
+                        return None
+                    self._insert_activity(
+                        conn, user_id, event="Deleted unlinked upload", context=upload_id, status="Completed"
+                    )
+                    return existing
+            except ForeignKeyViolation as exc:
+                raise UploadConflictError(
+                    f"Cannot delete upload '{upload_id}' referenced by existing analysis jobs."
+                ) from exc
+
+    def get_storage_totals(self, user_id: str) -> tuple[int, int]:
+        with self._pool.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT
+                  COALESCE((SELECT SUM(size_bytes) FROM public.uploads WHERE user_id = %s), 0)
+                  + COALESCE((SELECT SUM(size_bytes) FROM public.artifact_metadata WHERE user_id = %s), 0)
+                  + COALESCE((SELECT SUM(size_bytes) FROM public.pdf_reports WHERE user_id = %s AND status = 'ready'), 0) AS user_total,
+                  COALESCE((SELECT SUM(size_bytes) FROM public.uploads), 0)
+                  + COALESCE((SELECT SUM(size_bytes) FROM public.artifact_metadata), 0)
+                  + COALESCE((SELECT SUM(size_bytes) FROM public.pdf_reports WHERE status = 'ready'), 0) AS global_total
+                """,
+                (user_id, user_id, user_id),
+            ).fetchone()
+            assert row is not None
+            return int(row["user_total"]), int(row["global_total"])
 
     def set_upload_review(
         self,
@@ -627,7 +667,7 @@ class PostgresStateStore:
         )
 
     def save_report(self, user_id: str, record: StoredReportRecord) -> None:
-        sz = record.file_path.stat().st_size if record.file_path.is_file() else 0
+        sz = record.size_bytes or (record.file_path.stat().st_size if record.file_path.is_file() else 0)
         with self._pool.connection() as conn:
             with conn.transaction():
                 conn.execute(
@@ -659,15 +699,11 @@ class PostgresStateStore:
 
     def find_ready_report_for_analysis(self, user_id: str, analysis_id: str) -> StoredReportRecord | None:
         with self._pool.connection() as conn:
-            rows = conn.execute(
-                "SELECT * FROM public.pdf_reports WHERE user_id = %s AND analysis_id = %s AND status = 'ready' ORDER BY updated_at DESC",
+            row = conn.execute(
+                "SELECT * FROM public.pdf_reports WHERE user_id = %s AND analysis_id = %s AND status = 'ready' ORDER BY updated_at DESC LIMIT 1",
                 (user_id, analysis_id),
-            ).fetchall()
-            for r in rows:
-                rec = self._row_to_report(r)
-                if rec.file_path.is_file():
-                    return rec
-            return None
+            ).fetchone()
+            return self._row_to_report(row) if row else None
 
     def list_reports(self, user_id: str) -> list[StoredReportRecord]:
         with self._pool.connection() as conn:
@@ -685,8 +721,11 @@ class PostgresStateStore:
         status: ReportStatus | None = None,
         error: str | None = None,
         file_path: Path | None = None,
+        size_bytes: int | None = None,
     ) -> StoredReportRecord | None:
-        sz = file_path.stat().st_size if file_path and file_path.is_file() else None
+        sz = size_bytes if size_bytes is not None else (
+            file_path.stat().st_size if file_path and file_path.is_file() else None
+        )
         with self._pool.connection() as conn:
             with conn.transaction():
                 row = conn.execute(

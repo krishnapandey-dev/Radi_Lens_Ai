@@ -1,20 +1,28 @@
-"""Bounded single-worker local inference executor running outside the FastAPI event loop."""
+"""Bounded single-worker local inference executor integrated with private ObjectStorage."""
 
 from __future__ import annotations
 
 from collections import deque
-import hashlib
-import logging
-import threading
-import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import hashlib
+import logging
 from pathlib import Path
+import tempfile
+import threading
 from typing import Any, Callable
+import uuid
 
 from backend.api.config import ApiSettings
+from backend.api.object_storage import (
+    ObjectNotFoundError,
+    ObjectStorage,
+    ObjectStorageError,
+    StorageQuotaExceededError,
+    StorageQuotaManager,
+    build_artifact_key,
+)
 from backend.api.schemas import ArtifactItem, JobStatus
-from backend.api.security import is_path_within
 from backend.api.storage import StateRepository, StoredArtifactRecord
 from backend.ml.security import sanitize_error_message
 from backend.ml.validation import validate_and_load_image
@@ -72,10 +80,14 @@ class InferenceWorker:
         *,
         pipeline: Any,
         store: StateRepository,
+        storage: ObjectStorage,
+        quota: StorageQuotaManager,
         settings: ApiSettings,
     ) -> None:
         self._pipeline = pipeline
         self._store = store
+        self._storage = storage
+        self._quota = quota
         self._settings = settings
         self._max_queue = max(1, settings.max_queued_jobs)
         self._queue: deque[QueuedInferenceTask] = deque()
@@ -152,7 +164,6 @@ class InferenceWorker:
             try:
                 self._execute_task(task)
             except Exception:
-                # Outer guard ensures a storage/unexpected error can never terminate the worker thread.
                 logger.exception("Unhandled error inside worker loop for task %s", task.analysis_id)
 
     def _execute_task(self, task: QueuedInferenceTask) -> None:
@@ -178,14 +189,14 @@ class InferenceWorker:
                 return
 
             try:
-                if not upload.stored_path.is_file():
-                    self._record_failure(task, "Uploaded image binary is missing on server.")
-                    return
-                verified_bytes = upload.stored_path.read_bytes()
-            except OSError as exc:
+                verified_bytes = self._storage.get_bytes(str(upload.stored_path))
+            except ObjectNotFoundError:
+                self._record_failure(task, "Uploaded image object is missing in private storage.")
+                return
+            except ObjectStorageError as exc:
                 self._record_failure(
                     task,
-                    f"Failed to read uploaded image: {sanitize_error_message(exc, 'upload_read')}",
+                    f"Failed to retrieve uploaded image from object storage: {sanitize_error_message(exc, 'storage_read')}",
                 )
                 return
 
@@ -193,7 +204,7 @@ class InferenceWorker:
             if actual_digest != upload.sha256 or actual_digest != upload.reviewed_sha256:
                 self._record_failure(
                     task,
-                    "Stored upload failed integrity verification prior to inference.",
+                    "Stored upload failed SHA-256 integrity verification prior to inference.",
                 )
                 return
 
@@ -203,13 +214,22 @@ class InferenceWorker:
                 request=task.request,
                 trusted_reviewed_input=True,
             )
+
             if task.request.save_artifacts:
-                artifacts = self._collect_artifacts(
-                    analysis_id=task.analysis_id,
-                    verified_bytes=verified_bytes,
-                    result=raw_result,
-                )
-                self._store.save_artifacts(task.user_id, task.analysis_id, artifacts)
+                try:
+                    artifacts = self._persist_artifacts_to_storage(
+                        user_id=task.user_id,
+                        analysis_id=task.analysis_id,
+                        verified_bytes=verified_bytes,
+                        result=raw_result,
+                    )
+                    self._store.save_artifacts(task.user_id, task.analysis_id, artifacts)
+                except (ObjectStorageError, StorageQuotaExceededError) as exc:
+                    self._record_failure(
+                        task,
+                        f"Artifact persistence failed: {sanitize_error_message(exc, 'artifact_upload')}",
+                    )
+                    return
 
             public_result = sanitize_public_analysis_response(raw_result)
             job_status = _map_response_status(public_result.status)
@@ -310,109 +330,126 @@ class InferenceWorker:
             status=act_status,  # type: ignore[arg-type]
         )
 
-    def _collect_artifacts(
+    def _persist_artifacts_to_storage(
         self,
         *,
+        user_id: str,
         analysis_id: str,
         verified_bytes: bytes,
         result: AnalysisResponse,
     ) -> list[StoredArtifactRecord]:
+        """Upload generated artifacts to ObjectStorage under quota, always cleaning local temp files."""
         outputs_root = Path(self._pipeline.config.outputs_dir)
         prefix = result.request_id
-        records: list[StoredArtifactRecord] = []
+        candidates: list[tuple[Path, str, str, str | None, str | None, str | None]] = []
+        cleanup_paths: list[Path] = []
+        uploaded_keys: list[str] = []
 
-        def _register(
-            path: Path,
-            kind: Any,
-            label: str,
-            model_id: str | None = None,
-            technique: str | None = None,
-            target_class: str | None = None,
-        ) -> None:
-            if not path.is_file() or not is_path_within(path, outputs_root):
-                return
-            art_id = f"art_{uuid.uuid4().hex[:10]}"
-            item = ArtifactItem(
-                artifact_id=art_id,
-                analysis_id=analysis_id,
-                kind=kind,
-                label=label,
-                model_id=model_id,
-                technique=technique,
-                target_class=target_class,
-                media_type="image/png",
-                url=f"{self._settings.api_prefix}/analyses/{analysis_id}/artifacts/{art_id}",
-            )
-            records.append(
-                StoredArtifactRecord(
-                    item=item,
-                    file_path=path,
-                    size_bytes=path.stat().st_size,
-                )
-            )
+        try:
+            # 1. Temporary normalized PNG
+            if result.validation.valid:
+                _, norm_img = validate_and_load_image(verified_bytes, config=self._pipeline.config)
+                if norm_img is not None:
+                    try:
+                        tmp_norm = tempfile.NamedTemporaryFile(delete=False, suffix=".png")
+                        tmp_norm_path = Path(tmp_norm.name)
+                        tmp_norm.close()
+                        norm_img.save(tmp_norm_path, format="PNG")
+                        cleanup_paths.append(tmp_norm_path)
+                        candidates.append(
+                            (tmp_norm_path, "normalized_image", "Normalized Input Radiograph", None, None, None)
+                        )
+                    finally:
+                        norm_img.close()
 
-        if result.validation.valid:
-            _, norm_img = validate_and_load_image(verified_bytes, config=self._pipeline.config)
-            if norm_img is not None:
+            # 2. Segmentation PNGs emitted by pipeline
+            seg_dir = outputs_root / "segmentation"
+            seg_specs = [
+                (f"{prefix}_combined_mask.png", "segmentation_combined_mask", "Combined Lung Mask"),
+                (f"{prefix}_left_mask.png", "segmentation_left_mask", "Left Lung Mask"),
+                (f"{prefix}_right_mask.png", "segmentation_right_mask", "Right Lung Mask"),
+                (f"{prefix}_lung_focused.png", "segmentation_lung_focused", "Lung-Focused Input"),
+                (f"{prefix}_overlay.png", "segmentation_overlay", "Lung Segmentation Overlay"),
+            ]
+            for filename, kind, label in seg_specs:
+                p = seg_dir / filename
+                if p.is_file():
+                    cleanup_paths.append(p)
+                    candidates.append((p, kind, label, None, None, None))
+
+            # 3. XAI PNGs (+ track raw npz for cleanup so local outputs_dir stays clean)
+            xai_dir = outputs_root / "xai"
+            for exp in result.explanations:
+                if exp.status != "success":
+                    continue
+                mid = exp.model_id.value if hasattr(exp.model_id, "value") else str(exp.model_id)
+                tech = exp.technique.value if hasattr(exp.technique, "value") else str(exp.technique)
+                base = f"{prefix}_{mid}_{tech}"
+                raw_npz = xai_dir / f"{base}_raw.npz"
+                if raw_npz.is_file():
+                    cleanup_paths.append(raw_npz)
+
+                xai_specs = [
+                    (f"{base}_heatmap.png", "xai_heatmap", f"{mid} · {tech} Heatmap"),
+                    (f"{base}_overlay.png", "xai_overlay", f"{mid} · {tech} Overlay"),
+                ]
+                if exp.attribution_type == "signed_contribution":
+                    xai_specs.extend(
+                        [
+                            (f"{base}_positive_overlay.png", "xai_positive_overlay", f"{mid} · {tech} Positive Attribution"),
+                            (f"{base}_negative_overlay.png", "xai_negative_overlay", f"{mid} · {tech} Negative Attribution"),
+                        ]
+                    )
+                for filename, kind, label in xai_specs:
+                    p = xai_dir / filename
+                    if p.is_file():
+                        cleanup_paths.append(p)
+                        candidates.append((p, kind, label, mid, tech, exp.explained_target_class))
+
+            if not candidates:
+                return []
+
+            total_bytes = sum(p.stat().st_size for p, *_ in candidates if p.is_file())
+            records: list[StoredArtifactRecord] = []
+
+            with self._quota.reserve(self._store, user_id, total_bytes):
+                for local_path, kind, label, mid, tech, target_class in candidates:
+                    art_id = f"art_{uuid.uuid4().hex[:10]}"
+                    obj_key = build_artifact_key(user_id, analysis_id, art_id, local_path.name)
+                    uploaded_size = self._storage.put_file(
+                        obj_key, local_path, content_type="image/png"
+                    )
+                    uploaded_keys.append(obj_key)
+                    item = ArtifactItem(
+                        artifact_id=art_id,
+                        analysis_id=analysis_id,
+                        kind=kind,  # type: ignore[arg-type]
+                        label=label,
+                        model_id=mid,
+                        technique=tech,
+                        target_class=target_class,
+                        media_type="image/png",
+                        url=f"{self._settings.api_prefix}/analyses/{analysis_id}/artifacts/{art_id}",
+                    )
+                    records.append(
+                        StoredArtifactRecord(
+                            item=item,
+                            file_path=Path(obj_key),
+                            storage_provider=self._storage.provider_name,
+                            size_bytes=uploaded_size,
+                        )
+                    )
+            return records
+        except Exception:
+            for key in uploaded_keys:
                 try:
-                    norm_dir = outputs_root / "normalized"
-                    norm_dir.mkdir(parents=True, exist_ok=True)
-                    norm_path = norm_dir / f"{prefix}_normalized.png"
-                    norm_img.save(norm_path, format="PNG")
-                    _register(norm_path, "normalized_image", "Normalized Input Radiograph")
-                finally:
-                    norm_img.close()
-
-        seg_dir = outputs_root / "segmentation"
-        seg_specs: list[tuple[str, str, str]] = [
-            (f"{prefix}_combined_mask.png", "segmentation_combined_mask", "Combined Lung Mask"),
-            (f"{prefix}_left_mask.png", "segmentation_left_mask", "Left Lung Mask"),
-            (f"{prefix}_right_mask.png", "segmentation_right_mask", "Right Lung Mask"),
-            (f"{prefix}_lung_focused.png", "segmentation_lung_focused", "Lung-Focused Input"),
-            (f"{prefix}_overlay.png", "segmentation_overlay", "Lung Segmentation Overlay"),
-        ]
-        for filename, kind, label in seg_specs:
-            _register(seg_dir / filename, kind, label)
-
-        xai_dir = outputs_root / "xai"
-        for exp in result.explanations:
-            if exp.status != "success":
-                continue
-            mid = exp.model_id.value if hasattr(exp.model_id, "value") else str(exp.model_id)
-            tech = exp.technique.value if hasattr(exp.technique, "value") else str(exp.technique)
-            base = f"{prefix}_{mid}_{tech}"
-            _register(
-                xai_dir / f"{base}_heatmap.png",
-                "xai_heatmap",
-                f"{mid} · {tech} Heatmap",
-                model_id=mid,
-                technique=tech,
-                target_class=exp.explained_target_class,
-            )
-            _register(
-                xai_dir / f"{base}_overlay.png",
-                "xai_overlay",
-                f"{mid} · {tech} Overlay",
-                model_id=mid,
-                technique=tech,
-                target_class=exp.explained_target_class,
-            )
-            if exp.attribution_type == "signed_contribution":
-                _register(
-                    xai_dir / f"{base}_positive_overlay.png",
-                    "xai_positive_overlay",
-                    f"{mid} · {tech} Positive Attribution",
-                    model_id=mid,
-                    technique=tech,
-                    target_class=exp.explained_target_class,
-                )
-                _register(
-                    xai_dir / f"{base}_negative_overlay.png",
-                    "xai_negative_overlay",
-                    f"{mid} · {tech} Negative Attribution",
-                    model_id=mid,
-                    technique=tech,
-                    target_class=exp.explained_target_class,
-                )
-
-        return records
+                    self._storage.delete_object(key)
+                except Exception:
+                    logger.warning("Failed to rollback artifact key %s", key)
+            raise
+        finally:
+            for p in cleanup_paths:
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass

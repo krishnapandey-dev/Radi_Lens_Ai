@@ -138,6 +138,7 @@ def _build_client(tmp_path: Path, *, max_bytes: int = 25 * 1024 * 1024, behavior
         auth_mode="local_dev",
         enable_local_operator_mode=True,
         operator_token="test-operator-secret",
+        storage_provider="local",
         uploads_dir=tmp_path / "private_uploads",
         max_queued_jobs=2,
     )

@@ -1,15 +1,18 @@
-"""Owner-scoped Dashboard, Analytics (exact median), Storage Usage, and Research Export helpers."""
+"""Owner-scoped Dashboard, Analytics, Storage Usage, and bounded Research Export."""
 
 from __future__ import annotations
 
 from collections import defaultdict
-import io
 import json
-from pathlib import Path
 import statistics
+import tempfile
 import zipfile
 
 from backend.api.config import ApiSettings
+from backend.api.object_storage import (
+    ObjectStorage,
+    StorageQuotaExceededError,
+)
 from backend.api.schemas import (
     ActivitySeriesPoint,
     AnalyticsResponse,
@@ -18,7 +21,6 @@ from backend.api.schemas import (
     StorageUsageResponse,
     UsageCountItem,
 )
-from backend.api.security import is_path_within
 from backend.api.storage import StateRepository
 
 
@@ -202,94 +204,102 @@ def compute_storage_usage(
     store: StateRepository,
     user_id: str,
     settings: ApiSettings,
-    outputs_dir: Path,
+    storage_provider: str,
 ) -> StorageUsageResponse:
-    """Calculate storage usage strictly from owner-scoped file records (no global dir scanning)."""
-    uploads_root = Path(settings.uploads_dir)
-    reports_root = Path(settings.reports_dir)
-    outputs_root = Path(outputs_dir)
+    """Compute owner-scoped consumption strictly from persisted object metadata."""
+    uploads = store.list_uploads(user_id)
+    artifacts = store.list_artifacts_for_user(user_id)
+    reports = [r for r in store.list_reports(user_id) if r.report.status == "ready"]
 
-    u_count = 0
-    u_bytes = 0
-    for rec in store.list_uploads(user_id):
-        if is_path_within(rec.stored_path, uploads_root) and rec.stored_path.is_file():
-            u_count += 1
-            u_bytes += rec.stored_path.stat().st_size
-
-    a_count = 0
-    a_bytes = 0
-    seen_art_paths: set[Path] = set()
-    for art in store.list_artifacts_for_user(user_id):
-        resolved = art.file_path.resolve()
-        if resolved in seen_art_paths:
-            continue
-        if is_path_within(art.file_path, outputs_root) and art.file_path.is_file():
-            seen_art_paths.add(resolved)
-            a_count += 1
-            a_bytes += art.file_path.stat().st_size
-
-    r_count = 0
-    r_bytes = 0
-    for rep in store.list_reports(user_id):
-        if (
-            rep.report.status == "ready"
-            and is_path_within(rep.file_path, reports_root)
-            and rep.file_path.is_file()
-        ):
-            r_count += 1
-            r_bytes += rep.file_path.stat().st_size
+    u_bytes = sum(u.size_bytes for u in uploads)
+    a_bytes = sum(a.size_bytes for a in artifacts)
+    r_bytes = sum(r.size_bytes for r in reports)
+    user_total, global_total = store.get_storage_totals(user_id)
 
     return StorageUsageResponse(
-        upload_files=u_count,
+        upload_files=len(uploads),
         upload_bytes=u_bytes,
-        artifact_files=a_count,
+        artifact_files=len(artifacts),
         artifact_bytes=a_bytes,
-        report_files=r_count,
+        report_files=len(reports),
         report_bytes=r_bytes,
-        total_bytes=u_bytes + a_bytes + r_bytes,
+        total_bytes=user_total,
+        per_user_budget_bytes=settings.per_user_storage_budget_bytes,
+        global_budget_bytes=settings.global_storage_budget_bytes,
+        global_used_bytes=global_total,
+        storage_provider=storage_provider,  # type: ignore[arg-type]
         persistence_mode=store.persistence_mode,
     )
 
 
-def build_research_export_zip(
+def build_research_export_spool(
     *,
     store: StateRepository,
+    storage: ObjectStorage,
     user_id: str,
     settings: ApiSettings,
-    outputs_dir: Path,
-) -> bytes:
-    """Create a protected owner-isolated ZIP archive (excludes credentials, weights, and other users)."""
+) -> tempfile.SpooledTemporaryFile:
+    """Build a bounded owner-isolated ZIP archive spooled to disk above 8 MiB (RAM-safe)."""
+    uploads = store.list_uploads(user_id)
     jobs = store.list_jobs(user_id)
     reports = store.list_reports(user_id)
+    artifacts = store.list_artifacts_for_user(user_id)
+
     payload = {
         "user_id": user_id,
         "patients": [p.model_dump(mode="json") for p in store.list_patients(user_id)],
+        "uploads": [u.to_public(settings.api_prefix).model_dump(mode="json") for u in uploads],
         "analyses": [j.model_dump(mode="json") for j in jobs],
         "reports": [r.report.model_dump(mode="json") for r in reports],
         "settings": store.get_settings(user_id).model_dump(mode="json"),
         "activity": [a.model_dump(mode="json") for a in store.list_activity(user_id)],
     }
 
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("research_records.json", json.dumps(payload, indent=2))
+    spool = tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024, mode="w+b")
+    accumulated_bytes = 0
+    max_export = settings.max_export_bytes
 
-        outputs_root = Path(outputs_dir)
-        for job in jobs:
-            for art in store.get_artifacts(user_id, job.analysis_id):
-                if art.file_path.is_file() and is_path_within(art.file_path, outputs_root):
-                    zf.write(
-                        art.file_path,
-                        arcname=f"artifacts/{job.analysis_id}/{art.item.artifact_id}_{art.file_path.name}",
+    def _check_budget(delta: int) -> None:
+        nonlocal accumulated_bytes
+        accumulated_bytes += delta
+        if accumulated_bytes > max_export:
+            raise StorageQuotaExceededError(
+                f"Research export exceeds maximum allowed size ({max_export} bytes)."
+            )
+
+    try:
+        with zipfile.ZipFile(spool, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+            meta_bytes = json.dumps(payload, indent=2).encode("utf-8")
+            _check_budget(len(meta_bytes))
+            zf.writestr("research_records.json", meta_bytes)
+
+            for up in uploads:
+                _check_budget(up.size_bytes)
+                if storage.exists(str(up.stored_path)):
+                    ext = "jpg" if up.detected_format == "JPEG" else "png"
+                    zf.writestr(
+                        f"uploads/{up.upload_id}.{ext}",
+                        storage.get_bytes(str(up.stored_path)),
                     )
 
-        reports_root = Path(settings.reports_dir)
-        for rep in reports:
-            if (
-                rep.report.status == "ready"
-                and rep.file_path.is_file()
-                and is_path_within(rep.file_path, reports_root)
-            ):
-                zf.write(rep.file_path, arcname=f"reports/{rep.report.report_id}.pdf")
+            for art in artifacts:
+                _check_budget(art.size_bytes)
+                if storage.exists(str(art.file_path)):
+                    zf.writestr(
+                        f"artifacts/{art.item.analysis_id}/{art.item.artifact_id}.png",
+                        storage.get_bytes(str(art.file_path)),
+                    )
 
-    return buf.getvalue()
+            for rep in reports:
+                if rep.report.status == "ready" and storage.exists(str(rep.file_path)):
+                    _check_budget(rep.size_bytes)
+                    zf.writestr(
+                        f"reports/{rep.report.report_id}.pdf",
+                        storage.get_bytes(str(rep.file_path)),
+                    )
+
+        spool.seek(0)
+        return spool
+    except Exception:
+        spool.close()
+        raise
