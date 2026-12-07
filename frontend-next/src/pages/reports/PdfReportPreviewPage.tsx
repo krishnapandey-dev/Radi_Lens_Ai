@@ -2,17 +2,26 @@ import { ArrowLeft, Printer } from 'lucide-react';
 import { Link, useParams } from 'react-router-dom';
 import { AppShell } from '../../components/ui/AppShell';
 import { LogoMark } from '../../components/ui/LogoMark';
+import { RecordNotFoundState } from '../../components/ui/RecordNotFoundState';
 import { useStudio } from '../../context/StudioContext';
 
 export function PdfReportPreviewPage() {
-  const { reportId } = useParams();
+  const { reportId = '' } = useParams();
   const { reports, analyses } = useStudio();
 
   const report = reports.find((r) => r.id === reportId);
-  const analysis =
-    (report ? analyses[report.analysisId] : undefined) ??
-    analyses['ANL-2026-0842'] ??
-    Object.values(analyses)[0];
+  const analysis = report ? analyses[report.analysisId] : undefined;
+
+  if (!report || !analysis) {
+    return (
+      <RecordNotFoundState
+        recordType="Report"
+        recordId={reportId || 'Unknown'}
+        backTo="/reports"
+        backLabel="Return to Report Center"
+      />
+    );
+  }
 
   const predictions = Object.values(analysis?.predictions ?? {}).filter(Boolean);
   const firstExplanation = analysis?.explanations[0];

@@ -26,6 +26,59 @@ export interface ConfigValidationResult {
   combinationCount: number;
 }
 
+export interface StudioPrerequisiteCheck {
+  valid: boolean;
+  issues: string[];
+}
+
+export function validateStudioPrerequisites(params: {
+  upload: {
+    sourceType: 'demo' | 'file' | 'rejected_demo';
+    format: 'JPEG' | 'PNG' | 'UNSUPPORTED';
+    validationError: string | null;
+    reviewerAcknowledged: boolean;
+  };
+  linkageMode: 'standalone' | 'existing' | 'new';
+  selectedPatientId: string;
+  newPatientAlias: string;
+  patients: MockPatientRecord[];
+  config: AnalysisRequest;
+}): StudioPrerequisiteCheck {
+  const issues: string[] = [];
+  const { upload, linkageMode, selectedPatientId, newPatientAlias, patients, config } = params;
+
+  if (
+    upload.validationError !== null ||
+    upload.format === 'UNSUPPORTED' ||
+    upload.sourceType === 'rejected_demo'
+  ) {
+    issues.push('A valid JPEG or PNG chest radiograph must be uploaded and pass input checks.');
+  }
+
+  if (!upload.reviewerAcknowledged) {
+    issues.push('Explicit demo screening acknowledgment is required before proceeding.');
+  }
+
+  if (linkageMode === 'existing') {
+    if (!selectedPatientId || !patients.some((p) => p.id === selectedPatientId)) {
+      issues.push('Select an active pseudonymous patient record or switch to standalone mode.');
+    }
+  } else if (linkageMode === 'new') {
+    if (!/^[A-Z]{2,4}-\d{3,6}$/.test(newPatientAlias.trim().toUpperCase())) {
+      issues.push('Enter a valid pseudonymous patient ID (e.g., PT-0501) for new patient linkage.');
+    }
+  }
+
+  const reqCheck = validateAnalysisRequest(config);
+  if (!reqCheck.valid) {
+    issues.push(...reqCheck.errors);
+  }
+
+  return { valid: issues.length === 0, issues };
+}
+
+let nextAnalysisSequence = 1000;
+
 export async function listMockPatients(): Promise<MockPatientRecord[]> {
   return MOCK_PATIENTS;
 }
@@ -282,7 +335,8 @@ export function buildSimulatedAnalysisResponse(input: SimulatedRunInput): Analys
   };
   const probs = successfulModels.map((m) => predictions[m]?.pneumonia_probability ?? 0);
 
-  const requestId = `ANL-DEMO-${Math.floor(1000 + Math.random() * 9000)}`;
+  nextAnalysisSequence += 1;
+  const requestId = `ANL-DEMO-${nextAnalysisSequence}`;
 
   return {
     request_id: requestId,
@@ -309,22 +363,26 @@ export function buildSimulatedAnalysisResponse(input: SimulatedRunInput): Analys
     suitability: {
       outcome: 'ACCEPTED',
       permitted_to_proceed: true,
-      assessment_method: 'torchxrayvision_xinario_resnet50_view_plus_trusted_reviewer_v1',
-      verifier_model_version: 'TorchXRayVision xinario ResNet-50 ViewModel + Trusted Reviewer Screening (Demo)',
-      verifier_weight_source: 'Simulated frontend preview',
+      assessment_method: 'torchxrayvision_xinario_resnet50_view_screening_demo',
+      verifier_model_version: 'TorchXRayVision xinario ResNet-50 ViewModel (View-Only Demo)',
+      verifier_weight_source: 'Simulated frontend preview (weights not verified in browser)',
       verifier_license: 'Apache-2.0 / Research',
       verifier_scores: { uncalibrated_frontal_score: 0.97, uncalibrated_lateral_score: 0.03 },
-      verifier_thresholds: { verifier_frontal_acceptance_threshold: 0.95 },
+      verifier_thresholds: null,
       original_dimensions: [imageMeta.width, imageMeta.height],
       assessment_dimensions: [
         Math.min(1024, imageMeta.width),
         Math.min(1024, imageMeta.height),
       ],
       downsampled_for_assessment: Math.max(imageMeta.width, imageMeta.height) > 1024,
-      reasons: ['Frontal chest view screening and demo reviewer acknowledgment recorded.'],
+      reasons: [
+        'View-only frontal screening simulated alongside demo reviewer acknowledgment.',
+      ],
       technical_metrics: { gray_mean: 119.2, gray_std: 52.1 },
-      radiographic_verification_status: 'TRUSTED_REVIEWER_SCREENED_FRONTAL_DEMO',
-      limitations: ['Simulated frontend demonstration only; trusted reviewer authorization is server-controlled in production.'],
+      radiographic_verification_status: 'DEMO_SCREENED_FRONTAL_NOT_AUTONOMOUS',
+      limitations: [
+        'The frontal-view verifier does not autonomously establish radiograph identity; trusted reviewer confirmation and server-side gating are required in production.',
+      ],
     },
     segmentation: request.run_segmentation
       ? {

@@ -3,6 +3,7 @@ import { useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { ChestRadiographGraphic } from '../../components/imaging/XaiViewport';
 import { AppShell } from '../../components/ui/AppShell';
+import { RecordNotFoundState } from '../../components/ui/RecordNotFoundState';
 import { ResultsSubNav } from '../../components/ui/ResultsSubNav';
 import { StatusBadge } from '../../components/ui/StatusBadge';
 import { useStudio } from '../../context/StudioContext';
@@ -10,11 +11,22 @@ import { useStudio } from '../../context/StudioContext';
 type SegState = 'success' | 'degraded' | 'failed' | 'skipped';
 
 export function LungSegmentationPage() {
-  const { analysisId = 'ANL-2026-0842' } = useParams();
+  const { analysisId = '' } = useParams();
   const { analyses } = useStudio();
-  const analysis = analyses[analysisId] ?? analyses['ANL-2026-0842'];
-  const initialState: SegState = analysis.segmentation?.status ?? 'success';
+  const analysis = analysisId ? analyses[analysisId] : undefined;
+  const initialState: SegState = analysis?.segmentation?.status ?? 'success';
   const [segState, setSegState] = useState<SegState>(initialState);
+
+  if (!analysis) {
+    return (
+      <RecordNotFoundState
+        recordType="Analysis"
+        recordId={analysisId || 'Unknown'}
+        backTo="/history"
+        backLabel="Return to Analysis History"
+      />
+    );
+  }
 
   const metaMap: Record<
     SegState,
