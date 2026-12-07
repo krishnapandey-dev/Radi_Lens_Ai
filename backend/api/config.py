@@ -7,7 +7,19 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
+from dotenv import load_dotenv
+
 from backend.config import PROJECT_ROOT
+
+
+def load_private_env() -> None:
+    """Load private .env variables without overriding existing shell/ML environment variables."""
+    env_path = PROJECT_ROOT / ".env"
+    if env_path.is_file():
+        load_dotenv(dotenv_path=env_path, override=False)
+
+
+load_private_env()
 
 
 def _parse_origins(raw: str | None) -> tuple[str, ...]:
@@ -83,6 +95,12 @@ class ApiSettings:
     api_prefix: str = "/api/v1"
     service_name: str = "RadiLens Core AI API"
     service_version: str = "4.1.0"
+
+    def __post_init__(self) -> None:
+        if self.auth_mode not in ("supabase", "local_dev"):
+            raise ValueError(
+                f"Unsupported RADILENS_AUTH_MODE='{self.auth_mode}'. Allowed values: 'supabase', 'local_dev'."
+            )
 
     @property
     def effective_issuer(self) -> str | None:

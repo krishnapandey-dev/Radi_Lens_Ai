@@ -160,9 +160,10 @@ def require_authenticated_user(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    # Local operator token is ONLY honored when explicitly enabled for local dev/testing
+    # Local operator token is ONLY honored when BOTH auth_mode='local_dev' AND enable_local_operator_mode=True
     if (
-        settings.enable_local_operator_mode
+        settings.auth_mode == "local_dev"
+        and settings.enable_local_operator_mode
         and settings.operator_token
         and secrets.compare_digest(presented, settings.operator_token)
     ):

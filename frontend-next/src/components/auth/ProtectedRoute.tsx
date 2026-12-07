@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { Link, Navigate, useLocation } from 'react-router-dom';
+import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom';
 import { AuthShell } from '../ui/AuthShell';
 import { useAuth } from '../../context/AuthContext';
 
@@ -10,8 +10,18 @@ export function ProtectedRoute({
   children: ReactNode;
   requireOnboarding?: boolean;
 }) {
-  const { configured, loading, session, profile } = useAuth();
+  const {
+    configured,
+    loading,
+    session,
+    profile,
+    profileStatus,
+    profileError,
+    refreshProfile,
+    signOut,
+  } = useAuth();
   const location = useLocation();
+  const navigate = useNavigate();
 
   if (loading) {
     return (
@@ -59,7 +69,77 @@ export function ProtectedRoute({
     return <Navigate to="/auth/sign-in" replace state={{ from: location.pathname }} />;
   }
 
-  if (requireOnboarding && profile && !profile.onboarded_at) {
+  if (profileStatus === 'loading' || profileStatus === 'idle') {
+    return (
+      <AuthShell>
+        <div className="bg-surface-card border border-outline rounded-md p-xl shadow-sm text-center">
+          <p className="font-label text-label-lg text-on-surface">Loading workspace profile…</p>
+          <p className="font-body text-body-sm text-on-surface-variant mt-xs">
+            Verifying your authoritative RadiLens profile and permissions.
+          </p>
+        </div>
+      </AuthShell>
+    );
+  }
+
+  if (profileStatus === 'expired') {
+    return (
+      <AuthShell>
+        <section className="bg-surface-card border border-outline rounded-md p-xl shadow-sm flex flex-col gap-md">
+          <h1 className="font-headline text-headline-md text-on-surface">Session Expired</h1>
+          <p className="font-body text-body-sm text-on-surface-variant">
+            {profileError ?? 'Your session expired or could not be verified. Sign in again to continue.'}
+          </p>
+          <button
+            type="button"
+            onClick={async () => {
+              await signOut();
+              navigate('/auth/sign-in', { replace: true });
+            }}
+            className="min-h-10 px-md py-xs rounded-sm bg-primary text-on-primary hover:bg-primary-hover font-label text-label-lg self-start"
+          >
+            Sign In Again
+          </button>
+        </section>
+      </AuthShell>
+    );
+  }
+
+  if (profileStatus === 'error' || !profile) {
+    return (
+      <AuthShell>
+        <section className="bg-surface-card border border-outline rounded-md p-xl shadow-sm flex flex-col gap-md">
+          <h1 className="font-headline text-headline-md text-on-surface">
+            Unable to Load Workspace Profile
+          </h1>
+          <p className="font-body text-body-sm text-on-surface-variant">
+            {profileError ?? 'The authoritative backend profile could not be retrieved.'}
+          </p>
+          <div className="flex flex-wrap gap-sm">
+            <button
+              type="button"
+              onClick={() => void refreshProfile()}
+              className="min-h-10 px-md py-xs rounded-sm bg-primary text-on-primary hover:bg-primary-hover font-label text-label-lg"
+            >
+              Retry
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                await signOut();
+                navigate('/auth/sign-in', { replace: true });
+              }}
+              className="min-h-10 px-md py-xs rounded-sm border border-outline bg-surface-card text-on-surface hover:bg-surface-muted font-label text-label-lg"
+            >
+              Sign Out
+            </button>
+          </div>
+        </section>
+      </AuthShell>
+    );
+  }
+
+  if (requireOnboarding && !profile.onboarded_at) {
     return <Navigate to="/onboarding" replace />;
   }
 
