@@ -320,6 +320,7 @@ export interface XAIMethodInfo {
 
 export type JobStatus = 'queued' | 'running' | 'completed' | 'partial_success' | 'failed';
 export type ReviewStatus = 'auto_accepted' | 'auto_rejected' | 'pending_review' | 'approved' | 'rejected';
+export type ValidationSource = 'auto_policy' | 'human_reviewer' | 'pending';
 
 export interface HealthResponse {
   status: 'ok' | 'degraded';
@@ -367,6 +368,9 @@ export interface PublicUploadResponse {
   review_status: ReviewStatus;
   reviewed_sha256: string | null;
   reviewer_note: string | null;
+  validation_source?: ValidationSource;
+  validation_method?: string | null;
+  validation_policy_version?: string | null;
   created_at: string;
   image_url: string;
 }
