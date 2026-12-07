@@ -637,7 +637,7 @@ class PostgresStateStore:
         )
 
     def create_patient(self, user_id: str, payload: PatientCreateRequest) -> PatientRecord:
-        pid = payload.patient_id or f"PT-{int(uuid.uuid4().int % 900000) + 100000}"
+        pid = (payload.patient_id or f"PT-{int(uuid.uuid4().int % 900000) + 100000}").upper()
         with self._pool.connection() as conn:
             try:
                 with conn.transaction():
@@ -660,22 +660,22 @@ class PostgresStateStore:
                         ),
                     )
                     self._insert_activity(
-                        conn, user_id, event="Created pseudonymous patient record", context=payload.patient_id, status="Saved"
+                        conn, user_id, event="Created patient record", context=pid, status="Saved"
                     )
                     self._insert_notification(
                         conn,
                         user_id,
                         kind="patient",
-                        title=f"Patient Created — {payload.patient_id}",
-                        message=f"Pseudonymous cohort record {payload.patient_id} ({payload.status}) registered.",
-                        related_id=payload.patient_id,
-                        link_to=f"/patients/{payload.patient_id}",
+                        title=f"Patient Created — {pid}",
+                        message=f"Patient record {pid} ({payload.status}) registered.",
+                        related_id=pid,
+                        link_to=f"/patients/{pid}",
                     )
             except UniqueViolation as exc:
                 raise PatientConflictError(
-                    f"Patient identifier '{payload.patient_id}' already exists in your workspace."
+                    f"Patient identifier '{pid}' already exists in your workspace."
                 ) from exc
-        rec = self.get_patient(user_id, payload.patient_id)
+        rec = self.get_patient(user_id, pid)
         assert rec is not None
         return rec
 
@@ -712,7 +712,10 @@ class PostgresStateStore:
                 row = conn.execute(
                     """
                     UPDATE public.patients
-                    SET age_band = COALESCE(%s, age_band),
+                    SET full_name = COALESCE(%s, full_name),
+                        age_years = COALESCE(%s, age_years),
+                        gender = COALESCE(%s, gender),
+                        age_band = COALESCE(%s, age_band),
                         sex = COALESCE(%s, sex),
                         cohort = COALESCE(%s, cohort),
                         notes = COALESCE(%s, notes),
@@ -721,7 +724,18 @@ class PostgresStateStore:
                     WHERE user_id = %s AND patient_id = %s
                     RETURNING status
                     """,
-                    (patch.age_band, patch.sex, patch.cohort, patch.notes, patch.status, user_id, pid),
+                    (
+                        patch.full_name,
+                        patch.age_years,
+                        patch.gender,
+                        patch.age_band,
+                        patch.sex,
+                        patch.cohort,
+                        patch.notes,
+                        patch.status,
+                        user_id,
+                        pid,
+                    ),
                 ).fetchone()
                 if not row:
                     return None

@@ -80,7 +80,7 @@ export function StudioConfigurePage() {
   });
 
   const isApproved =
-    upload.reviewStatus === 'approved' &&
+    (upload.reviewStatus === 'auto_accepted' || upload.reviewStatus === 'approved') &&
     Boolean(upload.sha256) &&
     upload.reviewedSha256 === upload.sha256;
   const canStart = Boolean(upload.uploadId) && isApproved && !submitMutation.isPending;
