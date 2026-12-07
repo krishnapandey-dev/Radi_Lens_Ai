@@ -90,6 +90,29 @@ def shared_registry(shared_config: EngineConfig) -> ModelRegistry:
     return ModelRegistry(config=shared_config)
 
 
+@pytest.fixture(autouse=True)
+def _isolate_tests_from_private_dotenv(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prevent private .env credentials from leaking into isolated unit/integration tests."""
+    for var in (
+        "DATABASE_URL",
+        "SUPABASE_URL",
+        "SUPABASE_JWT_ISSUER",
+        "SUPABASE_JWT_AUDIENCE",
+        "SUPABASE_JWKS_URL",
+        "SUPABASE_JWT_SECRET",
+        "RADILENS_AUTH_MODE",
+        "RADILENS_ENABLE_LOCAL_OPERATOR_MODE",
+        "RADILENS_OPERATOR_TOKEN",
+        "RADILENS_STORAGE_PROVIDER",
+        "R2_ACCOUNT_ID",
+        "R2_ACCESS_KEY_ID",
+        "R2_SECRET_ACCESS_KEY",
+        "R2_BUCKET_NAME",
+        "R2_ENDPOINT_URL",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+
 @pytest.fixture(scope="session")
 def shared_segmenter(shared_config: EngineConfig) -> LungSegmenter:
     return LungSegmenter(config=shared_config)

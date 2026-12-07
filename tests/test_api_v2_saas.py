@@ -199,6 +199,7 @@ def _setup(tmp_path: Path, *, max_queued: int = 4, gate: threading.Event | None 
         auth_mode="local_dev",
         enable_local_operator_mode=True,
         operator_token="phase32-secret",
+        storage_provider="local",
         uploads_dir=tmp_path / "outputs" / "private_uploads",
         reports_dir=tmp_path / "outputs" / "private_reports",
         max_queued_jobs=max_queued,
@@ -283,8 +284,8 @@ def test_phase31_fixes_sanitization_verified_bytes_and_full_queue_shutdown(tmp_p
     app2, pipeline2, settings2 = _setup(tmp_path / "tamper", max_queued=2)
     with TestClient(app2) as client2:
         u2, _ = _upload_and_approve(client2, headers)
-        stored_file = settings2.uploads_dir / f"{u2['upload_id']}.png"
-        stored_file.write_bytes(b"corrupted-tampered-bytes")
+        rec2 = app2.state.store.get_upload("local-operator", u2["upload_id"])
+        app2.state.storage.put_bytes(str(rec2.stored_path), b"corrupted-tampered-bytes", content_type="image/png")
         sub = client2.post("/api/v1/analyses", headers=headers, json={"upload_id": u2["upload_id"], "mode": "quick", "primary_model_id": "densenet121"}).json()
         failed_job = _wait_job(client2, sub["analysis_id"], headers)
         assert failed_job["job_status"] == "failed"
@@ -296,7 +297,9 @@ def test_phase31_fixes_sanitization_verified_bytes_and_full_queue_shutdown(tmp_p
     worker = InferenceWorker(
         pipeline=_SaaSTestPipeline(cfg, gate=gate_full),
         store=store,
-        settings=ApiSettings(operator_token="t", uploads_dir=tmp_path / "u3", reports_dir=tmp_path / "r3", max_queued_jobs=1),
+        storage=app2.state.storage,
+        quota=app2.state.quota,
+        settings=ApiSettings(operator_token="t", storage_provider="local", uploads_dir=tmp_path / "u3", reports_dir=tmp_path / "r3", max_queued_jobs=1),
     )
     worker.submit(QueuedInferenceTask(analysis_id="q1", user_id="local-operator", upload_id="u1", request=AnalysisRequest(mode=AnalysisMode.QUICK)))
     t_start = time.monotonic()

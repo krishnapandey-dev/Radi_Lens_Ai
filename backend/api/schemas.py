@@ -40,6 +40,7 @@ class HealthResponse(BaseModel):
     worker_alive: bool
     models_registered: int
     persistence_mode: Literal["in_memory_development_only", "postgresql"] = "in_memory_development_only"
+    storage_provider: Literal["r2", "local"] = "r2"
 
 
 class AuthMeResponse(BaseModel):
@@ -439,7 +440,11 @@ class StorageUsageResponse(BaseModel):
     report_files: int
     report_bytes: int
     total_bytes: int
+    per_user_budget_bytes: int = 250 * 1024 * 1024
+    global_budget_bytes: int = 8 * 1024 * 1024 * 1024
+    global_used_bytes: int = 0
+    storage_provider: Literal["r2", "local"] = "r2"
     persistence_mode: Literal["in_memory_development_only", "postgresql"] = "in_memory_development_only"
     persistence_warning: str = (
-        "Owner-scoped binary file metrics; metadata persistence depends on active repository backend."
+        "Owner-scoped object storage metrics. Application quotas reduce billing risk but do not guarantee a provider-level spending cap."
     )

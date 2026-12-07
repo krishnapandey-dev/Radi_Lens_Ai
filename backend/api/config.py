@@ -79,6 +79,41 @@ class ApiSettings:
         default_factory=lambda: os.getenv("DATABASE_URL") or None
     )
 
+    # Private object storage (Cloudflare R2 persistent provider, or explicit local dev/test)
+    storage_provider: Literal["r2", "local"] = field(
+        default_factory=lambda: os.getenv("RADILENS_STORAGE_PROVIDER", "r2").strip().lower()  # type: ignore[arg-type]
+    )
+    r2_account_id: str | None = field(
+        default_factory=lambda: os.getenv("R2_ACCOUNT_ID") or None
+    )
+    r2_access_key_id: str | None = field(
+        default_factory=lambda: os.getenv("R2_ACCESS_KEY_ID") or None
+    )
+    r2_secret_access_key: str | None = field(
+        default_factory=lambda: os.getenv("R2_SECRET_ACCESS_KEY") or None
+    )
+    r2_bucket_name: str = field(
+        default_factory=lambda: os.getenv("R2_BUCKET_NAME", "radilens-private").strip() or "radilens-private"
+    )
+    r2_endpoint_url: str | None = field(
+        default_factory=lambda: (os.getenv("R2_ENDPOINT_URL") or "").rstrip("/") or None
+    )
+
+    # Conservative storage quotas targeting R2 free tier (10 GB allowance -> 8 GB app ceiling)
+    global_storage_budget_bytes: int = field(
+        default_factory=lambda: int(
+            os.getenv("RADILENS_GLOBAL_STORAGE_BUDGET_BYTES", str(8 * 1024 * 1024 * 1024))
+        )
+    )
+    per_user_storage_budget_bytes: int = field(
+        default_factory=lambda: int(
+            os.getenv("RADILENS_PER_USER_STORAGE_BUDGET_BYTES", str(250 * 1024 * 1024))
+        )
+    )
+    max_export_bytes: int = field(
+        default_factory=lambda: int(os.getenv("RADILENS_MAX_EXPORT_BYTES", str(100 * 1024 * 1024)))
+    )
+
     uploads_dir: Path = field(
         default_factory=lambda: Path(
             os.getenv("RADILENS_UPLOADS_DIR", str(PROJECT_ROOT / "outputs" / "private_uploads"))
@@ -101,6 +136,18 @@ class ApiSettings:
             raise ValueError(
                 f"Unsupported RADILENS_AUTH_MODE='{self.auth_mode}'. Allowed values: 'supabase', 'local_dev'."
             )
+        if self.storage_provider not in ("r2", "local"):
+            raise ValueError(
+                f"Unsupported RADILENS_STORAGE_PROVIDER='{self.storage_provider}'. Allowed values: 'r2', 'local'."
+            )
+
+    @property
+    def effective_r2_endpoint(self) -> str | None:
+        if self.r2_endpoint_url:
+            return self.r2_endpoint_url
+        if self.r2_account_id:
+            return f"https://{self.r2_account_id}.r2.cloudflarestorage.com"
+        return None
 
     @property
     def effective_issuer(self) -> str | None:
