@@ -6,7 +6,11 @@ import { AppShell } from '../../components/ui/AppShell';
 import { StatusBadge } from '../../components/ui/StatusBadge';
 import { StudioStepper } from '../../components/ui/StudioStepper';
 import { useStudio } from '../../context/StudioContext';
-import { buildSimulatedAnalysisResponse, validateAnalysisRequest } from '../../services/analysisService';
+import {
+  buildSimulatedAnalysisResponse,
+  validateAnalysisRequest,
+  validateStudioPrerequisites,
+} from '../../services/analysisService';
 
 const PIPELINE_STAGES = [
   '1. Upload & input validation',
@@ -26,6 +30,7 @@ export function StudioReviewPage() {
     linkageMode,
     selectedPatientId,
     newPatientAlias,
+    patients,
     config,
     saveAnalysisRun,
   } = useStudio();
@@ -33,9 +38,17 @@ export function StudioReviewPage() {
   const [stepView, setStepView] = useState<'review' | 'processing'>('review');
   const [simulatePartial, setSimulatePartial] = useState(false);
   const [completedStageIndex, setCompletedStageIndex] = useState(-1);
-  const [latestRunId, setLatestRunId] = useState<string>('ANL-2026-0842');
+  const [latestRunId, setLatestRunId] = useState<string | null>(null);
 
   const validation = validateAnalysisRequest(config);
+  const prereqs = validateStudioPrerequisites({
+    upload,
+    linkageMode,
+    selectedPatientId,
+    newPatientAlias,
+    patients,
+    config,
+  });
   const patientScope =
     linkageMode === 'standalone'
       ? 'Standalone (no patient linked)'
@@ -54,6 +67,7 @@ export function StudioReviewPage() {
   }, [stepView, completedStageIndex]);
 
   const handleRunSimulated = () => {
+    if (!prereqs.valid) return;
     const res = buildSimulatedAnalysisResponse({
       request: config,
       patientId:
@@ -113,8 +127,11 @@ export function StudioReviewPage() {
               type="button"
               role="tab"
               aria-selected={stepView === 'processing'}
-              onClick={() => setStepView('processing')}
-              className={`px-sm py-micro rounded-xs font-label text-label-md ${
+              disabled={latestRunId === null}
+              onClick={() => {
+                if (latestRunId !== null) setStepView('processing');
+              }}
+              className={`px-sm py-micro rounded-xs font-label text-label-md disabled:opacity-50 disabled:cursor-not-allowed ${
                 stepView === 'processing'
                   ? 'bg-primary text-on-primary'
                   : 'text-on-surface-variant hover:bg-surface-muted'
@@ -202,16 +219,35 @@ export function StudioReviewPage() {
             </p>
           </div>
 
+          {!prereqs.valid && (
+            <div role="alert" className="p-sm rounded-sm bg-error-container text-on-error-container font-body text-body-sm">
+              <p className="font-semibold mb-micro">Execution blocked until workflow prerequisites are satisfied:</p>
+              <ul className="list-disc pl-md space-y-micro">
+                {prereqs.issues.map((issue) => (
+                  <li key={issue}>{issue}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+
           <div className="flex flex-wrap items-center justify-between gap-sm pt-sm border-t border-outline">
-            <Link
-              to="/studio/configure"
-              className="inline-flex items-center justify-center min-h-10 px-md py-xs rounded-sm border border-outline bg-surface-card text-on-surface font-label text-label-lg hover:bg-surface-muted"
-            >
-              Edit Configuration
-            </Link>
+            <div className="flex flex-wrap gap-sm">
+              <Link
+                to="/studio/upload"
+                className="inline-flex items-center justify-center min-h-10 px-md py-xs rounded-sm border border-outline bg-surface-card text-on-surface font-label text-label-lg hover:bg-surface-muted"
+              >
+                Edit Upload &amp; Screening
+              </Link>
+              <Link
+                to="/studio/configure"
+                className="inline-flex items-center justify-center min-h-10 px-md py-xs rounded-sm border border-outline bg-surface-card text-on-surface font-label text-label-lg hover:bg-surface-muted"
+              >
+                Edit Configuration
+              </Link>
+            </div>
             <button
               type="button"
-              disabled={!validation.valid || upload.validationError !== null}
+              disabled={!prereqs.valid}
               onClick={handleRunSimulated}
               className="inline-flex items-center justify-center gap-xs min-h-10 px-lg py-xs rounded-sm bg-primary text-on-primary font-label text-label-lg hover:bg-primary-hover disabled:opacity-50 disabled:cursor-not-allowed"
             >
@@ -219,6 +255,20 @@ export function StudioReviewPage() {
               <span>Run Simulated Analysis</span>
             </button>
           </div>
+        </section>
+      ) : !latestRunId ? (
+        <section className="bg-surface-card border border-outline rounded-md p-lg shadow-sm flex flex-col items-start gap-md">
+          <h2 className="font-title text-title-lg text-on-surface">No Simulated Analysis Started</h2>
+          <p className="font-body text-body-sm text-on-surface-variant">
+            Start a simulated analysis from Step 3 (Review) before inspecting pipeline execution progress.
+          </p>
+          <button
+            type="button"
+            onClick={() => setStepView('review')}
+            className="min-h-10 px-md py-xs rounded-sm bg-primary text-on-primary hover:bg-primary-hover font-label text-label-lg"
+          >
+            Return to Step 3: Review
+          </button>
         </section>
       ) : (
         <section className="bg-surface-card border border-outline rounded-md p-lg shadow-sm flex flex-col gap-lg">
@@ -298,8 +348,11 @@ export function StudioReviewPage() {
             </Link>
             <button
               type="button"
-              onClick={() => navigate(`/results/${latestRunId}`)}
-              className="inline-flex items-center justify-center gap-xs min-h-10 px-lg py-xs rounded-sm bg-primary text-on-primary font-label text-label-lg hover:bg-primary-hover"
+              disabled={!isFinished || !latestRunId}
+              onClick={() => {
+                if (isFinished && latestRunId) navigate(`/results/${latestRunId}`);
+              }}
+              className="inline-flex items-center justify-center gap-xs min-h-10 px-lg py-xs rounded-sm bg-primary text-on-primary font-label text-label-lg hover:bg-primary-hover disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <span>View Completed Results</span>
               <ArrowRight className="w-[18px] h-[18px]" aria-hidden="true" />

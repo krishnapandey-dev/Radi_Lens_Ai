@@ -4,7 +4,7 @@ import { AppShell } from '../../components/ui/AppShell';
 import { StudioStepper } from '../../components/ui/StudioStepper';
 import { useStudio } from '../../context/StudioContext';
 import { CLASSIFIERS, ENGINE_LIMITS, XAI_METHODS } from '../../mocks/mockData';
-import { validateAnalysisRequest } from '../../services/analysisService';
+import { validateAnalysisRequest, validateStudioPrerequisites } from '../../services/analysisService';
 import type { AnalysisMode } from '../../types/radiology';
 
 const MODE_CARDS: Array<{
@@ -35,9 +35,28 @@ const MODE_CARDS: Array<{
 
 export function StudioConfigurePage() {
   const navigate = useNavigate();
-  const { config, setConfig, setModePreset, toggleModel, toggleExplanation } = useStudio();
+  const {
+    upload,
+    linkageMode,
+    selectedPatientId,
+    newPatientAlias,
+    patients,
+    config,
+    setConfig,
+    setModePreset,
+    toggleModel,
+    toggleExplanation,
+  } = useStudio();
 
   const validation = validateAnalysisRequest(config);
+  const prereqs = validateStudioPrerequisites({
+    upload,
+    linkageMode,
+    selectedPatientId,
+    newPatientAlias,
+    patients,
+    config,
+  });
   const selectedModels = validation.selectedModels;
   const comboCount = validation.combinationCount;
   const comboWithinLimit = comboCount <= ENGINE_LIMITS.maxExplanationCombinations;
@@ -350,10 +369,12 @@ export function StudioConfigurePage() {
               </Link>
               <button
                 type="button"
-                disabled={!validation.valid}
-                onClick={() => navigate('/studio/review')}
+                disabled={!prereqs.valid}
+                onClick={() => {
+                  if (prereqs.valid) navigate('/studio/review');
+                }}
                 className={`inline-flex items-center justify-center gap-xs min-h-10 px-lg py-xs rounded-sm font-label text-label-lg transition-colors ${
-                  validation.valid
+                  prereqs.valid
                     ? 'bg-primary text-on-primary hover:bg-primary-hover'
                     : 'bg-surface-muted text-text-muted cursor-not-allowed'
                 }`}
@@ -362,6 +383,16 @@ export function StudioConfigurePage() {
                 <ArrowRight className="w-[18px] h-[18px]" aria-hidden="true" />
               </button>
             </div>
+            {!prereqs.valid && (
+              <div className="p-sm rounded-sm bg-error-container text-on-error-container font-body text-body-sm">
+                <p className="font-semibold mb-micro">Complete Step 1 prerequisites before continuing:</p>
+                <ul className="list-disc pl-md space-y-micro">
+                  {prereqs.issues.map((issue) => (
+                    <li key={issue}>{issue}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
           </article>
         </div>
       </div>

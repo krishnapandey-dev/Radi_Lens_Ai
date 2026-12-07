@@ -1,14 +1,26 @@
 import { FlaskConical } from 'lucide-react';
 import { useParams } from 'react-router-dom';
 import { AppShell } from '../../components/ui/AppShell';
+import { RecordNotFoundState } from '../../components/ui/RecordNotFoundState';
 import { ResultsSubNav } from '../../components/ui/ResultsSubNav';
 import { StatusBadge } from '../../components/ui/StatusBadge';
 import { useStudio } from '../../context/StudioContext';
 
 export function ExperimentalSeverityPage() {
-  const { analysisId = 'ANL-2026-0842' } = useParams();
+  const { analysisId = '' } = useParams();
   const { analyses } = useStudio();
-  const analysis = analyses[analysisId] ?? analyses['ANL-2026-0842'];
+  const analysis = analysisId ? analyses[analysisId] : undefined;
+
+  if (!analysis) {
+    return (
+      <RecordNotFoundState
+        recordType="Analysis"
+        recordId={analysisId || 'Unknown'}
+        backTo="/history"
+        backLabel="Return to Analysis History"
+      />
+    );
+  }
   const proxy = analysis.severity?.attribution_proxy ?? null;
 
   return (
