@@ -83,12 +83,12 @@ def generate_analysis_pdf_report(
     )
 
     story: list = []
-    story.append(Paragraph("RadiLens V2 — Research Report (RESEARCH USE ONLY)", title_style))
+    story.append(Paragraph("RadiLens — AI-Assisted Chest X-ray Analysis Report", title_style))
     story.append(
         Paragraph(
             f"Report ID: <b>{_safe_text(report.report_id)}</b> &nbsp;|&nbsp; "
             f"Analysis ID: <b>{_safe_text(job.analysis_id)}</b> &nbsp;|&nbsp; "
-            f"Job Status: <b>{_safe_text(job.job_status.upper())}</b>",
+            f"Status: <b>{_safe_text(job.job_status.replace('_', ' ').title())}</b>",
             body_style,
         )
     )
@@ -102,21 +102,21 @@ def generate_analysis_pdf_report(
     story.append(Spacer(1, 6))
     story.append(
         Paragraph(
-            "<b>RESEARCH USE ONLY DISCLAIMER:</b> RadiLens V2 is a research-stage decision-support prototype. "
-            "Model probabilities are uncalibrated raw scores and must not be equated with clinical certainty. "
-            "XAI heatmaps are post-hoc model attributions, not confirmed lesion boundaries. Experimental coverage "
-            "proxies are not validated RALE or clinical severity scores.",
+            "<b>NOTICE:</b> AI-generated analysis, not a diagnosis. Not clinically validated. "
+            "Please consult a qualified medical professional.",
             warn_style,
         )
     )
 
-    # Pseudonymous Patient Section (if applicable)
-    story.append(Paragraph("1. Study Scope & Pseudonymous Metadata", h2_style))
+    # Patient Information Section (if applicable)
+    story.append(Paragraph("1. Patient & Study Information", h2_style))
     if patient is not None:
+        age_str = f"{patient.age_years} yrs" if patient.age_years is not None else patient.age_band
+        gender_str = patient.gender or patient.sex
         p_rows = [
-            ["Patient ID", patient.patient_id, "Status", patient.status],
-            ["Age Band", patient.age_band, "Sex", patient.sex],
-            ["Cohort", patient.cohort or "Unassigned", "Linked Analyses", str(patient.analysis_count)],
+            ["Patient Name", patient.full_name or "—", "Patient ID", patient.patient_id],
+            ["Age", age_str, "Gender", gender_str],
+            ["Status", patient.status, "Linked Analyses", str(patient.analysis_count)],
         ]
         p_table = Table(p_rows, colWidths=[30 * mm, 58 * mm, 32 * mm, 58 * mm])
         p_table.setStyle(

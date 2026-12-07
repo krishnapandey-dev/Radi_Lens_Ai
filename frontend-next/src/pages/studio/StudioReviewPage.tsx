@@ -1,7 +1,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { AlertCircle, CheckCircle2, Clock, Loader2 } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { AppShell } from '../../components/ui/AppShell';
 import { StudioStepper } from '../../components/ui/StudioStepper';
 import { useAuth } from '../../context/AuthContext';
@@ -10,14 +10,23 @@ import { ApiError, fetchAnalysisJob } from '../../services/apiClient';
 
 export function StudioReviewPage() {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const { user } = useAuth();
-  const { activeJobId } = useStudio();
+  const { activeJobId, setActiveJobId } = useStudio();
+  const effectiveJobId = searchParams.get('jobId') || activeJobId;
   const [elapsedSec, setElapsedSec] = useState(0);
 
+  useEffect(() => {
+    const urlJobId = searchParams.get('jobId');
+    if (urlJobId && urlJobId !== activeJobId) {
+      setActiveJobId(urlJobId);
+    }
+  }, [searchParams, activeJobId, setActiveJobId]);
+
   const jobQuery = useQuery({
-    queryKey: ['analysis', user?.id, activeJobId],
-    queryFn: ({ signal }) => fetchAnalysisJob(activeJobId as string, signal),
-    enabled: Boolean(user?.id && activeJobId),
+    queryKey: ['analysis', user?.id, effectiveJobId],
+    queryFn: ({ signal }) => fetchAnalysisJob(effectiveJobId as string, signal),
+    enabled: Boolean(user?.id && effectiveJobId),
     retry: (failureCount, error) => {
       if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
         return false;
@@ -38,7 +47,7 @@ export function StudioReviewPage() {
   const status = job?.job_status ?? null;
 
   useEffect(() => {
-    if (!activeJobId || status === 'completed' || status === 'partial_success' || status === 'failed') {
+    if (!effectiveJobId || status === 'completed' || status === 'partial_success' || status === 'failed') {
       return;
     }
     const startMs = job?.submitted_at ? Date.parse(job.submitted_at) : Date.now();
@@ -46,7 +55,7 @@ export function StudioReviewPage() {
       setElapsedSec(Math.max(0, Math.floor((Date.now() - startMs) / 1000)));
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [activeJobId, job?.submitted_at, status]);
+  }, [effectiveJobId, job?.submitted_at, status]);
 
   useEffect(() => {
     if (job && (job.job_status === 'completed' || job.job_status === 'partial_success')) {
@@ -75,7 +84,7 @@ export function StudioReviewPage() {
         <StudioStepper currentStep={3} />
       </div>
 
-      {!activeJobId ? (
+      {!effectiveJobId ? (
         <div className="bg-surface-card border border-outline rounded-md p-xl text-center space-y-sm">
           <p className="font-body text-body-md text-on-surface-variant">
             No active analysis found. Start a new X-ray analysis from Step 1.

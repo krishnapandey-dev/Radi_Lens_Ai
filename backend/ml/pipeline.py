@@ -6,6 +6,7 @@ import gc
 import time
 import uuid
 from pathlib import Path
+from typing import Callable
 
 import numpy as np
 from pydantic import ValidationError
@@ -154,6 +155,7 @@ class RadiLensPipeline:
         budget: dict[str, int],
         req_id: str,
         capture_proxy_candidate: bool,
+        on_explanation_step: Callable[[bool], None] | None = None,
     ) -> tuple[
         ModelPrediction,
         list[ExplanationResult],
@@ -272,6 +274,11 @@ class RadiLensPipeline:
                         if raw_sink is not None:
                             raw_sink.clear()
                             raw_sink = None
+                        if on_explanation_step is not None:
+                            try:
+                                on_explanation_step(exp.status == "success")
+                            except Exception:
+                                pass
                 else:
                     failed_ops.append(f"classification:{model_id}")
                     model_errors.append(f"classification[{model_id}]: {pred.error}")
@@ -317,6 +324,7 @@ class RadiLensPipeline:
         candidate_coordinate_frame: str | None = None,
         *,
         trusted_reviewed_input: bool = False,
+        progress_callback: Callable[[str, int, int, int], None] | None = None,
     ) -> AnalysisResponse:
         """Run controlled research inference. trusted_reviewed_input is a trusted caller argument, never an upload/request field."""
         t0 = time.perf_counter()
@@ -324,6 +332,13 @@ class RadiLensPipeline:
         device = resolve_device(self.config.device_preference)
         errors: list[str] = []
         warnings: list[str] = []
+
+        def _emit(stage: str, pct: int, m_done: int, x_done: int) -> None:
+            if progress_callback is not None:
+                try:
+                    progress_callback(stage, pct, m_done, x_done)
+                except Exception:
+                    pass
         ops: dict[str, list[str]] = {
             "requested": [],
             "executed": [],
@@ -429,6 +444,7 @@ class RadiLensPipeline:
                 errors=[f"suitability: {err_msg}"],
             )
         ops["executed"].append("suitability")
+        _emit("Examining lung regions" if req.run_segmentation else "Analyzing the image", 15, 0, 0)
         # The caller must have verified the exact supplied input as a frontal CXR
         # (or explicitly supplied a controlled synthetic test fixture). Do not expose
         # this argument as a client-controlled API or AnalysisRequest field.
@@ -493,6 +509,8 @@ class RadiLensPipeline:
             )
             ops["skipped"].append("segmentation")
 
+        _emit("Analyzing the image", 25, 0, 0)
+
         # Classification input & segmentation gating
         classifier_pil = original_img
         used_lung_focused = False
@@ -548,6 +566,20 @@ class RadiLensPipeline:
         techniques = list(req.explanations)
         first_proxy_candidate: tuple[ExplanationResult, np.ndarray, SpatialTransform] | None = None
 
+        total_models = max(1, len(requested_models))
+        total_xai = max(1, len(requested_models) * len(techniques))
+        models_done_count = 0
+        xai_done_count = 0
+        xai_step_attempts = 0
+
+        def _on_xai_step(ok: bool) -> None:
+            nonlocal xai_done_count, xai_step_attempts
+            xai_step_attempts += 1
+            if ok:
+                xai_done_count += 1
+            pct = 25 + int(round((xai_step_attempts / total_xai) * 65))
+            _emit("Generating visual explanations", min(90, pct), models_done_count, xai_done_count)
+
         for model_id in requested_models:
             (
                 pred,
@@ -570,9 +602,15 @@ class RadiLensPipeline:
                 budget=budget,
                 req_id=req_id,
                 capture_proxy_candidate=(req.compute_attribution_proxy and first_proxy_candidate is None),
+                on_explanation_step=_on_xai_step,
             )
             predictions[model_id] = pred
             explanations.extend(model_exps)
+            if pred.status == "success":
+                models_done_count += 1
+            if not techniques:
+                pct = 25 + int(round((models_done_count / total_models) * 65))
+                _emit("Analyzing the image", min(90, pct), models_done_count, xai_done_count)
             if first_proxy_candidate is None and proxy_cand is not None:
                 first_proxy_candidate = proxy_cand
             errors.extend(m_errs)
