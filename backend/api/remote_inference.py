@@ -13,6 +13,7 @@ import hmac
 import io
 import json
 import logging
+import tempfile
 import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -424,6 +425,7 @@ class RemoteHTTPPipeline:
     AUTO_VALIDATION_METHOD: str = "cxr_auto_validation_v1"
     AUTO_VALIDATION_POLICY_VERSION: str = "2026-12-08.v1"
     MAX_ZIP_BYTES: int = 100 * 1024 * 1024
+    MAX_UNCOMPRESSED_ZIP_BYTES: int = 200 * 1024 * 1024
 
     def __init__(
         self,
@@ -526,44 +528,69 @@ class RemoteHTTPPipeline:
             if close_after:
                 client.close()
 
-        accepted = bool(data.get("accepted", False))
-        raw_review = str(data.get("review_status") or ("auto_accepted" if accepted else "rejected"))
-        review_status = (
-            raw_review
-            if (not accepted or raw_review in ("auto_accepted", "approved"))
-            else "auto_accepted"
+        accepted = data.get("accepted") is True
+        review_status = data.get("review_status")
+        validated_sha256 = data.get("validated_sha256")
+        validation_source = data.get("validation_source")
+        method = data.get("method")
+        policy_version = data.get("policy_version")
+
+        is_valid = (
+            accepted
+            and review_status == "auto_accepted"
+            and isinstance(validated_sha256, str)
+            and bool(validated_sha256)
+            and (sha256 is None or validated_sha256 == sha256)
+            and validation_source == "auto_policy"
+            and method == self.AUTO_VALIDATION_METHOD
+            and policy_version == self.AUTO_VALIDATION_POLICY_VERSION
         )
+        if not is_valid:
+            return RemoteUploadValidationDecision(
+                accepted=False,
+                review_status="rejected",
+                validated_sha256=None,
+                user_message=str(
+                    data.get("user_message")
+                    or "Uploaded image did not pass chest X-ray screening."
+                ),
+                validation_source="pending",
+                method=None,
+                policy_version=None,
+            )
         return RemoteUploadValidationDecision(
-            accepted=accepted,
-            review_status=review_status,
-            validated_sha256=data.get("validated_sha256") or (sha256 if accepted else None),
+            accepted=True,
+            review_status="auto_accepted",
+            validated_sha256=validated_sha256,
             user_message=str(
-                data.get("user_message")
-                or (
-                    "Automated chest X-ray screening passed."
-                    if accepted
-                    else "Uploaded image did not pass chest X-ray screening."
-                )
+                data.get("user_message") or "Automated chest X-ray screening passed."
             ),
-            validation_source="auto_policy" if accepted else "pending",
-            method=self.AUTO_VALIDATION_METHOD if accepted else None,
-            policy_version=self.AUTO_VALIDATION_POLICY_VERSION if accepted else None,
+            validation_source="auto_policy",
+            method=self.AUTO_VALIDATION_METHOD,
+            policy_version=self.AUTO_VALIDATION_POLICY_VERSION,
         )
 
-    def _extract_zip_artifacts(self, zip_bytes: bytes) -> AnalysisResponse:
+    def _extract_zip_artifacts(self, zip_path: Path) -> AnalysisResponse:
         outputs_root = Path(self.config.outputs_dir).resolve()
         (outputs_root / "segmentation").mkdir(parents=True, exist_ok=True)
         (outputs_root / "xai").mkdir(parents=True, exist_ok=True)
 
-        with zipfile.ZipFile(io.BytesIO(zip_bytes), mode="r") as zf:
+        with zipfile.ZipFile(zip_path, mode="r") as zf:
+            total_uncompressed = sum(info.file_size for info in zf.infolist())
+            if total_uncompressed > self.MAX_UNCOMPRESSED_ZIP_BYTES:
+                raise ValueError("Remote inference ZIP uncompressed size exceeded limit.")
             if "analysis_response.json" not in zf.namelist():
                 raise ValueError("Remote inference ZIP missing analysis_response.json.")
             result = AnalysisResponse.model_validate_json(zf.read("analysis_response.json"))
+            prefix = result.request_id
             for info in zf.infolist():
                 if info.is_dir() or info.filename == "analysis_response.json":
                     continue
                 rel = info.filename.replace("\\", "/").lstrip("/")
-                if not (rel.startswith("segmentation/") or rel.startswith("xai/")) or not rel.endswith(".png"):
+                name = Path(rel).name
+                if not name.startswith(f"{prefix}_") or not rel.endswith(".png"):
+                    continue
+                if not (rel.startswith("segmentation/") or rel.startswith("xai/")):
                     continue
                 target = (outputs_root / rel).resolve()
                 if not target.is_relative_to(outputs_root):
@@ -595,7 +622,9 @@ class RemoteHTTPPipeline:
 
         client = self._get_http_client()
         close_after = self._http_client is None
-        buf = io.BytesIO()
+        tmp_zip = tempfile.NamedTemporaryFile(delete=False, suffix=".zip")
+        tmp_zip_path = Path(tmp_zip.name)
+        written = 0
         try:
             with client.stream(
                 "POST",
@@ -606,19 +635,22 @@ class RemoteHTTPPipeline:
             ) as resp:
                 resp.raise_for_status()
                 for chunk in resp.iter_bytes():
-                    buf.write(chunk)
-                    if buf.tell() > self.MAX_ZIP_BYTES:
+                    written += len(chunk)
+                    if written > self.MAX_ZIP_BYTES:
                         raise ValueError("Remote inference response exceeded maximum allowed size.")
+                    tmp_zip.write(chunk)
+            tmp_zip.close()
+            result = self._extract_zip_artifacts(tmp_zip_path)
         except Exception as exc:
+            tmp_zip.close()
             msg = sanitize_error_message(exc, "http_analyze")
             logger.warning("Remote HTTP /analyze failed (%s): %s", type(exc).__name__, msg, exc_info=True)
             detail = f"{type(exc).__name__}: {msg}" if msg and msg != type(exc).__name__ else type(exc).__name__
             raise RuntimeError(f"Remote HTTP inference failed: {detail}") from exc
         finally:
+            tmp_zip_path.unlink(missing_ok=True)
             if close_after:
                 client.close()
-
-        result = self._extract_zip_artifacts(buf.getvalue())
         if progress_callback is not None:
             progress_callback(
                 "Remote inference complete",
