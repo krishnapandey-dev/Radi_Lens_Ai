@@ -406,7 +406,12 @@ async def create_upload(
 
     try:
         if decoded_img is not None and hasattr(pipeline, "validate_uploaded_image"):
-            auto_decision = pipeline.validate_uploaded_image(decoded_img, sha256=sha256)
+            if getattr(pipeline, "is_remote", False):
+                auto_decision = pipeline.validate_uploaded_image(
+                    decoded_img, sha256=sha256, raw_bytes=raw_bytes
+                )
+            else:
+                auto_decision = pipeline.validate_uploaded_image(decoded_img, sha256=sha256)
             if not auto_decision.accepted:
                 raise HTTPException(
                     status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
