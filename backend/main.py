@@ -22,7 +22,7 @@ from backend.api.object_storage import (
     drain_pending_object_deletions,
 )
 from backend.api.postgres_store import PostgresStateStore
-from backend.api.remote_inference import RemoteHuggingFacePipeline
+from backend.api.remote_inference import RemoteHTTPPipeline, RemoteHuggingFacePipeline
 from backend.api.routes import router as api_v1_router
 from backend.api.schemas import ApiErrorResponse
 from backend.api.security import InMemoryRateLimiter
@@ -53,6 +53,18 @@ def _build_storage(settings: ApiSettings) -> ObjectStorage:
 
 
 def _build_pipeline(settings: ApiSettings, cfg: EngineConfig) -> Any:
+    if settings.inference_mode == "remote_http":
+        logger.info(
+            "Initializing remote HTTP inference adapter for '%s'.",
+            settings.inference_url,
+        )
+        return RemoteHTTPPipeline(
+            base_url=settings.inference_url or "",
+            token=settings.inference_token or "",
+            config=cfg,
+            review_signing_secret=settings.review_signing_secret,
+            timeout_seconds=settings.inference_timeout_seconds,
+        )
     if settings.inference_mode == "remote_hf":
         logger.info(
             "Initializing remote Hugging Face inference adapter for Space '%s'.",
