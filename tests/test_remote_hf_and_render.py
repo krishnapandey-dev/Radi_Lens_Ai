@@ -323,6 +323,9 @@ def test_fastapi_end_to_end_with_remote_hf_pipeline(tmp_path: Path) -> None:
 
         assert job["job_status"] == "completed"
         assert job["result"]["predictions"]["resnet18"]["predicted_class"] == "PNEUMONIA"
+        analyze_calls = [c for c in mock_client.calls if c[0] == "/analyze"]
+        assert len(analyze_calls) == 1
+        assert analyze_calls[0][1][2] is None
 
         arts = client.get(f"/api/v1/analyses/{analysis_id}/artifacts", headers=headers)
         assert arts.status_code == 200
