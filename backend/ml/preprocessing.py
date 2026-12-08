@@ -14,28 +14,7 @@ from backend.ml.geometry import compute_spatial_transform
 from backend.schemas import PreprocessingSpec, SpatialTransform
 
 
-def validate_preprocessing_spec(
-    spec: PreprocessingSpec,
-    expected_input_size: tuple[int, int] | None = None,
-) -> None:
-    """Validate finite normalization bounds, positive std, and supported geometry dimensions."""
-    h, w = spec.input_size
-    if h <= 0 or w <= 0:
-        raise ValueError(f"input_size must contain positive integers, got {spec.input_size}.")
-    if expected_input_size is not None and spec.input_size != expected_input_size:
-        raise ValueError(
-            f"Unsupported preprocessing input_size {spec.input_size}; expected {expected_input_size}."
-        )
-    if spec.resize_strategy not in ("direct_bilinear", "resize_256_center_crop_224"):
-        raise ValueError(f"Unsupported resize_strategy: {spec.resize_strategy}")
-    if spec.resize_strategy == "resize_256_center_crop_224" and (h > 256 or w > 256):
-        raise ValueError(
-            f"input_size {spec.input_size} cannot exceed 256 for resize_256_center_crop_224."
-        )
-    if not all(math.isfinite(m) for m in spec.normalize_mean):
-        raise ValueError(f"normalize_mean values must be finite, got {spec.normalize_mean}.")
-    if not all(math.isfinite(s) and s > 0.0 for s in spec.normalize_std):
-        raise ValueError(f"normalize_std values must be finite and > 0, got {spec.normalize_std}.")
+from backend.ml.security import validate_preprocessing_spec
 
 
 def prepare_classifier_inputs(
