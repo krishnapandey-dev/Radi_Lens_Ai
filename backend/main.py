@@ -22,13 +22,13 @@ from backend.api.object_storage import (
     drain_pending_object_deletions,
 )
 from backend.api.postgres_store import PostgresStateStore
+from backend.api.remote_inference import RemoteHuggingFacePipeline
 from backend.api.routes import router as api_v1_router
 from backend.api.schemas import ApiErrorResponse
 from backend.api.security import InMemoryRateLimiter
 from backend.api.storage import InMemoryStateStore, StateRepository
 from backend.api.worker import InferenceWorker
 from backend.config import EngineConfig, get_default_config
-from backend.ml.pipeline import RadiLensPipeline
 from backend.ml.security import sanitize_error_message
 
 logger = logging.getLogger("radilens.api.main")
@@ -50,6 +50,24 @@ def _build_storage(settings: ApiSettings) -> ObjectStorage:
             endpoint_url=endpoint,
         )
     return LocalObjectStorage(settings.uploads_dir.parent / "local_objects")
+
+
+def _build_pipeline(settings: ApiSettings, cfg: EngineConfig) -> Any:
+    if settings.inference_mode == "remote_hf":
+        logger.info(
+            "Initializing remote Hugging Face inference adapter for Space '%s'.",
+            settings.hf_space_id,
+        )
+        return RemoteHuggingFacePipeline(
+            space_id=settings.hf_space_id,
+            hf_token=settings.hf_token,
+            config=cfg,
+            review_signing_secret=settings.review_signing_secret,
+            timeout_seconds=settings.hf_timeout_seconds,
+        )
+    from backend.ml.pipeline import RadiLensPipeline
+
+    return RadiLensPipeline(config=cfg)
 
 
 def create_app(
@@ -74,7 +92,7 @@ def create_app(
             )
 
         active_storage: ObjectStorage = storage if storage is not None else _build_storage(settings)
-        active_pipeline = pipeline if pipeline is not None else RadiLensPipeline(config=cfg)
+        active_pipeline = pipeline if pipeline is not None else _build_pipeline(settings, cfg)
         if store is not None:
             active_store: StateRepository = store
         elif settings.database_url:

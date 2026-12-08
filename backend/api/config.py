@@ -145,6 +145,24 @@ class ApiSettings:
     max_queued_jobs: int = field(
         default_factory=lambda: int(os.getenv("RADILENS_MAX_QUEUED_JOBS", "4"))
     )
+    # Inference execution mode: local PyTorch vs remote Hugging Face Space (Render free tier)
+    inference_mode: Literal["local", "remote_hf"] = field(
+        default_factory=lambda: os.getenv("RADILENS_INFERENCE_MODE", "local").strip().lower()  # type: ignore[arg-type]
+    )
+    hf_space_id: str = field(
+        default_factory=lambda: os.getenv("HF_SPACE_ID", "Krishnap07/radilens-inference").strip()
+        or "Krishnap07/radilens-inference"
+    )
+    hf_token: str | None = field(
+        default_factory=lambda: (os.getenv("HF_TOKEN") or "").strip() or None
+    )
+    hf_timeout_seconds: float = field(
+        default_factory=lambda: float(os.getenv("RADILENS_HF_TIMEOUT_SECONDS", "180"))
+    )
+    review_signing_secret: str | None = field(
+        default_factory=lambda: (os.getenv("RADILENS_REVIEW_SIGNING_SECRET") or "").strip() or None
+    )
+
     api_prefix: str = "/api/v1"
     service_name: str = "RadiLens Core AI API"
     service_version: str = "4.1.0"
@@ -162,6 +180,10 @@ class ApiSettings:
             raise ValueError(
                 f"Unsupported RADILENS_STORAGE_PROVIDER='{self.storage_provider}'. Allowed values: 'r2', 'local'."
             )
+        if self.inference_mode not in ("local", "remote_hf"):
+            raise ValueError(
+                f"Unsupported RADILENS_INFERENCE_MODE='{self.inference_mode}'. Allowed values: 'local', 'remote_hf'."
+            )
         if self.environment == "production":
             if self.auth_mode == "local_dev" or self.enable_local_operator_mode:
                 raise ValueError(
@@ -170,6 +192,10 @@ class ApiSettings:
             if "*" in self.cors_origins:
                 raise ValueError(
                     "Wildcard CORS origin '*' is prohibited in production (RADILENS_ENV=production)."
+                )
+            if self.inference_mode == "remote_hf" and not self.hf_token:
+                raise ValueError(
+                    "HF_TOKEN is required when RADILENS_INFERENCE_MODE='remote_hf' in production."
                 )
 
     @property

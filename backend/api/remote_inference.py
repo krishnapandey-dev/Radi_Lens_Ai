@@ -1,0 +1,361 @@
+"""Remote Hugging Face Space inference adapter for lightweight API hosting (e.g., Render free tier).
+
+Routes image validation, standard analysis, and deep analysis to the private
+Gradio Space via ``gradio_client`` without importing PyTorch or loading ML
+weights locally.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import io
+import json
+import logging
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+from PIL import Image
+
+from backend.config import EngineConfig, get_default_config
+from backend.ml.security import sanitize_error_message
+from backend.schemas import AnalysisRequest, AnalysisResponse, PreprocessingSpec
+
+logger = logging.getLogger("radilens.remote_hf")
+
+
+@dataclass(frozen=True)
+class StaticModelRegistration:
+    """Torch-free static metadata matching ModelRegistration for API endpoints."""
+
+    model_id: str
+    display_name: str
+    checkpoint_filename: str
+    expected_sha256: str
+    default_threshold: float
+    model_version: str
+    preprocessing: PreprocessingSpec
+    timm_model_name: str | None = None
+
+
+_STATIC_REGISTRATIONS: dict[str, StaticModelRegistration] = {
+    "resnet18": StaticModelRegistration(
+        model_id="resnet18",
+        display_name="ResNet18",
+        checkpoint_filename="resnet18_pneumonia_full_dataset.pth",
+        expected_sha256="1b219c5edff84478f63c49563b8bd83b181d510c770aa5c1ba005c6f3bd2b94a",
+        default_threshold=0.50,
+        model_version="resnet18_pneumonia_full_dataset_ep4",
+        preprocessing=PreprocessingSpec(
+            input_size=(224, 224),
+            provenance="provisional",
+            notes=(
+                "Checkpoint confirms image_size=224. Resize and ImageNet normalization are "
+                "provisional pending verification of original training transforms."
+            ),
+        ),
+    ),
+    "densenet121": StaticModelRegistration(
+        model_id="densenet121",
+        display_name="DenseNet121",
+        checkpoint_filename="densenet121_pneumonia_full_dataset.pth",
+        expected_sha256="a878b90ea93b6d413655798bd94b6b43e5bbee3cc99eef6fe04602560239d3c9",
+        default_threshold=0.40,
+        model_version="densenet121_pneumonia_full_dataset_ep5",
+        preprocessing=PreprocessingSpec(
+            input_size=(224, 224),
+            provenance="provisional",
+            notes=(
+                "Checkpoint confirms image_size=224 and threshold=0.40. Resize and ImageNet "
+                "normalization are provisional pending verification of original training transforms."
+            ),
+        ),
+    ),
+    "vgg16": StaticModelRegistration(
+        model_id="vgg16",
+        display_name="VGG16",
+        checkpoint_filename="vgg16_pneumonia_full_dataset.pth",
+        expected_sha256="7872ed4b35adf718ce7d6c8e8322af9a3cc4594103762823f37532944e90bf57",
+        default_threshold=0.50,
+        model_version="vgg16_pneumonia_full_dataset_ep4",
+        preprocessing=PreprocessingSpec(
+            input_size=(224, 224),
+            provenance="provisional",
+            notes=(
+                "VGG16 classifier.0 expects 25088 features (512x7x7 -> 224x224 input). "
+                "Threshold=0.50 and normalization are provisional."
+            ),
+        ),
+    ),
+    "davit_tiny": StaticModelRegistration(
+        model_id="davit_tiny",
+        display_name="DaViT-Tiny",
+        checkpoint_filename="davit_tiny_pneumonia_full_dataset.pth",
+        expected_sha256="2b5dd547e7987d3f3377f4414858ce80fe062c6a5c468b551310d2661d31851c",
+        default_threshold=0.50,
+        model_version="davit_tiny_pneumonia_full_dataset_ep4",
+        timm_model_name="davit_tiny.msft_in1k",
+        preprocessing=PreprocessingSpec(
+            input_size=(224, 224),
+            provenance="provisional",
+            notes=(
+                "Checkpoint confirms model_name=davit_tiny.msft_in1k, image_size=224, threshold=0.50. "
+                "Resize and ImageNet normalization are provisional."
+            ),
+        ),
+    ),
+}
+
+
+class StaticModelRegistry:
+    """Torch-free model registry exposing supported model metadata."""
+
+    def __init__(self, registrations: dict[str, StaticModelRegistration] | None = None) -> None:
+        self._registrations = dict(registrations or _STATIC_REGISTRATIONS)
+
+    @property
+    def supported_models(self) -> list[str]:
+        return list(self._registrations.keys())
+
+    def get_registration(self, model_id: str) -> StaticModelRegistration:
+        if model_id not in self._registrations:
+            raise KeyError(
+                f"Unsupported model_id '{model_id}'. Supported: {self.supported_models}"
+            )
+        return self._registrations[model_id]
+
+
+@dataclass(frozen=True)
+class RemoteUploadValidationDecision:
+    """Result of remote upload screening via HF Space /validate_image."""
+
+    accepted: bool
+    review_status: str
+    validated_sha256: str | None
+    user_message: str
+    validation_source: str
+    method: str | None
+    policy_version: str | None
+
+
+class RemoteHuggingFacePipeline:
+    """Drop-in replacement for RadiLensPipeline that delegates ML work to Hugging Face."""
+
+    is_remote: bool = True
+    runtime_device: str = "remote_hf"
+    AUTO_VALIDATION_METHOD: str = "cxr_auto_validation_v1"
+    AUTO_VALIDATION_POLICY_VERSION: str = "2026-12-08.v1"
+
+    def __init__(
+        self,
+        *,
+        space_id: str,
+        hf_token: str | None,
+        config: EngineConfig | None = None,
+        review_signing_secret: str | None = None,
+        timeout_seconds: float = 180.0,
+        client_factory: Callable[..., Any] | None = None,
+    ) -> None:
+        self.space_id = space_id
+        self._hf_token = hf_token
+        self.config = config or get_default_config()
+        self._review_signing_secret = review_signing_secret
+        self._timeout_seconds = timeout_seconds
+        self._client_factory = client_factory
+        self.registry = StaticModelRegistry()
+        self._client: Any | None = None
+
+    def _get_client(self) -> Any:
+        if self._client is not None:
+            return self._client
+        if self._client_factory is not None:
+            self._client = self._client_factory(self.space_id, token=self._hf_token)
+            return self._client
+        from gradio_client import Client
+
+        self._client = Client(self.space_id, token=self._hf_token)
+        return self._client
+
+    def _reset_client(self) -> None:
+        self._client = None
+
+    @staticmethod
+    def _coerce_json_dict(raw: Any) -> dict[str, Any]:
+        if isinstance(raw, str):
+            raw = json.loads(raw)
+        if not isinstance(raw, dict):
+            raise ValueError(f"Expected JSON object from remote inference, got {type(raw).__name__}.")
+        return raw
+
+    def _build_approval_payload(
+        self,
+        *,
+        trusted_reviewed_input: bool,
+        auto_validated_input: bool,
+        image_bytes: bytes,
+    ) -> dict[str, Any] | None:
+        if not trusted_reviewed_input and not auto_validated_input:
+            return None
+        payload: dict[str, Any] = {
+            "trusted_reviewed_input": bool(trusted_reviewed_input),
+            "auto_validated_input": bool(auto_validated_input),
+            "review_status": "approved" if trusted_reviewed_input else "auto_accepted",
+            "sha256": hashlib.sha256(image_bytes).hexdigest(),
+            "issued_at": datetime.now(timezone.utc).isoformat(),
+        }
+        if self._review_signing_secret:
+            canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            payload["signature"] = hmac.new(
+                self._review_signing_secret.encode("utf-8"),
+                canonical,
+                hashlib.sha256,
+            ).hexdigest()
+            payload["signature_alg"] = "hmac-sha256"
+        return payload
+
+    def validate_uploaded_image(
+        self,
+        image: Image.Image,
+        *,
+        sha256: str | None = None,
+    ) -> RemoteUploadValidationDecision:
+        buf = io.BytesIO()
+        image.save(buf, format="PNG")
+        image_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+        try:
+            client = self._get_client()
+            raw = client.predict(image_b64, api_name="/validate_image")
+            data = self._coerce_json_dict(raw)
+        except Exception as exc:
+            self._reset_client()
+            msg = sanitize_error_message(exc, "hf_validate_image")
+            logger.warning("Remote /validate_image failed: %s", msg)
+            return RemoteUploadValidationDecision(
+                accepted=False,
+                review_status="rejected",
+                validated_sha256=None,
+                user_message=f"Remote chest X-ray validation failed: {msg}",
+                validation_source="remote_hf_error",
+                method="gradio_validate_image",
+                policy_version=None,
+            )
+
+        accepted = bool(data.get("accepted", data.get("valid", False)))
+        review_status = str(
+            data.get("review_status") or ("auto_accepted" if accepted else "rejected")
+        )
+        validated_sha256 = data.get("validated_sha256") or (sha256 if accepted else None)
+        user_message = str(
+            data.get("user_message")
+            or data.get("message")
+            or data.get("detail")
+            or (
+                "Automated chest X-ray screening passed."
+                if accepted
+                else "Uploaded image did not pass chest X-ray screening."
+            )
+        )
+        raw_source = str(data.get("validation_source") or "auto_policy")
+        validation_source = (
+            raw_source
+            if raw_source in ("auto_policy", "human_reviewer", "pending")
+            else ("auto_policy" if accepted else "pending")
+        )
+        return RemoteUploadValidationDecision(
+            accepted=accepted,
+            review_status=review_status,
+            validated_sha256=validated_sha256,
+            user_message=user_message,
+            validation_source=validation_source,
+            method=self.AUTO_VALIDATION_METHOD if accepted else (str(data.get("method")) if data.get("method") else None),
+            policy_version=self.AUTO_VALIDATION_POLICY_VERSION if accepted else (str(data.get("policy_version")) if data.get("policy_version") else None),
+        )
+
+    def _materialize_artifacts(self, artifacts: dict[str, Any], request_id: str) -> None:
+        outputs_root = Path(self.config.outputs_dir).resolve()
+        seg_dir = outputs_root / "segmentation"
+        xai_dir = outputs_root / "xai"
+        seg_dir.mkdir(parents=True, exist_ok=True)
+        xai_dir.mkdir(parents=True, exist_ok=True)
+
+        for raw_rel_path, b64_payload in artifacts.items():
+            if not isinstance(raw_rel_path, str) or not isinstance(b64_payload, str):
+                continue
+            rel = raw_rel_path.replace("\\", "/").lstrip("/")
+            if rel.startswith("outputs/"):
+                rel = rel[len("outputs/"):]
+
+            if rel.startswith("segmentation/") or rel.startswith("xai/"):
+                target = (outputs_root / rel).resolve()
+                if not target.is_relative_to(outputs_root):
+                    logger.warning("Skipping unsafe remote artifact path: %s", raw_rel_path)
+                    continue
+            else:
+                name = Path(rel).name
+                if any(
+                    name.endswith(suffix)
+                    for suffix in (
+                        "_combined_mask.png",
+                        "_left_mask.png",
+                        "_right_mask.png",
+                        "_lung_focused.png",
+                    )
+                ) or name == f"{request_id}_overlay.png":
+                    target = (seg_dir / name).resolve()
+                else:
+                    target = (xai_dir / name).resolve()
+
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(base64.b64decode(b64_payload))
+
+    def analyze(
+        self,
+        image_bytes: bytes,
+        request: AnalysisRequest,
+        *,
+        trusted_reviewed_input: bool = False,
+        auto_validated_input: bool = False,
+        progress_callback: Callable[[int, str, int | None, int | None], None] | None = None,
+    ) -> AnalysisResponse:
+        if progress_callback is not None:
+            progress_callback("Dispatching inference to remote GPU engine", 18, 0, 0)
+
+        image_b64 = base64.b64encode(image_bytes).decode("ascii")
+        options = request.model_dump(mode="json")
+        approval = self._build_approval_payload(
+            trusted_reviewed_input=trusted_reviewed_input,
+            auto_validated_input=auto_validated_input,
+            image_bytes=image_bytes,
+        )
+
+        try:
+            client = self._get_client()
+            raw = client.predict(image_b64, options, approval, api_name="/analyze")
+            payload = self._coerce_json_dict(raw)
+        except Exception as exc:
+            self._reset_client()
+            raise RuntimeError(
+                f"Remote Hugging Face inference failed: {sanitize_error_message(exc, 'hf_analyze')}"
+            ) from exc
+
+        result_data = payload.get("result")
+        if result_data is None:
+            raise ValueError("Remote Hugging Face /analyze response missing 'result' object.")
+        result = AnalysisResponse.model_validate(result_data)
+
+        artifacts = payload.get("artifacts") or {}
+        if isinstance(artifacts, dict) and artifacts:
+            self._materialize_artifacts(artifacts, result.request_id)
+
+        if progress_callback is not None:
+            progress_callback(
+                "Remote GPU inference complete",
+                88,
+                len([p for p in result.predictions.values() if p.status == "success"]),
+                len([e for e in result.explanations if e.status == "success"]),
+            )
+        return result
