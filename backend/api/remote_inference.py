@@ -221,10 +221,14 @@ class RemoteHuggingFacePipeline:
         image: Image.Image,
         *,
         sha256: str | None = None,
+        raw_bytes: bytes | None = None,
     ) -> RemoteUploadValidationDecision:
-        buf = io.BytesIO()
-        image.save(buf, format="PNG")
-        image_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        if raw_bytes is not None:
+            image_b64 = base64.b64encode(raw_bytes).decode("ascii")
+        else:
+            buf = io.BytesIO()
+            image.save(buf, format="PNG")
+            image_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
 
         try:
             client = self._get_client()

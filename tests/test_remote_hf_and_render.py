@@ -292,14 +292,20 @@ def test_fastapi_end_to_end_with_remote_hf_pipeline(tmp_path: Path) -> None:
         assert len(models.json()) == 4
         assert all(m["checkpoint_available"] is True for m in models.json())
 
+        raw_upload_bytes = _sample_png_bytes()
+        expected_sha = hashlib.sha256(raw_upload_bytes).hexdigest()
         upload = client.post(
             "/api/v1/uploads",
             headers=headers,
-            files={"file": ("cxr.png", _sample_png_bytes(), "image/png")},
+            files={"file": ("cxr.png", raw_upload_bytes, "image/png")},
         )
         assert upload.status_code == 201
         upload_id = upload.json()["upload_id"]
         assert upload.json()["review_status"] == "auto_accepted"
+        assert upload.json()["sha256"] == expected_sha
+        assert upload.json()["reviewed_sha256"] == expected_sha
+        assert mock_client.calls[0][0] == "/validate_image"
+        assert base64.b64decode(mock_client.calls[0][1][0]) == raw_upload_bytes
 
         created = client.post(
             "/api/v1/analyses",
