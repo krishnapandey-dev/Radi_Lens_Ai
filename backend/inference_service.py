@@ -63,9 +63,15 @@ def _require_bearer_token(request: Request) -> None:
 
 
 def _verify_approval(approval_raw: str | None, image_sha256: str) -> tuple[bool, bool]:
-    """Verify optional digest-bound human-review approval payload."""
+    """Verify required HMAC-signed, digest-bound human-review approval payload."""
     if not approval_raw:
         return False, False
+    secret = (os.getenv("RADILENS_REVIEW_SIGNING_SECRET") or "").strip()
+    if not secret:
+        raise HTTPException(
+            status_code=503,
+            detail="Human-review approval signing secret is not configured.",
+        )
     try:
         payload = json.loads(approval_raw)
     except json.JSONDecodeError as exc:
@@ -75,18 +81,33 @@ def _verify_approval(approval_raw: str | None, image_sha256: str) -> tuple[bool,
     if payload.get("sha256") != image_sha256:
         raise HTTPException(status_code=403, detail="Approval digest mismatch.")
 
-    secret = (os.getenv("RADILENS_REVIEW_SIGNING_SECRET") or "").strip()
-    if secret:
-        sig = payload.get("signature")
-        if not isinstance(sig, str) or not sig:
-            raise HTTPException(status_code=403, detail="Missing approval signature.")
-        unsigned = {k: v for k, v in payload.items() if k not in ("signature", "signature_alg")}
-        canonical = json.dumps(unsigned, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        expected_sig = hmac.new(secret.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(sig, expected_sig):
-            raise HTTPException(status_code=403, detail="Invalid approval signature.")
+    sig = payload.get("signature")
+    if not isinstance(sig, str) or not sig:
+        raise HTTPException(status_code=403, detail="Missing approval signature.")
+    unsigned = {k: v for k, v in payload.items() if k not in ("signature", "signature_alg")}
+    canonical = json.dumps(unsigned, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    expected_sig = hmac.new(secret.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expected_sig):
+        raise HTTPException(status_code=403, detail="Invalid approval signature.")
 
     return bool(payload.get("trusted_reviewed_input")), bool(payload.get("auto_validated_input"))
+
+
+async def _read_bounded_upload(file: UploadFile, max_bytes: int) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(1024 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=f"Uploaded image exceeds maximum allowed size ({max_bytes} bytes).",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _cleanup_request_artifacts(outputs_dir: Path, prefix: str) -> None:
@@ -138,9 +159,9 @@ def health() -> dict[str, Any]:
 
 @app.post("/validate_image", dependencies=[Depends(_require_bearer_token)])
 async def validate_image(file: UploadFile = File(...)) -> dict[str, Any]:
-    raw_bytes = await file.read()
-    sha256 = hashlib.sha256(raw_bytes).hexdigest()
     pipeline = get_pipeline()
+    raw_bytes = await _read_bounded_upload(file, pipeline.config.max_image_bytes)
+    sha256 = hashlib.sha256(raw_bytes).hexdigest()
     validation, img = validate_and_load_image(raw_bytes, config=pipeline.config)
     if not validation.valid or img is None:
         return {
@@ -173,9 +194,9 @@ async def analyze(
     options: str = Form(...),
     approval: str | None = Form(None),
 ) -> Response:
-    raw_bytes = await file.read()
-    sha256 = hashlib.sha256(raw_bytes).hexdigest()
     pipeline = get_pipeline()
+    raw_bytes = await _read_bounded_upload(file, pipeline.config.max_image_bytes)
+    sha256 = hashlib.sha256(raw_bytes).hexdigest()
 
     try:
         req = AnalysisRequest.model_validate_json(options)
