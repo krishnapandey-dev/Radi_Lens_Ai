@@ -2,6 +2,11 @@
 
 > Research-stage clinical decision-support system for chest X-ray pneumonia analysis. Not for autonomous clinical diagnosis.
 
+## Deployment
+
+- **Web application:** [RadiLens](https://radi-lens-ai.pages.dev)
+- **Render backend API:** [radilens-backend.onrender.com](https://radilens-backend.onrender.com)
+
 ## Project Structure
 
 - `frontend/` — Approved static three-page UI (`index.html`, `patient-records.html`, `analytics.html`)
