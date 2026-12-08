@@ -197,7 +197,9 @@ class RemoteHuggingFacePipeline:
         auto_validated_input: bool,
         image_bytes: bytes,
     ) -> dict[str, Any] | None:
-        if not trusted_reviewed_input and not auto_validated_input:
+        # Automatically accepted uploads pass approval=None; only human-reviewed inputs
+        # carry a manual review / signed approval payload.
+        if not trusted_reviewed_input:
             return None
         payload: dict[str, Any] = {
             "trusted_reviewed_input": bool(trusted_reviewed_input),
@@ -347,8 +349,16 @@ class RemoteHuggingFacePipeline:
             payload = self._coerce_json_dict(raw)
         except Exception as exc:
             self._reset_client()
+            msg = sanitize_error_message(exc, "hf_analyze")
+            logger.warning(
+                "Remote /analyze failed (%s): %s",
+                type(exc).__name__,
+                msg,
+                exc_info=True,
+            )
+            detail = f"{type(exc).__name__}: {msg}" if msg and msg != type(exc).__name__ else type(exc).__name__
             raise RuntimeError(
-                f"Remote Hugging Face inference failed: {sanitize_error_message(exc, 'hf_analyze')}"
+                f"Remote Hugging Face inference failed: {detail}"
             ) from exc
 
         result_data = payload.get("result")
