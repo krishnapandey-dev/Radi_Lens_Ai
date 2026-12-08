@@ -443,3 +443,59 @@ def test_remote_analyze_timeout_fails_first_job_and_allows_next_job(tmp_path: Pa
         assert submit_client.jobs[0].cancelled is True
         assert submit_client.jobs[0].seen_timeout == 12.0
         assert s2["job_status"] == "completed"
+
+
+def test_remote_http_pipeline_contract_validate_and_zip_analyze(tmp_path: Path) -> None:
+    import zipfile
+    import httpx
+    from backend.api.remote_inference import RemoteHTTPPipeline
+
+    raw_bytes = _sample_png_bytes()
+    expected_sha = hashlib.sha256(raw_bytes).hexdigest()
+    req_id = "req_http_001"
+
+    zip_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_buf, mode="w") as zf:
+        zf.writestr("analysis_response.json", json.dumps(_sample_analysis_response(req_id)))
+        zf.writestr(f"segmentation/{req_id}_combined_mask.png", raw_bytes)
+        zf.writestr(f"xai/{req_id}_resnet18_gradcam_heatmap.png", raw_bytes)
+        zf.writestr("../unsafe.png", raw_bytes)
+    zip_payload = zip_buf.getvalue()
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers.get("Authorization") == "Bearer http-secret"
+        if request.url.path == "/validate_image":
+            return httpx.Response(
+                200,
+                json={
+                    "accepted": True,
+                    "review_status": "auto_accepted",
+                    "validated_sha256": expected_sha,
+                    "validation_source": "auto_policy",
+                    "method": "cxr_auto_validation_v1",
+                    "policy_version": "2026-12-08.v1",
+                    "user_message": "OK",
+                },
+            )
+        if request.url.path == "/analyze":
+            return httpx.Response(200, content=zip_payload, headers={"content-type": "application/zip"})
+        return httpx.Response(404)
+
+    mock_http = httpx.Client(transport=httpx.MockTransport(_handler))
+    pipe = RemoteHTTPPipeline(
+        base_url="https://inference.example.com",
+        token="http-secret",
+        config=EngineConfig(outputs_dir=tmp_path),
+        http_client=mock_http,
+    )
+
+    img = Image.new("RGB", (64, 64), color=(100, 100, 100))
+    decision = pipe.validate_uploaded_image(img, sha256=expected_sha, raw_bytes=raw_bytes)
+    assert decision.accepted is True
+    assert decision.validated_sha256 == expected_sha
+
+    res = pipe.analyze(raw_bytes, AnalysisRequest(mode=AnalysisMode.QUICK), auto_validated_input=True)
+    assert res.request_id == req_id
+    assert (tmp_path / "segmentation" / f"{req_id}_combined_mask.png").is_file()
+    assert (tmp_path / "xai" / f"{req_id}_resnet18_gradcam_heatmap.png").is_file()
+    assert not (tmp_path.parent / "unsafe.png").exists()
