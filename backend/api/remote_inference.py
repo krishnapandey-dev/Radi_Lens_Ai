@@ -218,6 +218,26 @@ class RemoteHuggingFacePipeline:
             payload["signature_alg"] = "hmac-sha256"
         return payload
 
+    def _invoke_with_timeout(
+        self,
+        *args: Any,
+        api_name: str,
+        timeout_seconds: float,
+    ) -> Any:
+        client = self._get_client()
+        if hasattr(client, "submit"):
+            job = client.submit(*args, api_name=api_name)
+            try:
+                return job.result(timeout=timeout_seconds)
+            except TimeoutError:
+                if hasattr(job, "cancel"):
+                    try:
+                        job.cancel()
+                    except Exception:
+                        pass
+                raise
+        return client.predict(*args, api_name=api_name)
+
     def validate_uploaded_image(
         self,
         image: Image.Image,
@@ -233,8 +253,11 @@ class RemoteHuggingFacePipeline:
             image_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
 
         try:
-            client = self._get_client()
-            raw = client.predict(image_b64, api_name="/validate_image")
+            raw = self._invoke_with_timeout(
+                image_b64,
+                api_name="/validate_image",
+                timeout_seconds=min(self._timeout_seconds, 60.0),
+            )
             data = self._coerce_json_dict(raw)
         except Exception as exc:
             self._reset_client()
@@ -333,7 +356,7 @@ class RemoteHuggingFacePipeline:
         progress_callback: Callable[[int, str, int | None, int | None], None] | None = None,
     ) -> AnalysisResponse:
         if progress_callback is not None:
-            progress_callback("Dispatching inference to remote GPU engine", 18, 0, 0)
+            progress_callback("Waiting for remote GPU", 18, 0, 0)
 
         image_b64 = base64.b64encode(image_bytes).decode("ascii")
         options = request.model_dump(mode="json")
@@ -344,9 +367,20 @@ class RemoteHuggingFacePipeline:
         )
 
         try:
-            client = self._get_client()
-            raw = client.predict(image_b64, options, approval, api_name="/analyze")
+            raw = self._invoke_with_timeout(
+                image_b64,
+                options,
+                approval,
+                api_name="/analyze",
+                timeout_seconds=self._timeout_seconds,
+            )
             payload = self._coerce_json_dict(raw)
+        except TimeoutError as exc:
+            self._reset_client()
+            logger.warning("Remote /analyze timed out after %.1fs", self._timeout_seconds)
+            raise TimeoutError(
+                f"Remote Hugging Face inference timed out after {self._timeout_seconds:.0f}s."
+            ) from exc
         except Exception as exc:
             self._reset_client()
             msg = sanitize_error_message(exc, "hf_analyze")

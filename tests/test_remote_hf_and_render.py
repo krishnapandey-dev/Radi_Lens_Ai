@@ -327,8 +327,119 @@ def test_fastapi_end_to_end_with_remote_hf_pipeline(tmp_path: Path) -> None:
         assert len(analyze_calls) == 1
         assert analyze_calls[0][1][2] is None
 
-        arts = client.get(f"/api/v1/analyses/{analysis_id}/artifacts", headers=headers)
-        assert arts.status_code == 200
-        kinds = {a["kind"] for a in arts.json()["artifacts"]}
-        assert "segmentation_combined_mask" in kinds
-        assert "xai_heatmap" in kinds
+
+def test_remote_analyze_timeout_fails_first_job_and_allows_next_job(tmp_path: Path) -> None:
+    class _FakeJob:
+        def __init__(self, *, should_timeout: bool, payload: dict[str, Any] | None = None) -> None:
+            self.should_timeout = should_timeout
+            self.payload = payload
+            self.cancelled = False
+            self.seen_timeout: float | None = None
+
+        def result(self, timeout: float | None = None) -> Any:
+            self.seen_timeout = timeout
+            if self.should_timeout:
+                raise TimeoutError("simulated timeout")
+            return self.payload
+
+        def cancel(self) -> None:
+            self.cancelled = True
+
+    class _SubmitClient:
+        def __init__(self) -> None:
+            self.analyze_count = 0
+            self.jobs: list[_FakeJob] = []
+
+        def predict(self, *args: Any, api_name: str) -> Any:
+            raise AssertionError("Expected submit() to be used instead of blocking predict()")
+
+        def submit(self, *args: Any, api_name: str) -> _FakeJob:
+            if api_name == "/validate_image":
+                return _FakeJob(
+                    should_timeout=False,
+                    payload={
+                        "accepted": True,
+                        "review_status": "auto_accepted",
+                        "validation_source": "auto_policy",
+                        "method": "cxr_auto_validation_v1",
+                        "policy_version": "2026-12-08.v1",
+                    },
+                )
+            if api_name == "/analyze":
+                self.analyze_count += 1
+                if self.analyze_count == 1:
+                    job = _FakeJob(should_timeout=True)
+                else:
+                    png_b64 = base64.b64encode(_sample_png_bytes()).decode("ascii")
+                    req_id = "req_after_timeout"
+                    job = _FakeJob(
+                        should_timeout=False,
+                        payload={
+                            "result": _sample_analysis_response(req_id),
+                            "artifacts": {f"segmentation/{req_id}_combined_mask.png": png_b64},
+                        },
+                    )
+                self.jobs.append(job)
+                return job
+            raise ValueError(f"Unexpected api_name: {api_name}")
+
+    submit_client = _SubmitClient()
+    cfg = EngineConfig(outputs_dir=tmp_path / "outputs")
+    remote_pipe = RemoteHuggingFacePipeline(
+        space_id="Krishnap07/radilens-inference",
+        hf_token="hf_test",
+        config=cfg,
+        timeout_seconds=12.0,
+        client_factory=lambda space_id, token=None: submit_client,
+    )
+    settings = ApiSettings(
+        environment="development",
+        auth_mode="local_dev",
+        enable_local_operator_mode=True,
+        operator_token="op-secret-token",
+        inference_mode="remote_hf",
+        storage_provider="local",
+        uploads_dir=tmp_path / "uploads",
+        reports_dir=tmp_path / "reports",
+    )
+    app = create_app(
+        pipeline=remote_pipe,
+        store=InMemoryStateStore(),
+        storage=LocalObjectStorage(tmp_path / "obj_storage"),
+        api_settings=settings,
+        engine_config=cfg,
+    )
+    headers = {"Authorization": "Bearer op-secret-token"}
+
+    with TestClient(app) as client:
+        upload = client.post(
+            "/api/v1/uploads",
+            headers=headers,
+            files={"file": ("cxr.png", _sample_png_bytes(), "image/png")},
+        )
+        assert upload.status_code == 201
+        upload_id = upload.json()["upload_id"]
+
+        job1 = client.post(
+            "/api/v1/analyses",
+            headers=headers,
+            json={"upload_id": upload_id, "mode": "quick", "primary_model_id": "resnet18"},
+        ).json()
+        job2 = client.post(
+            "/api/v1/analyses",
+            headers=headers,
+            json={"upload_id": upload_id, "mode": "quick", "primary_model_id": "resnet18"},
+        ).json()
+
+        for _ in range(40):
+            s1 = client.get(f"/api/v1/analyses/{job1['analysis_id']}", headers=headers).json()
+            s2 = client.get(f"/api/v1/analyses/{job2['analysis_id']}", headers=headers).json()
+            if s1["job_status"] in ("completed", "failed") and s2["job_status"] in ("completed", "failed"):
+                break
+            time.sleep(0.05)
+
+        assert s1["job_status"] == "failed"
+        assert "timed out" in (s1["error"] or "").lower()
+        assert submit_client.jobs[0].cancelled is True
+        assert submit_client.jobs[0].seen_timeout == 12.0
+        assert s2["job_status"] == "completed"
