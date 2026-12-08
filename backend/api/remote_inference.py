@@ -245,8 +245,13 @@ class RemoteHuggingFacePipeline:
             )
 
         accepted = bool(data.get("accepted", data.get("valid", False)))
-        review_status = str(
+        raw_review_status = str(
             data.get("review_status") or ("auto_accepted" if accepted else "rejected")
+        )
+        review_status = (
+            raw_review_status
+            if (not accepted or raw_review_status in ("auto_accepted", "approved"))
+            else "auto_accepted"
         )
         validated_sha256 = data.get("validated_sha256") or (sha256 if accepted else None)
         user_message = str(
