@@ -34,9 +34,18 @@ export function StudioReviewPage() {
       return failureCount < 2;
     },
     refetchInterval: (query) => {
-      if (query.state.error) return false;
-      const status = query.state.data?.job_status;
-      if (status === 'queued' || status === 'running') {
+      const err = query.state.error;
+      if (err) {
+        if (err instanceof ApiError && [401, 403, 404].includes(err.status)) {
+          return false;
+        }
+        if (query.state.errorUpdateCount >= 8) {
+          return false;
+        }
+        return Math.min(10000, Math.round(1500 * Math.pow(1.5, Math.min(query.state.errorUpdateCount, 4))));
+      }
+      const st = query.state.data?.job_status;
+      if (st === 'queued' || st === 'running') {
         return 1500;
       }
       return false;
@@ -63,8 +72,23 @@ export function StudioReviewPage() {
     }
   }, [job, navigate]);
 
-  const pct = job?.progress_pct ?? (status === 'running' ? 15 : 5);
-  const stageLabel = job?.progress_stage || 'Preparing your X-ray';
+  const isFatalQueryError =
+    jobQuery.error instanceof ApiError && [401, 403, 404].includes(jobQuery.error.status);
+  const isTerminalPollFailure =
+    jobQuery.isError && (isFatalQueryError || jobQuery.errorUpdateCount >= 8);
+
+  const pct = job?.progress_pct ?? null;
+  const stageLabel = jobQuery.isError && !isTerminalPollFailure
+    ? 'Temporary connection issue — retrying...'
+    : !job
+      ? 'Loading analysis status...'
+      : status === 'queued'
+        ? 'Queued for analysis'
+        : status === 'completed' || status === 'partial_success'
+          ? 'Completed'
+          : status === 'failed'
+            ? 'Failed'
+            : job.progress_stage || 'Running analysis';
 
   return (
     <AppShell
@@ -96,7 +120,7 @@ export function StudioReviewPage() {
             Go to Upload
           </Link>
         </div>
-      ) : status === 'failed' || jobQuery.isError ? (
+      ) : status === 'failed' || isTerminalPollFailure ? (
         <div className="bg-error-container/40 border border-error/40 rounded-md p-lg text-on-error-container space-y-sm">
           <div className="flex items-center gap-xs font-title text-title-lg">
             <AlertCircle className="w-5 h-5" aria-hidden="true" />
@@ -120,13 +144,15 @@ export function StudioReviewPage() {
               <Loader2 className="w-5 h-5 animate-spin text-primary" aria-hidden="true" />
               <h2 className="font-title text-title-lg text-on-surface">{stageLabel}</h2>
             </div>
-            <span className="font-title text-title-md text-primary tabular-nums">{pct}%</span>
+            <span className="font-title text-title-md text-primary tabular-nums">
+              {pct !== null ? `${pct}%` : '—'}
+            </span>
           </div>
 
           <div className="w-full h-3 bg-surface-muted rounded-full overflow-hidden">
             <div
               className="h-full bg-primary transition-all duration-300"
-              style={{ width: `${Math.min(100, Math.max(5, pct))}%` }}
+              style={{ width: `${pct !== null ? Math.min(100, Math.max(0, pct)) : 0}%` }}
             />
           </div>
 

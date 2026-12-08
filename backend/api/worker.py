@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import inspect
@@ -11,6 +11,7 @@ import logging
 from pathlib import Path
 import tempfile
 import threading
+import time
 from typing import Any, Callable
 import uuid
 
@@ -44,6 +45,7 @@ class QueuedInferenceTask:
     user_id: str
     upload_id: str
     request: AnalysisRequest
+    enqueued_at: float = field(default_factory=time.monotonic)
 
 
 def _map_response_status(status: str) -> JobStatus:
@@ -174,7 +176,13 @@ class InferenceWorker:
                 logger.debug("Deferred deletion drain skipped", exc_info=True)
 
     def _execute_task(self, task: QueuedInferenceTask) -> None:
+        exec_start = time.monotonic()
+        queue_wait_ms = max(0, int((exec_start - task.enqueued_at) * 1000))
         started_at = datetime.now(timezone.utc).isoformat()
+        logger.info("job_id=%s stage=start queue_wait_ms=%d", task.analysis_id, queue_wait_ms)
+        if queue_wait_ms > 600_000:
+            self._record_failure(task, "Queued analysis expired before execution.")
+            return
         try:
             self._store.update_job(
                 task.user_id,
@@ -255,9 +263,16 @@ class InferenceWorker:
                 analyze_kwargs["progress_callback"] = _on_progress
 
             # Trusted server-side orchestration passes distinct flags for human-reviewed vs auto-validated inputs.
+            logger.info("job_id=%s stage=inference_dispatch mode=%s", task.analysis_id, task.request.mode.value)
             raw_result: AnalysisResponse = self._pipeline.analyze(
                 verified_bytes,
                 **analyze_kwargs,
+            )
+            logger.info(
+                "job_id=%s stage=inference_complete elapsed_ms=%d status=%s",
+                task.analysis_id,
+                int((time.monotonic() - exec_start) * 1000),
+                raw_result.status,
             )
 
             self._store.update_job(
@@ -271,11 +286,16 @@ class InferenceWorker:
 
             if task.request.save_artifacts:
                 try:
-                    self._persist_artifacts_to_storage(
+                    saved = self._persist_artifacts_to_storage(
                         user_id=task.user_id,
                         analysis_id=task.analysis_id,
                         verified_bytes=verified_bytes,
                         result=raw_result,
+                    )
+                    logger.info(
+                        "job_id=%s stage=artifact_persistence count=%d",
+                        task.analysis_id,
+                        len(saved),
                     )
                 except (ObjectStorageError, StorageQuotaExceededError) as exc:
                     self._record_failure(
