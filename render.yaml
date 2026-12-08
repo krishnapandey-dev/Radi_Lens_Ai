@@ -1,0 +1,52 @@
+services:
+  - type: web
+    name: radilens-api
+    runtime: python
+    plan: free
+    rootDir: .
+    buildCommand: pip install --no-cache-dir -r requirements-render.txt
+    startCommand: uvicorn backend.main:app --host 0.0.0.0 --port $PORT --workers 1
+    healthCheckPath: /api/v1/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.11
+      - key: RADILENS_ENV
+        value: production
+      - key: RADILENS_AUTH_MODE
+        value: supabase
+      - key: RADILENS_ENABLE_LOCAL_OPERATOR_MODE
+        value: "false"
+      - key: RADILENS_INFERENCE_MODE
+        value: remote_hf
+      - key: HF_SPACE_ID
+        value: Krishnap07/radilens-inference
+      - key: RADILENS_HF_TIMEOUT_SECONDS
+        value: "180"
+      - key: RADILENS_STORAGE_PROVIDER
+        value: r2
+      - key: SUPABASE_JWT_AUDIENCE
+        value: authenticated
+      - key: R2_BUCKET_NAME
+        value: radilens-private
+      - key: HF_TOKEN
+        sync: false
+      - key: RADILENS_REVIEW_SIGNING_SECRET
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_JWT_ISSUER
+        sync: false
+      - key: SUPABASE_JWKS_URL
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: RADILENS_CORS_ORIGINS
+        sync: false
+      - key: R2_ACCOUNT_ID
+        sync: false
+      - key: R2_ACCESS_KEY_ID
+        sync: false
+      - key: R2_SECRET_ACCESS_KEY
+        sync: false
+      - key: R2_ENDPOINT_URL
+        sync: false

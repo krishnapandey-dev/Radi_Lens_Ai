@@ -78,7 +78,6 @@ from backend.api.storage import (
     UploadConflictError,
 )
 from backend.api.worker import InferenceWorker, QueueFullError, QueuedInferenceTask
-from backend.ml.architectures import resolve_device
 from backend.ml.security import (
     ResourceBudgetError,
     resolve_requested_models,
@@ -114,11 +113,12 @@ def _get_quota(request: Request) -> StorageQuotaManager:
 def _build_model_metadata(pipeline, model_id: str) -> ModelMetadataItem:
     reg = pipeline.registry.get_registration(model_id)
     ckpt_path = Path(pipeline.config.models_dir) / reg.checkpoint_filename
+    is_remote = bool(getattr(pipeline, "is_remote", False))
     return ModelMetadataItem(
         model_id=reg.model_id,
         display_name=reg.display_name,
         architecture_label=reg.display_name,
-        checkpoint_available=ckpt_path.is_file(),
+        checkpoint_available=True if is_remote else ckpt_path.is_file(),
         expected_sha256=reg.expected_sha256,
         default_threshold=reg.default_threshold,
         model_version=reg.model_version,
@@ -126,7 +126,11 @@ def _build_model_metadata(pipeline, model_id: str) -> ModelMetadataItem:
         timm_model_name=reg.timm_model_name,
         parameter_count=None,
         input_size=reg.preprocessing.input_size[0],
-        metadata_source="ModelRegistry (weights not loaded at startup)",
+        metadata_source=(
+            "RemoteHuggingFaceSpace (Krishnap07/radilens-inference)"
+            if is_remote
+            else "ModelRegistry (weights not loaded at startup)"
+        ),
     )
 
 
@@ -228,7 +232,11 @@ def get_health(
     worker = _get_worker(request)
     store = _get_store(request)
     storage = _get_storage(request)
-    device = resolve_device(pipeline.config.device_preference).type
+    device = getattr(pipeline, "runtime_device", None)
+    if device is None:
+        from backend.ml.architectures import resolve_device
+
+        device = resolve_device(pipeline.config.device_preference).type
     return HealthResponse(
         status="ok" if worker.is_alive else "degraded",
         service=settings.service_name,
