@@ -13,11 +13,13 @@ import hmac
 import io
 import json
 import logging
+import os
 import tempfile
 import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Lock
 from typing import Any, Callable
 
 from PIL import Image
@@ -443,6 +445,20 @@ class RemoteHTTPPipeline:
         self._review_signing_secret = review_signing_secret
         self._timeout_seconds = timeout_seconds
         self._http_client = http_client
+        self._cloud_run_credentials = None
+        self._cloud_run_auth_lock = Lock()
+        key_json = os.getenv("RADILENS_CLOUD_RUN_INVOKER_CREDENTIALS")
+        if key_json:
+            from google.oauth2.service_account import IDTokenCredentials
+
+            if not self.base_url.startswith("https://"):
+                raise ValueError("Cloud Run IAM authentication requires an HTTPS inference URL.")
+            account = json.loads(key_json)
+            if account.get("token_uri") != "https://oauth2.googleapis.com/token":
+                raise ValueError("Cloud Run invoker credentials require Google's OAuth endpoint.")
+            self._cloud_run_credentials = IDTokenCredentials.from_service_account_info(
+                account, target_audience=self.base_url
+            )
         self.registry = StaticModelRegistry()
 
     def _get_http_client(self) -> Any:
@@ -460,7 +476,16 @@ class RemoteHTTPPipeline:
         )
 
     def _headers(self) -> dict[str, str]:
-        return {"Authorization": f"Bearer {self._token}"}
+        headers = {"Authorization": f"Bearer {self._token}"}
+        credentials = self._cloud_run_credentials
+        if credentials is not None:
+            from google.auth.transport.requests import Request
+
+            with self._cloud_run_auth_lock:
+                if not credentials.valid:
+                    credentials.refresh(Request())
+                headers["X-Serverless-Authorization"] = f"Bearer {credentials.token}"
+        return headers
 
     def _build_approval_payload(
         self,
