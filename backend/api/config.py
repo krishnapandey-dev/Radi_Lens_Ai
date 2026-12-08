@@ -145,9 +145,18 @@ class ApiSettings:
     max_queued_jobs: int = field(
         default_factory=lambda: int(os.getenv("RADILENS_MAX_QUEUED_JOBS", "4"))
     )
-    # Inference execution mode: local PyTorch vs remote Hugging Face Space (Render free tier)
-    inference_mode: Literal["local", "remote_hf"] = field(
+    # Inference execution mode: local PyTorch vs remote Hugging Face Space vs remote HTTP (Cloud Run)
+    inference_mode: Literal["local", "remote_hf", "remote_http"] = field(
         default_factory=lambda: os.getenv("RADILENS_INFERENCE_MODE", "local").strip().lower()  # type: ignore[arg-type]
+    )
+    inference_url: str | None = field(
+        default_factory=lambda: (os.getenv("RADILENS_INFERENCE_URL") or "").strip().rstrip("/") or None
+    )
+    inference_token: str | None = field(
+        default_factory=lambda: (os.getenv("RADILENS_INFERENCE_TOKEN") or "").strip() or None
+    )
+    inference_timeout_seconds: float = field(
+        default_factory=lambda: float(os.getenv("RADILENS_INFERENCE_TIMEOUT_SECONDS", "600"))
     )
     hf_space_id: str = field(
         default_factory=lambda: os.getenv("HF_SPACE_ID", "Krishnap07/radilens-inference").strip()
@@ -180,10 +189,21 @@ class ApiSettings:
             raise ValueError(
                 f"Unsupported RADILENS_STORAGE_PROVIDER='{self.storage_provider}'. Allowed values: 'r2', 'local'."
             )
-        if self.inference_mode not in ("local", "remote_hf"):
+        if self.inference_mode not in ("local", "remote_hf", "remote_http"):
             raise ValueError(
-                f"Unsupported RADILENS_INFERENCE_MODE='{self.inference_mode}'. Allowed values: 'local', 'remote_hf'."
+                f"Unsupported RADILENS_INFERENCE_MODE='{self.inference_mode}'. "
+                "Allowed values: 'local', 'remote_hf', 'remote_http'."
             )
+        if self.inference_mode == "remote_http":
+            if not self.inference_url or not self.inference_token:
+                raise ValueError(
+                    "RADILENS_INFERENCE_URL and RADILENS_INFERENCE_TOKEN are required when "
+                    "RADILENS_INFERENCE_MODE='remote_http'."
+                )
+            if self.environment == "production" and not self.inference_url.startswith("https://"):
+                raise ValueError(
+                    "RADILENS_INFERENCE_URL must use https:// in production."
+                )
         if self.environment == "production":
             if self.auth_mode == "local_dev" or self.enable_local_operator_mode:
                 raise ValueError(

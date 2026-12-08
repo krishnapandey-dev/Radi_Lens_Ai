@@ -127,7 +127,7 @@ def _build_model_metadata(pipeline, model_id: str) -> ModelMetadataItem:
         parameter_count=None,
         input_size=reg.preprocessing.input_size[0],
         metadata_source=(
-            "RemoteHuggingFaceSpace (Krishnap07/radilens-inference)"
+            getattr(pipeline, "metadata_source", "RemoteHuggingFaceSpace (Krishnap07/radilens-inference)")
             if is_remote
             else "ModelRegistry (weights not loaded at startup)"
         ),
