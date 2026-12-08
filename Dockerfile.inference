@@ -14,10 +14,12 @@ RUN pip install --no-cache-dir -r /app/requirements-inference.txt
 COPY backend /app/backend
 COPY models /app/models
 
-# Supply TorchXRayVision weights (xinario_chestViewSplit_resnet-50.pt, pspnet_chestxray_best_model_4.pth)
-# under models/txrv/ in the private build context so no runtime download is required.
+# Require both TorchXRayVision weights under models/txrv/ in the private build context.
 RUN mkdir -p /root/.torchxrayvision/models_data /app/outputs && \
-    if [ -d /app/models/txrv ]; then cp -f /app/models/txrv/*.pt* /root/.torchxrayvision/models_data/ 2>/dev/null || true; fi
+    test -f /app/models/txrv/xinario_chestViewSplit_resnet-50.pt && \
+    test -f /app/models/txrv/pspnet_chestxray_best_model_4.pth && \
+    cp /app/models/txrv/xinario_chestViewSplit_resnet-50.pt /root/.torchxrayvision/models_data/ && \
+    cp /app/models/txrv/pspnet_chestxray_best_model_4.pth /root/.torchxrayvision/models_data/
 
 ENV RADILENS_DEVICE=cpu \
     RADILENS_CACHE_MODELS=true \
