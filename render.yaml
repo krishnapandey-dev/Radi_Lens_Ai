@@ -17,19 +17,21 @@ services:
       - key: RADILENS_ENABLE_LOCAL_OPERATOR_MODE
         value: "false"
       - key: RADILENS_INFERENCE_MODE
-        value: remote_hf
-      - key: HF_SPACE_ID
-        value: Krishnap07/radilens-inference
-      - key: RADILENS_HF_TIMEOUT_SECONDS
-        value: "180"
+        value: remote_http
+      - key: RADILENS_INFERENCE_URL
+        sync: false
+      - key: RADILENS_INFERENCE_TOKEN
+        sync: false
+      - key: RADILENS_INFERENCE_TIMEOUT_SECONDS
+        value: "600"
+      - key: RADILENS_CLOUD_RUN_INVOKER_CREDENTIALS
+        sync: false
       - key: RADILENS_STORAGE_PROVIDER
         value: r2
       - key: SUPABASE_JWT_AUDIENCE
         value: authenticated
       - key: R2_BUCKET_NAME
         value: radilens-private
-      - key: HF_TOKEN
-        sync: false
       - key: RADILENS_REVIEW_SIGNING_SECRET
         sync: false
       - key: SUPABASE_URL

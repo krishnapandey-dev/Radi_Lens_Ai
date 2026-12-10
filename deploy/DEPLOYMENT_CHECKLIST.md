@@ -1,64 +1,52 @@
-# RadiLens Phase 7: Oracle Cloud + Cloudflare Pages Deployment Checklist
+# RadiLens production deployment: Cloudflare Pages, Render and Google Cloud Run
 
-All infrastructure uses **zero-cost tiers** (Oracle Cloud Always Free Ampere A1 ARM64, Cloudflare Pages, existing Supabase & private Cloudflare R2).
+Current production architecture (owner-confirmed 10 December 2026): Cloudflare Pages hosts the React frontend; Render hosts the FastAPI orchestration API; Google Cloud Run hosts the private CPU inference container. Supabase provides identity and PostgreSQL; Cloudflare R2 provides private object storage. Oracle VM artifacts and the Hugging Face adapter are retained for historical/alternative use only. No zero-cost guarantee is made.
 
-## Consolidated Manual Checklist (Oracle Cloud, Cloudflare & Supabase)
+## 1. Google Cloud Run inference
 
-1. **Oracle Cloud Infrastructure (OCI)**:
-   - Provision one Always Free **VM.Standard.A1.Flex** (Ubuntu 24.04 ARM64, 2–4 OCPUs, 12–24 GB RAM).
-   - Open VCN Security List ingress ONLY for TCP ports **22** (SSH, restricted to your IP), **80** (ACME HTTP-01), and **443** (HTTPS). Keep port **8000** closed publicly.
-   - Note the VM public IP and SSH key, then provide SSH access or run the VM setup commands below.
+- Build the Linux amd64 container using `Dockerfile.inference`. The private build context must include the four verified classifier checkpoints and both TorchXRayVision weights under `models/txrv/`. Never commit checkpoints, credentials or patient data to Git or public registries.
+- Run `python scripts/verify_models.py` in the trusted local environment before packaging. Build with `docker build --platform linux/amd64 -f Dockerfile.inference -t "$IMAGE_URI" .` where IMAGE_URI is the authorized private Artifact Registry image URI.
+- Push the verified image to the private registry and deploy it to Cloud Run using the existing project/service/region. The container binds to `PORT` (default 8080), runs a single Uvicorn worker and uses CPU model caching. Size memory, CPU, concurrency and request timeout against measured inference latency; the exact live settings are not stored in this repository.
+- Require IAM authentication (no unauthenticated public invocation). Grant only the dedicated Render invoker identity `roles/run.invoker` on the service. Keep application tokens and signing secrets in secret-backed configuration; do not embed them in the image.
+- Configure `RADILENS_INFERENCE_TOKEN` and `RADILENS_REVIEW_SIGNING_SECRET` on Cloud Run, matching Render. The service verifies the application bearer token and digest-bound HMAC review approvals.
+- Record the canonical HTTPS service URL privately. The Render adapter uses the URL as the IAM ID-token audience and sends the identity token in `X-Serverless-Authorization`, preserving the application bearer token in `Authorization`.
 
-2. **Cloudflare Pages (`frontend-next`)**:
-   - Connect GitHub repository `krishnapandey-dev/Radi_Lens_Ai`, branch `main`.
-   - **Root directory**: `frontend-next`
-   - **Build command**: `npm run build`
-   - **Output directory**: `dist`
-   - **Environment Variables** (public only — never add R2 or DB secrets):
-     - `VITE_API_BASE_URL=https://<YOUR_API_HOSTNAME>` (e.g. `https://<VM_IP>.sslip.io` or custom domain)
-     - `VITE_SUPABASE_URL=<YOUR_SUPABASE_URL>`
-     - `VITE_SUPABASE_PUBLISHABLE_KEY=<YOUR_SUPABASE_ANON_OR_PUBLISHABLE_KEY>`
+## 2. Render API
 
-3. **Supabase Dashboard (Authentication & Email)**:
-   - **URL Configuration**: Set **Site URL** to `https://<YOUR_PAGES_DOMAIN>` and add `https://<YOUR_PAGES_DOMAIN>/**` to **Redirect URLs**.
-   - **Email Delivery**: Configure SMTP or verify confirmation/recovery emails work before enabling open registration; keep access restricted to designated demonstration accounts until verified.
+Use `render.yaml`, `requirements-render.txt` and the existing service at https://radilens-backend.onrender.com. Set:
 
-4. **Cutover Discipline**:
-   - Stop the local FastAPI backend (`127.0.0.1:8000`) before starting the cloud backend so local and cloud workers never poll the same database simultaneously.
+| Variable | Value / source |
+|---|---|
+| RADILENS_ENV | production |
+| RADILENS_INFERENCE_MODE | remote_http |
+| RADILENS_INFERENCE_URL | Existing canonical Cloud Run HTTPS service URL |
+| RADILENS_INFERENCE_TOKEN | Same secret as Cloud Run |
+| RADILENS_INFERENCE_TIMEOUT_SECONDS | 600 (blueprint default; coordinate with service timeout) |
+| RADILENS_CLOUD_RUN_INVOKER_CREDENTIALS | Private service-account JSON used by the existing IAM adapter; restrict and rotate |
+| RADILENS_REVIEW_SIGNING_SECRET | Same secret as Cloud Run |
+| RADILENS_AUTH_MODE | supabase |
+| RADILENS_ENABLE_LOCAL_OPERATOR_MODE | false |
+| RADILENS_STORAGE_PROVIDER | r2 |
 
----
+Also populate Supabase JWT issuer/JWKS/audience, DATABASE_URL, R2 credentials and allowed frontend origins as documented in `render.yaml`. The Render API uses HTTPX and google-auth; it does not load PyTorch checkpoints. Keep existing live secrets intact and verify all required values are present before any blueprint sync or redeploy. Do not run two independent workers against the same job queue unless coordinated.
 
-## VM Setup Commands (Run Once on Oracle ARM64 VM)
+## 3. Cloudflare Pages
 
-```bash
-sudo apt-get update && sudo apt-get install -y python3.11 python3.11-venv git rsync caddy ufw
-sudo ufw allow OpenSSH && sudo ufw allow 80/tcp && sudo ufw allow 443/tcp && sudo ufw --force enable
+- Repository: `krishnapandey-dev/Radi_Lens_Ai`, branch `main`.
+- Root: `frontend-next`; build: `npm run build`; output: `dist`.
+- Public variables: `VITE_API_BASE_URL=https://radilens-backend.onrender.com`, `VITE_SUPABASE_URL`, `VITE_SUPABASE_PUBLISHABLE_KEY`.
+- Production frontend: https://radi-lens-ai.pages.dev. Never expose inference, R2 or database credentials to the browser.
 
-sudo mkdir -p /opt/radilens && sudo chown -R ubuntu:ubuntu /opt/radilens
-git clone https://github.com/krishnapandey-dev/Radi_Lens_Ai.git /opt/radilens/app
-cd /opt/radilens/app
+## 4. Supabase and R2
 
-python3.11 -m venv /opt/radilens/venv
-/opt/radilens/venv/bin/pip install --upgrade pip
-/opt/radilens/venv/bin/pip install -r deploy/requirements-arm64.txt
+Apply the repository migrations in order and verify RLS, authentication, email redirects and cross-account isolation. Restrict the private R2 bucket to the server identity and verify authenticated artifact retrieval. See [Supabase setup](../docs/SUPABASE_SETUP.md) and [R2 setup](../docs/R2_SETUP.md).
 
-# Copy and fill production environment (chmod 600)
-cp deploy/.env.production.example /opt/radilens/.env
-chmod 600 /opt/radilens/.env
-```
+## 5. Release verification
 
-Transfer checkpoints from MacBook:
-```bash
-chmod +x deploy/sync_models_to_oracle.sh
-./deploy/sync_models_to_oracle.sh ubuntu@<ORACLE_VM_IP> ~/.ssh/<key>
-```
+- Confirm Render `/api/v1/health` responds and reports remote HTTP inference; check model registry and capabilities.
+- Verify IAM denial without a valid invoker token and application denial without the shared bearer token using a non-patient test request.
+- Run the full backend tests and frontend typecheck/lint/build. Verify a designated research account can submit a reviewed test radiograph, retrieve results/artifacts and export a report, and a second account cannot access them.
+- Archive test outputs, checkpoint hashes, image digest, deployed revision, Cloud Run region/resource configuration and smoke-test evidence. Owner-reported live operation is not a substitute for independent runtime or clinical validation.
+- Retain the previous working Cloud Run revision and Render configuration for rollback. Do not change live resources or secret values merely to align the repository documentation.
 
-Enable systemd & Caddy HTTPS:
-```bash
-sudo cp deploy/radilens-api.service /etc/systemd/system/radilens-api.service
-sudo systemctl daemon-reload && sudo systemctl enable --now radilens-api
-
-# Update Caddyfile with <VM_IP>.sslip.io or your custom domain:
-sudo cp deploy/Caddyfile.example /etc/caddy/Caddyfile
-sudo systemctl reload caddy
-```
+Research use only; no clinical validation or clinical deployment certification is claimed.

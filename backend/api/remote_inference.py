@@ -1,4 +1,4 @@
-"""Remote Hugging Face Space inference adapter for lightweight API hosting (e.g., Render free tier).
+"""Remote inference adapters for lightweight API hosting (Cloud Run primary; Hugging Face legacy).
 
 Routes image validation, standard analysis, and deep analysis to the private
 Gradio Space via ``gradio_client`` without importing PyTorch or loading ML
