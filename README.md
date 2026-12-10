@@ -6,10 +6,16 @@
 
 - **Web application:** [RadiLens](https://radi-lens-ai.pages.dev)
 - **Render backend API:** [radilens-backend.onrender.com](https://radilens-backend.onrender.com)
+- **Inference:** private Google Cloud Run CPU service, built from `Dockerfile.inference` and served by `backend/inference_service.py`. Render selects `remote_http`; the service URL is configured privately in `RADILENS_INFERENCE_URL`.
+- **Authentication / database:** Supabase Auth and PostgreSQL.
+- **Artifact storage:** private Cloudflare R2.
+
+Browser → Cloudflare Pages → Render FastAPI → Google Cloud Run (HTTPX, application bearer token and configured Google IAM ID token). The browser never calls the inference service directly. Hugging Face Spaces and Oracle VM deployment are legacy alternatives, not the current production topology. See [deployment checklist](deploy/DEPLOYMENT_CHECKLIST.md) for configuration and verification. Live Cloud Run operation was reported by the project owner on 10 December 2026; the exact service URL, region and resource settings are not recorded in Git.
 
 ## Project Structure
 
-- `frontend/` — Approved static three-page UI (`index.html`, `patient-records.html`, `analytics.html`)
+- `frontend-next/` — Current React/TypeScript/Vite application deployed to Cloudflare Pages
+- `frontend/` — Legacy approved static three-page UI (`index.html`, `patient-records.html`, `analytics.html`)
 - `models/` — Trained PyTorch checkpoints (`resnet18`, `densenet121`, `vgg16`, `davit_tiny`, gitignored)
 - `backend/` — Hardened, spatially aligned ML inference engine (`validation`, `suitability`, `segmentation`, `geometry`, `preprocessing`, `classification`, `explainability`, `severity`, `pipeline`, `security`)
 - `scripts/` — Verification (`verify_models.py`), CLI inference (`run_inference.py`), benchmarking (`benchmark.py`), and public-sample evaluation (`evaluate_public_sample.py`)
@@ -26,7 +32,7 @@ source .venv/bin/activate
 python -m pip check
 python scripts/verify_models.py
 
-# 3. Run full test & scientific verification suite (62 tests)
+# 3. Run full test & scientific verification suite (historical Phase 1.2: 62 tests; current count may differ)
 pytest -v tests/
 
 # 4. Run CLI inference on a chest X-ray image (JPEG/PNG)
