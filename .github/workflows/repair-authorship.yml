@@ -1,0 +1,65 @@
+name: Repair RadiLens commit attribution
+on:
+  push:
+    branches:
+      - maintenance/repair-radilens-authorship-20261211
+permissions:
+  contents: write
+jobs:
+  repair:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 38f2f62da58edaa4dcddee4b782d24c8bce6ca54
+          fetch-depth: 0
+      - name: Correct author emails and verify all original trees and dates
+        shell: python
+        run: |
+          import subprocess, re, json
+          def git(*args, data=None):
+              return subprocess.check_output(["git", *args], input=data)
+          old_head = "38f2f62da58edaa4dcddee4b782d24c8bce6ca54"
+          assert git("rev-parse", "HEAD").decode().strip() == old_head
+          commits = git("rev-list", "--reverse", "--topo-order", old_head).decode().splitlines()
+          assert len(commits) == 52, len(commits)
+          bad = {b"krishna@radilens.com", b"krishnapandey@Krishnas-MacBook-Air.local"}
+          correct = b"krishnarpandey07@gmail.com"
+          mapping = {}
+          changed_authors = 0
+          for old in commits:
+              raw = git("cat-file", "commit", old)
+              header, message = raw.split(b"\n\n", 1)
+              lines = header.split(b"\n")
+              assert not any(l.startswith((b"gpgsig ", b"mergetag ")) for l in lines)
+              new_lines = []
+              for line in lines:
+                  if line.startswith(b"parent "):
+                      line = b"parent " + mapping[line[7:].decode()].encode()
+                  elif line.startswith((b"author ", b"committer ")):
+                      match = re.fullmatch(rb"(author|committer) (.*) <([^>]+)>( .*)", line)
+                      assert match, line
+                      role, name, email, timestamp = match.groups()
+                      if email in bad:
+                          changed_authors += role == b"author"
+                          line = role + b" " + name + b" <" + correct + b">" + timestamp
+                      else:
+                          assert email == correct, email
+                  new_lines.append(line)
+              new_raw = b"\n".join(new_lines) + b"\n\n" + message
+              new = git("hash-object", "-t", "commit", "-w", "--stdin", data=new_raw).decode().strip()
+              mapping[old] = new
+              assert git("rev-parse", old + "^{tree}") == git("rev-parse", new + "^{tree}")
+              for fmt in ["%aI", "%cI", "%B", "%an", "%cn"]:
+                  assert git("show", "-s", "--format="+fmt, old) == git("show", "-s", "--format="+fmt, new)
+              assert git("show", "-s", "--format=%ae", new).strip() == correct
+              assert git("show", "-s", "--format=%ce", new).strip() == correct
+          assert changed_authors == 47, changed_authors
+          new_head = mapping[old_head]
+          assert git("rev-list", "--count", new_head).strip() == b"52"
+          git("diff", "--exit-code", old_head, new_head)
+          assert git("ls-remote", "origin", "refs/heads/main").decode().split()[0] == old_head
+          print(json.dumps({"old_head":old_head,"new_head":new_head,"commits":52,"corrected_authors":changed_authors,"identical_trees":True,"dates_preserved":True}))
+          git("push", "origin", new_head + ":refs/heads/maintenance/corrected-radilens-authorship-20261211")
+          
