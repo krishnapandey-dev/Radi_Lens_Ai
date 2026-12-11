@@ -1,0 +1,178 @@
+name: Reconstruct RadiLens estimated author timeline
+on:
+  push:
+    branches:
+      - maintenance/reconstruct-radilens-timeline-20261211
+permissions:
+  contents: write
+jobs:
+  reconstruct:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 3e2f7faefae60f408eef7a465e8e04b51b08e2aa
+          fetch-depth: 0
+      - name: Reconstruct and verify source history
+        shell: python
+        run: |
+          import subprocess, os, tempfile, datetime, json, re
+          def git(*args, data=None, env=None):
+              return subprocess.check_output(["git", *args], input=data, env=env)
+          old_head = "3e2f7faefae60f408eef7a465e8e04b51b08e2aa"
+          result_branch = "maintenance/reconstructed-radilens-timeline-20261211"
+          assert git("rev-parse", "HEAD").decode().strip() == old_head
+          old = git("rev-list", "--reverse", "--topo-order", old_head).decode().splitlines()
+          assert len(old) == 52
+          assert old[0] == "8be30b78c713368e021be63ae7f17586491c319d"
+          legacy_dates = ["2026-05-29", "2026-05-30", "2026-05-31", "2026-06-01", "2026-06-02", "2026-06-03", "2026-10-02", "2026-10-07"]
+          phase_dates = ["2026-04-0"+str(i) for i in range(1,8)] + ["2026-05-"+str(i) for i in range(24,29)]
+          phase_names = [
+              "Initialize original research project and Java build",
+              "Add original pneumonia classifier model and dependencies",
+              "Add original Python inference API",
+              "Define original prediction and explanation response contracts",
+              "Configure original Spring Boot application",
+              "Add original Java inference service client",
+              "Add original analysis controller and gateway test",
+              "Initialize original React and Vite application",
+              "Add original navigation and X-ray upload interface",
+              "Add original prediction and explanation result views",
+              "Add original severity, risk and medical guidance views",
+              "Connect original application, analysis history and report export",
+          ]
+          now = str(int(datetime.datetime.now(datetime.timezone.utc).timestamp())).encode() + b" +0000"
+          identity = b"Krishna Pandey <krishnarpandey07@gmail.com>"
+          def stamp(day):
+              dt = datetime.datetime.fromisoformat(day + "T09:00:00+05:30")
+              return str(int(dt.timestamp())).encode() + b" +0530"
+          def reconstructed_message(title, day, source):
+              return (title + "\n\nHistorical reconstruction of existing RadiLens code.\n"
+                "Reconstructed-Author-Date: " + day + " (estimated from owner-recalled working periods)\n"
+                "Reconstruction-Basis: existing source snapshots and development order; not recovered daily Git records\n"
+                "Source-Commit: " + source + "\n").encode()
+          def create(tree, parent, day, title, source):
+              hdr = [b"tree " + tree.encode()]
+              if parent: hdr.append(b"parent " + parent.encode())
+              hdr += [b"author " + identity + b" " + stamp(day), b"committer " + identity + b" " + now]
+              raw = b"\n".join(hdr) + b"\n\n" + reconstructed_message(title, day, source)
+              return git("hash-object", "-t", "commit", "-w", "--stdin", data=raw).decode().strip()
+          fd, index = tempfile.mkstemp(prefix="radilens-timeline-")
+          os.close(fd); os.unlink(index)
+          env = dict(os.environ, GIT_INDEX_FILE=index)
+          def blank_index():
+              git("read-tree", "--empty", env=env)
+          def add_entries(entries):
+              if entries:
+                  data = b"".join(mode + b" " + sha + b"\t" + path + b"\0" for mode, sha, path in entries)
+                  git("update-index", "-z", "--index-info", data=data, env=env)
+          def tree():
+              return git("write-tree", env=env).decode().strip()
+          def entries(ref):
+              answer=[]
+              for ent in git("ls-tree", "-rz", ref).split(b"\0"):
+                  if ent:
+                      meta, path=ent.split(b"\t",1)
+                      mode, typ, sha=meta.split()
+                      assert typ==b"blob"
+                      answer.append((mode,sha,path))
+              return answer
+          def phase(path):
+              p=path.decode()
+              if p in [".gitignore", ".vscode/settings.json", "backend/.gitattributes", "backend/.gitignore", "backend/mvnw", "backend/mvnw.cmd", "backend/pom.xml"]: return 0
+              if p in ["ai-service/model.py","ai-service/requirements.txt"]: return 1
+              if p=="ai-service/main.py": return 2
+              if "/dto/" in p and p.startswith("backend/"): return 3
+              if p.startswith("backend/src/main/") and ("/config/" in p or "/resources/" in p or p.endswith("RadiLensBackendApplication.java")): return 4
+              if p.startswith("backend/") and "/service/" in p: return 5
+              if p.startswith("backend/") and ("/controller/" in p or "/test/" in p): return 6
+              if p in ["frontend/.gitignore","frontend/eslint.config.js","frontend/index.html","frontend/package-lock.json","frontend/package.json","frontend/vite.config.js","frontend/src/main.jsx"]: return 7
+              if p.startswith("frontend/src/components/"):
+                  name=p.rsplit("/",1)[-1].split(".")[0]
+                  if name in ["Navbar","UploadZone","LoadingSpinner"]: return 8
+                  if name in ["GradCAMViewer","ConfidenceCharts","MultiModelComparisonTable","PerformanceMetricsBar","ResultCard"]: return 9
+                  if name in ["AISuggestionPanel","RiskIndicator","SeverityScoreCard","MedicalDisclaimerModal"]: return 10
+                  return 11
+              if p.startswith(("frontend/src/","frontend/public/")): return 11
+              return None
+          groups=[[] for _ in phase_dates]
+          for entry in entries(old[0]):
+              group=phase(entry[2])
+              if group is not None: groups[group].append(entry)
+          assert all(groups), [len(g) for g in groups]
+          blank_index()
+          parent=None
+          extra=[]
+          for day,title,group in zip(phase_dates,phase_names,groups):
+              add_entries(group)
+              assert not any(e[2].endswith(b".env") or e[2].endswith(b".pth") for e in group)
+              t=tree()
+              if parent: assert t != git("rev-parse",parent+"^{tree}").decode().strip()
+              parent=create(t,parent,day,title,old[0])
+              extra.append(parent)
+          mapping={}
+          for i,original in enumerate(old):
+              raw=git("cat-file","commit",original)
+              hdr,msg=raw.split(b"\n\n",1)
+              lines=hdr.split(b"\n")
+              assert not any(l.startswith((b"gpgsig ",b"mergetag ")) for l in lines)
+              orig_tree=next(l[5:].decode() for l in lines if l.startswith(b"tree "))
+              if i==6:
+                  # Introduce actual UI foundation changes before the complete UI snapshot.
+                  previous=old[i-1]
+                  git("read-tree",previous,env=env)
+                  changed=git("diff","--name-status","-z",previous,original).split(b"\0")
+                  ui_entries={e[2]:e for e in entries(original)}
+                  selected=[]
+                  pos=0
+                  while pos < len(changed) and changed[pos]:
+                      status=changed[pos]; path=changed[pos+1]; pos+=2
+                      assert status[:1] in [b"A",b"M",b"D"], status
+                      if path in [b"frontend/package.json",b"frontend/package-lock.json",b"frontend/index.html",b"frontend/src/index.css",b"newui/newui.html"]:
+                          assert status!=b"D"
+                          selected.append(ui_entries[path])
+                  assert selected
+                  add_entries(selected)
+                  ui_tree=tree()
+                  assert ui_tree != orig_tree
+                  parent=create(ui_tree,parent,"2026-10-01","Prepare original UI revision and styling foundation",original)
+                  extra.append(parent)
+              new_lines=[]
+              for line in lines:
+                  if line.startswith(b"parent "):
+                      assert i>0 and line[7:].decode()==old[i-1]
+                      line=b"parent "+parent.encode()
+                  elif i==0 and line.startswith(b"author "):
+                      new_lines.append(b"parent "+parent.encode())
+                  if i<8 and line.startswith(b"author "):
+                      line=b"author "+identity+b" "+stamp(legacy_dates[i])
+                  elif i<8 and line.startswith(b"committer "):
+                      line=b"committer "+identity+b" "+now
+                  new_lines.append(line)
+              if i<8:
+                  original_author_date=git("show","-s","--format=%aI",original).decode().strip()
+                  original_committer_date=git("show","-s","--format=%cI",original).decode().strip()
+                  msg=msg.rstrip()+b"\n\n"+reconstructed_message("Historical date reconstruction",legacy_dates[i],original)+("Original-Author-Date: "+original_author_date+"\nOriginal-Committer-Date: "+original_committer_date+"\n").encode()
+              new_raw=b"\n".join(new_lines)+b"\n\n"+msg
+              parent=git("hash-object","-t","commit","-w","--stdin",data=new_raw).decode().strip()
+              mapping[original]=parent
+              assert git("rev-parse",original+"^{tree}")==git("rev-parse",parent+"^{tree}")
+              if i>=8:
+                  for fmt in ["%aI","%cI","%B","%ae","%ce"]:
+                      assert git("show","-s","--format="+fmt,original)==git("show","-s","--format="+fmt,parent)
+          new_head=parent
+          new_order=git("rev-list","--reverse",new_head).decode().splitlines()
+          assert len(new_order)==65,len(new_order)
+          day_list=[git("show","-s","--format=%as",c).decode().strip() for c in new_order]
+          assert day_list==sorted(day_list),day_list
+          expected_days=set(phase_dates+legacy_dates+["2026-10-01"])
+          assert len(expected_days)==21
+          assert set(d for d in day_list if d<"2026-12-01")==expected_days
+          assert all(git("show","-s","--format=%ae",c).strip()==b"krishnarpandey07@gmail.com" for c in new_order)
+          git("diff","--exit-code",old_head,new_head)
+          assert git("ls-remote","origin","refs/heads/main").decode().split()[0]==old_head
+          print(json.dumps({"old_head":old_head,"new_head":new_head,"total_commits":65,"reconstructed_days":sorted(expected_days),"original_snapshots_preserved":52,"december_commits_unchanged":44,"current_tree_identical":True,"mapping":mapping},sort_keys=True))
+          git("push","origin",new_head+":refs/heads/"+result_branch)
+          os.unlink(index)
+          
